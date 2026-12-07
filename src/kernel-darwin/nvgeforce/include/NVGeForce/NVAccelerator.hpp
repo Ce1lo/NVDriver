@@ -40,6 +40,10 @@ private:
 public:
     NVRMOpenAdapter    *getRmAdapter() const { return _rmAdapter; }
     const NVRMGpuInfo  &getGpuInfo() const   { return _gpuInfo; }
+    NVRMMemoryHandle   *getStampRmMemory() const { return _stampRmMem; }
+    uint32_t            getStampMemSize() const  { return _stampMemSize; }
+    uint64_t            getStampBaseGpuVa() const { return _stampGpuVa; }
+    uint32_t            getStampOffset(int stampIndex) const;
     void               *getStampCpuPtr() const;
     uint64_t            getStampGpuVa(int stampIndex) const;
 

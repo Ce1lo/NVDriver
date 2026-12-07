@@ -48,17 +48,19 @@ private:
     NVRMChannelHandle *_rmChannel     = nullptr;
     NVRMChannelInfo    _chanInfo      = {};
     IOLock            *_ringLock      = nullptr;
+    uint64_t           _stampBaseVa   = 0;
     uint32_t           _gpPut         = 0;
     uint32_t           _pbPutDwords   = 0;
     uint32_t           _extendedBase  = 0;
     bool               _extBaseValid  = false;
 
-    void appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync);
+    void     appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync);
+    uint64_t resolveStampGpuVa(int stampIndex) const;
 
 public:
     static NVChannel *withAccelerator(
         NVAccelerator *accel, uint32_t engineType, uint32_t entries,
-        NVRMVASpaceHandle *vaspace = nullptr);
+        NVRMVASpaceHandle *vaspace = nullptr, uint64_t stampBaseGpuVa = 0);
 
     IOReturn submitGpfifoEntries(const NVGpfifoWireEntry *entries, uint32_t count);
     IOReturn emitBarrierAndStamp(const vendevtBarrierRec *barrier, const vendevtCommandRec *stamp);

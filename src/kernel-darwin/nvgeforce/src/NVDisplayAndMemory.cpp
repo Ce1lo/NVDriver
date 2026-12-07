@@ -244,6 +244,19 @@ NVTask *NVTask::withAccelerator(NVAccelerator *accel, bool isKernel) {
     if (!isKernel && accel->getRmAdapter() != nullptr) {
         if (nvrm_kpi_vaspace_alloc(accel->getRmAdapter(), 0, 0, &t->_rmVaspace) != kIOReturnSuccess) {
             t->_rmVaspace = nullptr;
+        } else if (accel->getStampRmMemory() != nullptr && accel->getStampMemSize() > 0) {
+            uint64_t mappedVa = 0;
+            if (nvrm_kpi_map_gpu_va(
+                    accel->getRmAdapter(),
+                    t->_rmVaspace,
+                    accel->getStampRmMemory(),
+                    0,
+                    0,
+                    accel->getStampMemSize(),
+                    0,
+                    &mappedVa) == kIOReturnSuccess) {
+                t->_stampGpuVa = mappedVa;
+            }
         }
     }
     return t;
@@ -251,6 +264,10 @@ NVTask *NVTask::withAccelerator(NVAccelerator *accel, bool isKernel) {
 
 void NVTask::free() {
     if (_rmVaspace != nullptr && _accel != nullptr && _accel->getRmAdapter() != nullptr) {
+        if (_stampGpuVa != 0 && _accel->getStampRmMemory() != nullptr) {
+            nvrm_kpi_unmap_gpu_va(_accel->getRmAdapter(), _rmVaspace, _accel->getStampRmMemory(), _stampGpuVa);
+            _stampGpuVa = 0;
+        }
         nvrm_kpi_vaspace_free(_accel->getRmAdapter(), _rmVaspace);
         _rmVaspace = nullptr;
     }

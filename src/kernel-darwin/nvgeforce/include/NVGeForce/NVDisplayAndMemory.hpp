@@ -81,6 +81,7 @@ private:
 
     NVAccelerator     *_accel        = nullptr;
     NVRMVASpaceHandle *_rmVaspace    = nullptr;
+    uint64_t           _stampGpuVa   = 0;
     IOLock            *_vaLock       = nullptr;
     NVVaFreeNode      *_freeHead     = nullptr;
     uint64_t           _nextGpuVa    = kGpuVaStart;
@@ -90,6 +91,7 @@ public:
     static NVTask *withAccelerator(NVAccelerator *accel, bool isKernel);
 
     NVRMVASpaceHandle *getRmVASpace() const { return _rmVaspace; }
+    uint64_t           getStampBaseGpuVa() const { return _stampGpuVa; }
     uint64_t           allocGpuVaRange(uint64_t sizeBytes, uint64_t alignBytes);
     void               freeGpuVaRange(uint64_t base, uint64_t sizeBytes);
 

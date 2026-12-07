@@ -11,6 +11,7 @@
 
 #include "NVGeForce/NVCommandQueue.hpp"
 #include "NVGeForce/NVAccelerator.hpp"
+#include "NVGeForce/NVDisplayAndMemory.hpp"
 #include "NVGeForce/NVEventMachine.hpp"
 
 OSDefineMetaClassAndStructors(NVChannel, super)
@@ -34,7 +35,8 @@ static inline uint32_t makeImmdMethodHeader(uint32_t subch, uint32_t byteOffset,
 }
 
 NVChannel *NVChannel::withAccelerator(
-    NVAccelerator *accel, uint32_t engineType, uint32_t entries, NVRMVASpaceHandle *vaspace)
+    NVAccelerator *accel, uint32_t engineType, uint32_t entries,
+    NVRMVASpaceHandle *vaspace, uint64_t stampBaseGpuVa)
 {
     if (accel == nullptr || accel->getRmAdapter() == nullptr) {
         return nullptr;
@@ -48,8 +50,9 @@ NVChannel *NVChannel::withAccelerator(
         return nullptr;
     }
 
-    ch->_accel    = accel;
-    ch->_ringLock = IOLockAlloc();
+    ch->_accel       = accel;
+    ch->_stampBaseVa = (stampBaseGpuVa != 0) ? stampBaseGpuVa : accel->getStampBaseGpuVa();
+    ch->_ringLock    = IOLockAlloc();
     if (ch->_ringLock == nullptr) {
         ch->release();
         return nullptr;
@@ -128,6 +131,17 @@ IOReturn NVChannel::submitGpfifoEntries(const NVGpfifoWireEntry *entries, uint32
     return kIOReturnSuccess;
 }
 
+uint64_t NVChannel::resolveStampGpuVa(int stampIndex) const {
+    if (_accel == nullptr || _stampBaseVa == 0) {
+        return 0;
+    }
+    const uint32_t off = _accel->getStampOffset(stampIndex);
+    if (off == UINT32_MAX) {
+        return 0;
+    }
+    return _stampBaseVa + static_cast<uint64_t>(off);
+}
+
 IOReturn NVChannel::emitBarrierAndStamp(
     const vendevtBarrierRec *barrier, const vendevtCommandRec *stamp)
 {
@@ -159,7 +173,7 @@ IOReturn NVChannel::emitBarrierAndStamp(
     uint32_t n   = 0;
 
     for (uint32_t i = 0; i < barrierCount; ++i) {
-        const uint64_t semVa = _accel->getStampGpuVa(barrier->entries[i].stampIndex);
+        const uint64_t semVa = resolveStampGpuVa(barrier->entries[i].stampIndex);
         if (semVa == 0) {
             continue;
         }
@@ -172,7 +186,7 @@ IOReturn NVChannel::emitBarrierAndStamp(
     }
 
     if (hasStamp) {
-        const uint64_t semVa = _accel->getStampGpuVa(stamp->stampIndex);
+        const uint64_t semVa = resolveStampGpuVa(stamp->stampIndex);
         if (semVa != 0) {
             pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
             pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
@@ -245,7 +259,10 @@ IOReturn NVCommandQueue::commandQueueStart() {
         return rc;
     }
     if (_channel == nullptr && _accel != nullptr) {
-        _channel = NVChannel::withAccelerator(_accel, 0, 1024);
+        auto *nvTask = OSDynamicCast(NVTask, getGPUTask());
+        NVRMVASpaceHandle *vas = (nvTask != nullptr) ? nvTask->getRmVASpace() : nullptr;
+        const uint64_t stampBaseVa = (nvTask != nullptr) ? nvTask->getStampBaseGpuVa() : 0;
+        _channel = NVChannel::withAccelerator(_accel, 0, 1024, vas, stampBaseVa);
         if (_channel == nullptr) {
             return kIOReturnNoResources;
         }

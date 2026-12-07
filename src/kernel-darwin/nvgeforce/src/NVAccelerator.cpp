@@ -164,15 +164,26 @@ void *NVAccelerator::getStampCpuPtr() const {
     return (_stampMem != nullptr) ? _stampMem->getBytesNoCopy() : nullptr;
 }
 
-uint64_t NVAccelerator::getStampGpuVa(int stampIndex) const {
-    if (_stampGpuVa == 0 || stampIndex < 0) {
-        return 0;
+uint32_t NVAccelerator::getStampOffset(int stampIndex) const {
+    if (stampIndex < 0) {
+        return UINT32_MAX;
     }
     uint32_t offset = static_cast<uint32_t>(stampIndex) * 4U;
     if (_eventMachine != nullptr) {
         offset = _eventMachine->getStampOffset(stampIndex);
     }
     if (offset + sizeof(uint32_t) > _stampMemSize) {
+        return UINT32_MAX;
+    }
+    return offset;
+}
+
+uint64_t NVAccelerator::getStampGpuVa(int stampIndex) const {
+    if (_stampGpuVa == 0) {
+        return 0;
+    }
+    const uint32_t offset = getStampOffset(stampIndex);
+    if (offset == UINT32_MAX) {
         return 0;
     }
     return _stampGpuVa + static_cast<uint64_t>(offset);

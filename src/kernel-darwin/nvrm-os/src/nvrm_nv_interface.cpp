@@ -16,12 +16,11 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
-#include <sys/fcntl.h>
-#include <sys/vnode.h>
 
 // Must be defined before nv.h to expand nv_firmware_for_chip_family() filenames.
 #define NV_FIRMWARE_FOR_NAME(name) name ".bin"
@@ -126,98 +125,18 @@ static void firmwareResourceCallback(
     releaseFirmwareRequestCtx(ctx);
 }
 
-static constexpr uint64_t kMaxFirmwareBytes = 128ULL * 1024ULL * 1024ULL;
-static constexpr uint32_t kFirmwareReadChunk = 1024U * 1024U;
+static constexpr uint32_t kFirmwareKextWaitMs    = 30000U;
+static constexpr uint32_t kFirmwareRetryStepMs   = 100U;
+static constexpr uint32_t kFirmwareRequestWaitMs = 30000U;
 
-static NVRMFirmwareBlob *loadFirmwareFromVfsPath(const char *fullPath, const char *resourceName) {
-    vfs_context_t ctx = vfs_context_create(nullptr);
-    if (ctx == nullptr) {
-        return nullptr;
+static void waitForBsdResourcesOnce() {
+    OSDictionary *matching = IOService::resourceMatching("IOBSD");
+    if (matching == nullptr) {
+        return;
     }
-
-    vnode_t vp = nullptr;
-    if (vnode_open(fullPath, FREAD, 0, 0, &vp, ctx) != 0 || vp == nullptr) {
-        vfs_context_rele(ctx);
-        return nullptr;
-    }
-
-    struct vnode_attr va;
-    VATTR_INIT(&va);
-    VATTR_WANTED(&va, va_data_size);
-    if (vnode_getattr(vp, &va, ctx) != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size) ||
-        va.va_data_size == 0 || va.va_data_size > kMaxFirmwareBytes) {
-        vnode_close(vp, FREAD, ctx);
-        vfs_context_rele(ctx);
-        return nullptr;
-    }
-
-    const uint32_t fileSize = static_cast<uint32_t>(va.va_data_size);
-    auto *blob = static_cast<NVRMFirmwareBlob *>(IOMallocZero(sizeof(NVRMFirmwareBlob)));
-    if (blob == nullptr) {
-        vnode_close(vp, FREAD, ctx);
-        vfs_context_rele(ctx);
-        return nullptr;
-    }
-    blob->buffer = IOMalloc(fileSize);
-    if (blob->buffer == nullptr) {
-        IOFree(blob, sizeof(NVRMFirmwareBlob));
-        vnode_close(vp, FREAD, ctx);
-        vfs_context_rele(ctx);
-        return nullptr;
-    }
-
-    uint32_t offset = 0;
-    bool readOk = true;
-    while (offset < fileSize) {
-        const uint32_t want = ((fileSize - offset) > kFirmwareReadChunk) ? kFirmwareReadChunk : (fileSize - offset);
-        int resid = 0;
-        const int err = vn_rdwr(
-            UIO_READ,
-            vp,
-            static_cast<caddr_t>(blob->buffer) + offset,
-            static_cast<int>(want),
-            static_cast<off_t>(offset),
-            UIO_SYSSPACE,
-            IO_NOAUTH,
-            vfs_context_ucred(ctx),
-            &resid,
-            vfs_context_proc(ctx));
-        if (err != 0 || resid != 0) {
-            readOk = false;
-            break;
-        }
-        offset += want;
-    }
-
-    vnode_close(vp, FREAD, ctx);
-    vfs_context_rele(ctx);
-
-    if (!readOk) {
-        IOFree(blob->buffer, fileSize);
-        IOFree(blob, sizeof(NVRMFirmwareBlob));
-        return nullptr;
-    }
-
-    blob->size = fileSize;
-    snprintf(blob->name, sizeof(blob->name), "%s", resourceName);
-    NVRM_LOG("Loaded firmware %s (%u bytes) from %s", resourceName, fileSize, fullPath);
-    return blob;
-}
-
-static NVRMFirmwareBlob *requestFirmwareViaVfsFallback(const char *resourceName) {
-    static const char *const kSearchDirs[] = {
-        "/Library/Extensions/NVRMOpen.kext/Contents/Resources",
-        "/Library/Application Support/NVDriver/firmware",
-    };
-    char fullPath[256];
-    for (size_t i = 0; i < sizeof(kSearchDirs) / sizeof(kSearchDirs[0]); ++i) {
-        snprintf(fullPath, sizeof(fullPath), "%s/%s", kSearchDirs[i], resourceName);
-        NVRMFirmwareBlob *blob = loadFirmwareFromVfsPath(fullPath, resourceName);
-        if (blob != nullptr) {
-            return blob;
-        }
-    }
-    return nullptr;
+    IOService *bsd = IOService::waitForMatchingService(matching, 30ULL * kSecondScale);
+    OSSafeReleaseNULL(bsd);
+    OSSafeReleaseNULL(matching);
 }
 
 NVRMFirmwareBlob *requestKextFirmware(const char *resourceName) {
@@ -227,32 +146,48 @@ NVRMFirmwareBlob *requestKextFirmware(const char *resourceName) {
 
     auto *ctx = static_cast<FirmwareRequestCtx *>(IOMallocZero(sizeof(FirmwareRequestCtx)));
     if (ctx == nullptr) {
-        return requestFirmwareViaVfsFallback(resourceName);
+        return nullptr;
     }
     ctx->lock = IOLockAlloc();
     if (ctx->lock == nullptr) {
         IOFree(ctx, sizeof(FirmwareRequestCtx));
-        return requestFirmwareViaVfsFallback(resourceName);
+        return nullptr;
     }
     ctx->refCount = 2; // caller + async OSKextRequestResource callback
     snprintf(ctx->name, sizeof(ctx->name), "%s", resourceName);
 
     OSKextRequestTag tag = kOSKextRequestTagInvalid;
-    const OSReturn rc = OSKextRequestResource(
+    OSReturn rc = OSKextRequestResource(
         "com.lzhoang2801.NVRMOpen",
         resourceName,
         firmwareResourceCallback,
         ctx,
         &tag);
+
+    if (rc == kOSKextReturnDisabled) {
+        waitForBsdResourcesOnce();
+        uint32_t waitedMs = 0;
+        while (rc == kOSKextReturnDisabled && waitedMs < kFirmwareKextWaitMs) {
+            IOSleep(kFirmwareRetryStepMs);
+            waitedMs += kFirmwareRetryStepMs;
+            rc = OSKextRequestResource(
+                "com.lzhoang2801.NVRMOpen",
+                resourceName,
+                firmwareResourceCallback,
+                ctx,
+                &tag);
+        }
+    }
+
     if (rc != kOSReturnSuccess) {
-        NVRM_DBG("OSKextRequestResource(%s) returned 0x%x, trying VFS fallback", resourceName, rc);
+        NVRM_LOG("OSKextRequestResource(%s) failed: 0x%x", resourceName, rc);
         ctx->refCount = 1;
         releaseFirmwareRequestCtx(ctx);
-        return requestFirmwareViaVfsFallback(resourceName);
+        return nullptr;
     }
 
     uint64_t deadline = 0;
-    clock_interval_to_deadline(15000, kMillisecondScale, &deadline);
+    clock_interval_to_deadline(kFirmwareRequestWaitMs, kMillisecondScale, &deadline);
 
     IOLockLock(ctx->lock);
     while (!ctx->done) {
@@ -263,22 +198,26 @@ NVRMFirmwareBlob *requestKextFirmware(const char *resourceName) {
         }
     }
     NVRMFirmwareBlob *resultBlob = ctx->abandoned ? nullptr : ctx->blob;
-    const bool completed = ctx->done;
+    const OSReturn cbStatus      = ctx->status;
+    const bool completed         = ctx->done;
     IOLockUnlock(ctx->lock);
 
     if (!completed && tag != kOSKextRequestTagInvalid) {
         if (OSKextCancelRequest(tag, nullptr) == kOSReturnSuccess) {
             releaseFirmwareRequestCtx(ctx);
         }
-        NVRM_LOG("OSKextRequestResource(%s) timed out, trying VFS fallback", resourceName);
+        NVRM_LOG("OSKextRequestResource(%s) timed out", resourceName);
     }
 
     releaseFirmwareRequestCtx(ctx);
     if (resultBlob != nullptr) {
-        NVRM_LOG("Loaded firmware %s (%u bytes) via OSKextRequestResource", resourceName, resultBlob->size);
+        NVRM_LOG("Loaded firmware %s (%u bytes) from kext resources", resourceName, resultBlob->size);
         return resultBlob;
     }
-    return requestFirmwareViaVfsFallback(resourceName);
+    if (completed) {
+        NVRM_LOG("OSKextRequestResource(%s) callback returned 0x%x", resourceName, cbStatus);
+    }
+    return nullptr;
 }
 
 void releaseKextFirmware(NVRMFirmwareBlob *blob) {
