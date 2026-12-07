@@ -61,9 +61,31 @@ static NVMTLBlendFactor toHwBlendFactor(MTLBlendFactor f)
 
 @protocol NVMTLFunctionBitcodeSPI <NSObject>
 @optional
-- (nullable NSData *)bitcodeData;
-- (nullable NSData *)precompiledOutput;
+- (nullable id)bitcodeData;
+- (nullable id)precompiledOutput;
 @end
+
+static NSData *extractNSDataFromBitcodeObj(id obj)
+{
+    if (!obj) {
+        return nil;
+    }
+    if ([obj isKindOfClass:[NSData class]]) {
+        return static_cast<NSData *>(obj);
+    }
+    // dispatch_data_t returned by private Metal SPI can be copied safely via dispatch_data_apply.
+    dispatch_data_t dd = static_cast<dispatch_data_t>(obj);
+    size_t total = dispatch_data_get_size(dd);
+    if (total == 0u) {
+        return nil;
+    }
+    NSMutableData *buf = [NSMutableData dataWithCapacity:total];
+    dispatch_data_apply(dd, ^bool(dispatch_data_t, size_t, const void *ptr, size_t sz) {
+        [buf appendBytes:ptr length:sz];
+        return true;
+    });
+    return buf;
+}
 
 static NVAirShaderResult *compileFunctionToAir(
     NVMTLDevice *device,
@@ -88,8 +110,14 @@ static NVAirShaderResult *compileFunctionToAir(
         isMetallib = nvfn.isMetallib;
         entryName = nvfn.name;
         fconsts = nvfn.functionConstants;
-    } else if ([fn respondsToSelector:@selector(bitcodeData)]) {
-        payload = [static_cast<id<NVMTLFunctionBitcodeSPI>>(fn) bitcodeData];
+    } else {
+        id<NVMTLFunctionBitcodeSPI> spi = static_cast<id<NVMTLFunctionBitcodeSPI>>(fn);
+        if ([fn respondsToSelector:@selector(bitcodeData)]) {
+            payload = extractNSDataFromBitcodeObj([spi bitcodeData]);
+        }
+        if ((!payload || payload.length == 0u) && [fn respondsToSelector:@selector(precompiledOutput)]) {
+            payload = extractNSDataFromBitcodeObj([spi precompiledOutput]);
+        }
     }
 
     if (!payload || payload.length == 0u) {
@@ -302,7 +330,7 @@ static NVAirShaderResult *compileFunctionToAir(
         return nil;
     }
 
-    self = [super initWithDevice:device renderPipelineStateDescriptor:descriptor];
+    self = [super initWithDevice:device pipelineStateDescriptor:descriptor];
     if (!self) {
         return nil;
     }
@@ -436,7 +464,7 @@ static NVAirShaderResult *compileFunctionToAir(
         desc.computeFunction = function;
     }
 
-    self = [super initWithDevice:device computePipelineStateDescriptor:desc];
+    self = [super initWithDevice:device pipelineStateDescriptor:desc];
     if (!self) {
         return nil;
     }

@@ -282,7 +282,9 @@ struct NVMTLGpuSlabAlloc {
 @property (nonatomic, readonly) NVMTLDevice *nvDevice;
 @property (nonatomic) BOOL channelInitialized;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
-                             descriptor:(MTLCommandQueueDescriptor *)descriptor;
+                  maxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
+- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
+                             descriptor:(nullable MTLCommandQueueDescriptor *)descriptor;
 - (nullable id<MTLCommandBuffer>)commandBuffer;
 - (nullable id<MTLCommandBuffer>)commandBufferWithUnretainedReferences;
 - (nullable id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor;

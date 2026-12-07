@@ -88,10 +88,24 @@ struct NVRMWorkItem {
 };
 
 struct os_work_queue {
-    IOLock   *lock;
-    int32_t   pendingCount;
-    bool      flushing;
+    volatile SInt32 pendingCount;
+    volatile SInt32 flushing;
 };
+
+namespace NVRMOpenRegistry {
+
+os_work_queue *allocWorkQueue() {
+    return static_cast<os_work_queue *>(IOMallocZero(sizeof(os_work_queue)));
+}
+
+void freeWorkQueue(os_work_queue *queue) {
+    if (queue != nullptr) {
+        os_flush_work_queue(queue, NV_TRUE);
+        IOFree(queue, sizeof(os_work_queue));
+    }
+}
+
+}
 
 static NVRMKernelMapping *gKernelMapHead = nullptr;
 static uint32_t           gDbgLevel      = NV_DBG_ERRORS;
@@ -113,15 +127,8 @@ static void nvrmWorkItemTrampoline(thread_call_param_t p0, thread_call_param_t p
         }
     }
 
-    if (queue != nullptr && queue->lock != nullptr) {
-        IOLockLock(queue->lock);
-        if (queue->pendingCount > 0) {
-            queue->pendingCount--;
-        }
-        if (queue->pendingCount == 0 && queue->flushing) {
-            IOLockWakeup(queue->lock, &queue->pendingCount, false);
-        }
-        IOLockUnlock(queue->lock);
+    if (queue != nullptr) {
+        OSDecrementAtomic(&queue->pendingCount);
     }
 }
 
@@ -289,8 +296,10 @@ NvBool NV_API_CALL os_semaphore_may_sleep(void) {
 }
 
 NV_STATUS NV_API_CALL os_schedule(void) {
-    if (!ml_at_interrupt_context()) {
-        thread_block(THREAD_CONTINUE_NULL);
+    if (ml_at_interrupt_context()) {
+        IODelay(1);
+    } else {
+        IOSleep(1);
     }
     return NV_OK;
 }
@@ -673,10 +682,8 @@ NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pDat
         IOFree(item, sizeof(NVRMWorkItem));
         return NV_ERR_NO_MEMORY;
     }
-    if (queue != nullptr && queue->lock != nullptr) {
-        IOLockLock(queue->lock);
-        queue->pendingCount++;
-        IOLockUnlock(queue->lock);
+    if (queue != nullptr) {
+        OSIncrementAtomic(&queue->pendingCount);
     }
     thread_call_enter1(item->call, item);
     return NV_OK;
@@ -684,16 +691,20 @@ NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pDat
 
 NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is_unload) {
     (void)is_unload;
-    if (queue == nullptr || queue->lock == nullptr) {
+    if (queue == nullptr) {
         return NV_OK;
     }
-    IOLockLock(queue->lock);
-    queue->flushing = true;
-    while (queue->pendingCount > 0) {
-        IOLockSleep(queue->lock, &queue->pendingCount, THREAD_UNINT);
+    OSCompareAndSwap(0, 1, &queue->flushing);
+    uint32_t waitedMs = 0;
+    while (queue->pendingCount > 0 && waitedMs < 5000U) {
+        if (ml_at_interrupt_context()) {
+            IODelay(1000);
+        } else {
+            IOSleep(1);
+        }
+        waitedMs++;
     }
-    queue->flushing = false;
-    IOLockUnlock(queue->lock);
+    OSCompareAndSwap(1, 0, &queue->flushing);
     return NV_OK;
 }
 
@@ -701,7 +712,7 @@ NvBool NV_API_CALL os_is_queue_flush_ongoing(struct os_work_queue *queue) {
     if (queue == nullptr) {
         return NV_FALSE;
     }
-    return queue->flushing ? NV_TRUE : NV_FALSE;
+    return (queue->flushing != 0) ? NV_TRUE : NV_FALSE;
 }
 
 void *NV_API_CALL os_pci_init_handle(

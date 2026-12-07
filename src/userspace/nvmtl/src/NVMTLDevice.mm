@@ -6,6 +6,7 @@
 //
 
 #import "nvmtl_internal.hpp"
+#import <IOKit/IOKitKeys.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -81,6 +82,7 @@ static size_t alignUp(size_t val, size_t align)
     NVAirCompiler  *_airCompiler;
     std::string     _cacheDir;
     NSString       *_deviceName;
+    io_service_t    _displayStatePort;
 
     NVMTLBuffer    *_poolBuffer;
     uint8_t        *_poolCpuBase;
@@ -112,6 +114,19 @@ static size_t alignUp(size_t val, size_t align)
     uint32_t clsCopy = readIORegU32(acceleratorPort, CFSTR("NVClassCopy"), 0u);
     uint32_t vramMb = readIORegU32(acceleratorPort, CFSTR("VRAM,totalMB"), 0u);
     std::string chip = readIORegString(acceleratorPort, CFSTR("NVChipName"), "NVIDIA GPU");
+
+    // Track the parent IOPCIDevice so isHeadless reflects live NVDisplayConnectedMask hotplug updates.
+    _displayStatePort = IO_OBJECT_NULL;
+    if (acceleratorPort != IO_OBJECT_NULL) {
+        io_service_t parent = IO_OBJECT_NULL;
+        if (IORegistryEntryGetParentEntry(acceleratorPort, kIOServicePlane, &parent) == KERN_SUCCESS &&
+            parent != IO_OBJECT_NULL) {
+            _displayStatePort = parent;
+        } else {
+            IOObjectRetain(acceleratorPort);
+            _displayStatePort = acceleratorPort;
+        }
+    }
 
     uint64_t vramBytes = vramMb ? (static_cast<uint64_t>(vramMb) * 1024ull * 1024ull)
                                 : [super recommendedMaxWorkingSetSize];
@@ -215,6 +230,10 @@ static size_t alignUp(size_t val, size_t align)
     if (_poolHeapOwned && _poolCpuBase) {
         free(_poolCpuBase);
         _poolCpuBase = nullptr;
+    }
+    if (_displayStatePort != IO_OBJECT_NULL) {
+        IOObjectRelease(_displayStatePort);
+        _displayStatePort = IO_OBJECT_NULL;
     }
 }
 
@@ -350,8 +369,9 @@ static size_t alignUp(size_t val, size_t align)
 }
 
 - (NSString *)name { return _deviceName; }
+- (unsigned long long)featureProfile { return 10002ull; }
 - (BOOL)isLowPower { return NO; }
-- (BOOL)isHeadless { return NO; }
+- (BOOL)isHeadless { return (readIORegU32(_displayStatePort, CFSTR("NVDisplayConnectedMask"), 0u) == 0u) ? YES : NO; }
 - (BOOL)isRemovable { return NO; }
 - (BOOL)hasUnifiedMemory { return NO; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
@@ -408,22 +428,20 @@ static size_t alignUp(size_t val, size_t align)
 
 - (nullable id<MTLCommandQueue>)newCommandQueue
 {
-    MTLCommandQueueDescriptor *desc = [[MTLCommandQueueDescriptor alloc] init];
-    return [self newCommandQueueWithDescriptor:desc];
+    return [self newCommandQueueWithMaxCommandBufferCount:64u];
 }
 
 - (nullable id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount
 {
-    MTLCommandQueueDescriptor *desc = [[MTLCommandQueueDescriptor alloc] init];
-    desc.maxCommandBufferCount = maxCommandBufferCount;
-    return [self newCommandQueueWithDescriptor:desc];
+    return static_cast<id<MTLCommandQueue>>(
+        [[NVMTLCommandQueue alloc] initWithDevice:self
+                            maxCommandBufferCount:(maxCommandBufferCount ? maxCommandBufferCount : 64u)]);
 }
 
 - (nullable id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor
 {
-    MTLCommandQueueDescriptor *desc = descriptor ? descriptor : [[MTLCommandQueueDescriptor alloc] init];
     return static_cast<id<MTLCommandQueue>>(
-        [[NVMTLCommandQueue alloc] initWithDevice:self descriptor:desc]);
+        [[NVMTLCommandQueue alloc] initWithDevice:self descriptor:descriptor]);
 }
 
 - (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length

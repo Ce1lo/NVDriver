@@ -24,48 +24,62 @@ typedef struct __IOAccelCommandQueue *IOAccelCommandQueueRef;
 typedef struct __IOAccelResource *IOAccelResourceRef;
 typedef struct MTLIOAccelCommandBufferStorage MTLIOAccelCommandBufferStorage;
 
+// Matches IOAccelSharedUserClient2::new_resource (minimum 0x68 bytes).
 typedef struct IOAccelNewResourceData {
-    uint32_t type;
-    uint32_t cache_mode;
-    uint32_t plane_width;
-    uint32_t plane_height;
-    uint32_t plane_bytes_per_row;
-    uint32_t flags;
-    uint32_t surface_id;
-    uint32_t surface_plane;
-    uint64_t resident_size;
-    uint64_t virtual_size;
-    uint64_t reserved[6];
+    uint32_t type;          // +0x00 (0x40 = buffer/sysmem, 0x82 = IOSurface)
+    uint32_t cache_mode;    // +0x04
+    uint16_t plane_width;   // +0x08
+    uint16_t plane_height;  // +0x0A
+    uint32_t plane_pitch;   // +0x0C
+    uint32_t pad10[4];      // +0x10..+0x1F
+    uint8_t  version_tag;   // +0x20 (must be 1 or 6)
+    uint8_t  pad21[3];      // +0x21..+0x23
+    uint32_t flags;         // +0x24
+    uint64_t alignment;     // +0x28
+    uint64_t map_address;   // +0x30
+    uint64_t map_length;    // +0x38
+    uint32_t surface_id;    // +0x40
+    uint32_t surface_plane; // +0x44
+    uint64_t surface_flags; // +0x48
+    uint64_t virtual_size;  // +0x50
+    uint64_t resident_size; // +0x58
+    uint64_t extra;         // +0x60
 } IOAccelNewResourceData;
 
 typedef struct IOAccelNewResourceArgs {
     IOAccelNewResourceData data;
 } IOAccelNewResourceArgs;
 
-typedef void (*NVMTLStorageBeginSegFn)(MTLIOAccelCommandBufferStorage *);
+static_assert(sizeof(IOAccelNewResourceArgs) == 0x68, "IOAccelNewResourceArgs must be 0x68 bytes");
+
+// Verified offsets within MTLIOAccelCommandBufferStorage and MTLIOAccelResource._res.
+static constexpr size_t kNVMTLStorageKernelCmdStartOff = 0x28u;
+static constexpr size_t kNVMTLStorageKernelCmdCurOff   = 0x30u;
+static constexpr size_t kNVMTLStorageKernelCmdEndOff   = 0x38u;
+static constexpr size_t kNVMTLResourcePrivateRefOff    = 0x70u;
+
+typedef void (*NVMTLStorageBeginSegFn)(MTLIOAccelCommandBufferStorage *, void *);
 typedef void (*NVMTLStorageEndSegFn)(MTLIOAccelCommandBufferStorage *);
-typedef void (*NVMTLStorageBeginKCmdFn)(MTLIOAccelCommandBufferStorage *, void **, void **);
-typedef void (*NVMTLStorageEndKCmdFn)(MTLIOAccelCommandBufferStorage *, void *);
 typedef void (*NVMTLStorageGrowKCmdFn)(MTLIOAccelCommandBufferStorage *, uint32_t);
-typedef uint32_t (*NVMTLStorageAllocResFn)(MTLIOAccelCommandBufferStorage *, id, uint32_t);
-typedef void (*NVMTLStorageFinalizeFn)(MTLIOAccelCommandBufferStorage *);
+typedef void (*NVMTLStorageGetSegListFn)(MTLIOAccelCommandBufferStorage *, void **, void **, void **);
+typedef void (*NVMTLStorageGrowSegListFn)(MTLIOAccelCommandBufferStorage *);
+typedef void (*NVIOAccelResListAddFn)(void *, IOAccelResourceRef, uint32_t);
 typedef uint64_t (*NVIOAccelResGpuVaFn)(IOAccelResourceRef);
 typedef void *(*NVIOAccelResDataBytesFn)(IOAccelResourceRef);
 typedef uint64_t (*NVIOAccelResDataSizeFn)(IOAccelResourceRef);
 typedef void (*NVIOAccelResDirtyBufFn)(IOAccelResourceRef, uint64_t, uint64_t);
 
 struct NVMTLDynamicABI {
-    NVMTLStorageBeginSegFn   beginSegment;
-    NVMTLStorageEndSegFn     endSegment;
-    NVMTLStorageBeginKCmdFn  beginKernelCommands;
-    NVMTLStorageEndKCmdFn    endKernelCommands;
-    NVMTLStorageGrowKCmdFn   growKernelCommandBuffer;
-    NVMTLStorageAllocResFn   allocResourceAtIndex;
-    NVMTLStorageFinalizeFn   finalizeShmemHeader;
-    NVIOAccelResGpuVaFn      resourceGetGpuVa;
-    NVIOAccelResDataBytesFn  resourceGetDataBytes;
-    NVIOAccelResDataSizeFn   resourceGetDataSize;
-    NVIOAccelResDirtyBufFn   resourceDirtyBufferRange;
+    NVMTLStorageBeginSegFn    beginSegment;
+    NVMTLStorageEndSegFn      endSegment;
+    NVMTLStorageGrowKCmdFn    growKernelCommandBuffer;
+    NVMTLStorageGetSegListFn  getSegmentListPointers;
+    NVMTLStorageGrowSegListFn growSegmentList;
+    NVIOAccelResListAddFn     resourceListAddResource;
+    NVIOAccelResGpuVaFn       resourceGetGpuVa;
+    NVIOAccelResDataBytesFn   resourceGetDataBytes;
+    NVIOAccelResDataSizeFn    resourceGetDataSize;
+    NVIOAccelResDirtyBufFn    resourceDirtyBufferRange;
 
     ptrdiff_t ivarCmdBufStorage;
     ptrdiff_t ivarDeviceRef;
@@ -87,18 +101,16 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void)
             dlsym(symScope, "MTLIOAccelCommandBufferStorageBeginSegment"));
         gAbi.endSegment = reinterpret_cast<NVMTLStorageEndSegFn>(
             dlsym(symScope, "MTLIOAccelCommandBufferStorageEndSegment"));
-        gAbi.beginKernelCommands = reinterpret_cast<NVMTLStorageBeginKCmdFn>(
-            dlsym(symScope, "MTLIOAccelCommandBufferStorageBeginKernelCommands"));
-        gAbi.endKernelCommands = reinterpret_cast<NVMTLStorageEndKCmdFn>(
-            dlsym(symScope, "MTLIOAccelCommandBufferStorageEndKernelCommands"));
         gAbi.growKernelCommandBuffer = reinterpret_cast<NVMTLStorageGrowKCmdFn>(
             dlsym(symScope, "MTLIOAccelCommandBufferStorageGrowKernelCommandBuffer"));
-        gAbi.allocResourceAtIndex = reinterpret_cast<NVMTLStorageAllocResFn>(
-            dlsym(symScope, "MTLIOAccelCommandBufferStorageAllocResourceAtIndex"));
-        gAbi.finalizeShmemHeader = reinterpret_cast<NVMTLStorageFinalizeFn>(
-            dlsym(symScope, "MTLIOAccelCommandBufferStorageFinalizeShmemHeader"));
+        gAbi.getSegmentListPointers = reinterpret_cast<NVMTLStorageGetSegListFn>(
+            dlsym(symScope, "MTLIOAccelCommandBufferStorageGetSegmentListPointers"));
+        gAbi.growSegmentList = reinterpret_cast<NVMTLStorageGrowSegListFn>(
+            dlsym(symScope, "MTLIOAccelCommandBufferStorageGrowSegmentList"));
 
         void *ioaScope = ioa ? ioa : symScope;
+        gAbi.resourceListAddResource = reinterpret_cast<NVIOAccelResListAddFn>(
+            dlsym(ioaScope, "IOAccelResourceListAddResource"));
         gAbi.resourceGetGpuVa = reinterpret_cast<NVIOAccelResGpuVaFn>(
             dlsym(ioaScope, "IOAccelResourceGetGPUVirtualAddress"));
         gAbi.resourceGetDataBytes = reinterpret_cast<NVIOAccelResDataBytesFn>(
@@ -153,6 +165,7 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void)
 - (NSUInteger)maxBufferLength;
 - (uint64_t)recommendedMaxWorkingSetSize;
 - (void)setDeviceProfile:(uint32_t)profile;
+- (unsigned long long)featureProfile;
 - (nullable id<MTLLibrary>)newLibraryWithSource:(NSString *)source
                                         options:(nullable MTLCompileOptions *)options
                                           error:(NSError * _Nullable * _Nullable)error;
@@ -162,6 +175,8 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void)
 @end
 
 @interface MTLIOAccelCommandQueue : NSObject
+- (nullable instancetype)initWithDevice:(MTLIOAccelDevice *)device
+                  maxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
 - (nullable instancetype)initWithDevice:(MTLIOAccelDevice *)device
                              descriptor:(MTLCommandQueueDescriptor *)descriptor;
 @property (readonly) id device;
@@ -184,7 +199,8 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void)
                                    current:(void * _Nullable * _Nullable)current
                                        end:(void * _Nullable * _Nullable)end;
 - (void)growKernelCommandBuffer:(NSUInteger)size;
-- (void)allocCommandBufferResourceAtIndex:(uint32_t)index;
+- (nullable void *)akResourceList;
+- (nullable void *)akPrivateResourceList;
 - (nullable MTLIOAccelCommandBufferStorage *)commandBufferStorage;
 @property (readonly) id device;
 @property (readonly) id commandQueue;
@@ -196,6 +212,8 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void)
                                 options:(MTLResourceOptions)options
                                    args:(IOAccelNewResourceArgs *)args
                                argsSize:(uint32_t)argsSize;
+- (IOAccelResourceRef)resourceRef;
+- (nullable void *)virtualAddress;
 - (uint64_t)gpuAddress;
 - (NSUInteger)allocatedSize;
 - (uint64_t)resourceID;
@@ -229,13 +247,15 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void)
                          sysMemRowBytes:(NSUInteger)sysMemRowBytes
                              vidMemSize:(NSUInteger)vidMemSize
                          vidMemRowBytes:(NSUInteger)vidMemRowBytes
-                                   args:(IOAccelNewResourceArgs *)args;
+                                   args:(IOAccelNewResourceArgs *)args
+                               argsSize:(uint32_t)argsSize;
 - (nullable instancetype)initWithDevice:(MTLIOAccelDevice *)device
                              descriptor:(MTLTextureDescriptor *)descriptor
                               iosurface:(IOSurfaceRef)iosurface
                                   plane:(NSUInteger)plane
                                   field:(NSUInteger)field
-                                   args:(IOAccelNewResourceArgs *)args;
+                                   args:(IOAccelNewResourceArgs *)args
+                               argsSize:(uint32_t)argsSize;
 - (nullable instancetype)initWithTexture:(MTLIOAccelTexture *)texture
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              textureType:(MTLTextureType)textureType
@@ -243,8 +263,13 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void)
                                   slices:(NSRange)sliceRange;
 - (nullable instancetype)initWithBuffer:(MTLIOAccelBuffer *)buffer
                              descriptor:(MTLTextureDescriptor *)descriptor
-                                 offset:(NSUInteger)offset
-                            bytesPerRow:(NSUInteger)bytesPerRow;
+                           sysMemOffset:(NSUInteger)sysMemOffset
+                         sysMemRowBytes:(NSUInteger)sysMemRowBytes
+                             vidMemSize:(NSUInteger)vidMemSize
+                         vidMemRowBytes:(NSUInteger)vidMemRowBytes
+                                   args:(IOAccelNewResourceArgs *)args
+                               argsSize:(uint32_t)argsSize
+                        isStrideTexture:(BOOL)isStrideTexture;
 @property (readonly) MTLTextureType textureType;
 @property (readonly) MTLPixelFormat pixelFormat;
 @property (readonly) NSUInteger width;
@@ -304,14 +329,14 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void)
 
 @interface _MTLRenderPipelineState : NSObject
 - (nullable instancetype)initWithDevice:(id)device
-          renderPipelineStateDescriptor:(MTLRenderPipelineDescriptor *)descriptor;
+                pipelineStateDescriptor:(MTLRenderPipelineDescriptor *)descriptor;
 @property (readonly) id device;
 @property (nullable, readonly) NSString *label;
 @end
 
 @interface _MTLComputePipelineState : NSObject
 - (nullable instancetype)initWithDevice:(id)device
-         computePipelineStateDescriptor:(MTLComputePipelineDescriptor *)descriptor;
+                pipelineStateDescriptor:(MTLComputePipelineDescriptor *)descriptor;
 @property (readonly) id device;
 @property (nullable, readonly) NSString *label;
 @end

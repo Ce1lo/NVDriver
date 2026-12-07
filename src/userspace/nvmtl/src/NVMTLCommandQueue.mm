@@ -27,6 +27,26 @@ static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuf
     return nullptr;
 }
 
+static IOAccelResourceRef extractResourceRef(id resource)
+{
+    if (!resource) {
+        return nullptr;
+    }
+    if ([resource respondsToSelector:@selector(resourceRef)]) {
+        IOAccelResourceRef ref = [static_cast<MTLIOAccelResource *>(resource) resourceRef];
+        if (ref) {
+            return ref;
+        }
+    }
+    const NVMTLDynamicABI *abi = nvmtl_get_abi();
+    if (abi->ivarResourceRes >= 0 && [resource isKindOfClass:objc_lookUpClass("MTLIOAccelResource")]) {
+        const uint8_t *raw = reinterpret_cast<const uint8_t *>((__bridge const void *)resource);
+        return *reinterpret_cast<const IOAccelResourceRef *>(
+            raw + abi->ivarResourceRes + kNVMTLResourcePrivateRefOff);
+    }
+    return nullptr;
+}
+
 @implementation NVMTLCommandQueue {
     NVMTLDevice *_nvDevice;
     BOOL         _channelInitialized;
@@ -37,18 +57,38 @@ static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuf
 - (void)setChannelInitialized:(BOOL)v { _channelInitialized = v; }
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
-                             descriptor:(MTLCommandQueueDescriptor *)descriptor
+                  maxCommandBufferCount:(NSUInteger)maxCommandBufferCount
 {
     if (!device) {
         return nil;
     }
-    self = [super initWithDevice:device descriptor:descriptor];
+    NSUInteger count = maxCommandBufferCount ? maxCommandBufferCount : 64u;
+    self = [super initWithDevice:device maxCommandBufferCount:count];
     if (!self) {
         return nil;
     }
     _nvDevice = device;
     _channelInitialized = NO;
     return self;
+}
+
+- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
+                             descriptor:(nullable MTLCommandQueueDescriptor *)descriptor
+{
+    if (!device) {
+        return nil;
+    }
+    if (descriptor && [MTLIOAccelCommandQueue instancesRespondToSelector:@selector(initWithDevice:descriptor:)]) {
+        self = [super initWithDevice:device descriptor:descriptor];
+        if (!self) {
+            return nil;
+        }
+        _nvDevice = device;
+        _channelInitialized = NO;
+        return self;
+    }
+    NSUInteger count = descriptor ? descriptor.maxCommandBufferCount : 64u;
+    return [self initWithDevice:device maxCommandBufferCount:(count ? count : 64u)];
 }
 
 - (nullable id<MTLCommandBuffer>)commandBuffer
@@ -82,6 +122,7 @@ static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuf
     NVMTLDevice           *_nvDevice;
     NVMTLCommandQueue     *_nvQueue;
     BOOL                   _retainedRefs;
+    BOOL                   _segmentActive;
     NSMutableArray        *_retainedObjects;
     NVMTLGpuSlabAlloc      _pushSlab;
     NVMTLPushBuf           _pb;
@@ -167,10 +208,51 @@ static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuf
         [_retainedObjects addObject:resource];
     }
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
-    if (storage && abi->allocResourceAtIndex) {
-        (void)abi->allocResourceAtIndex(storage, resource, 0u);
+    if (!abi->resourceListAddResource || ![self respondsToSelector:@selector(akResourceList)]) {
+        return;
     }
+    void *resList = [self akResourceList];
+    IOAccelResourceRef resRef = extractResourceRef(resource);
+    if (resList && resRef) {
+        // Usage bitmask 0x3 = read | write residency tracking.
+        abi->resourceListAddResource(resList, resRef, 3u);
+    }
+}
+
+- (void)ensureSegmentBegunWithStorage:(MTLIOAccelCommandBufferStorage *)storage
+{
+    if (_segmentActive || !storage) {
+        return;
+    }
+    const NVMTLDynamicABI *abi = nvmtl_get_abi();
+    if (abi->beginSegment) {
+        uint8_t *raw = reinterpret_cast<uint8_t *>(storage);
+        void *cur = *reinterpret_cast<void **>(raw + kNVMTLStorageKernelCmdCurOff);
+        abi->beginSegment(storage, cur);
+        _segmentActive = YES;
+    }
+}
+
+- (void)finishActiveSegmentWithStorage:(MTLIOAccelCommandBufferStorage *)storage
+{
+    if (!_segmentActive || !storage) {
+        return;
+    }
+    const NVMTLDynamicABI *abi = nvmtl_get_abi();
+    if (abi->endSegment) {
+        abi->endSegment(storage);
+    }
+    if (abi->getSegmentListPointers && abi->growSegmentList) {
+        void *segStart = nullptr;
+        void *segCur = nullptr;
+        void *segEnd = nullptr;
+        abi->getSegmentListPointers(storage, &segStart, &segCur, &segEnd);
+        if (segCur && segEnd &&
+            static_cast<size_t>(static_cast<uint8_t *>(segEnd) - static_cast<uint8_t *>(segCur)) <= 0x3ffu) {
+            abi->growSegmentList(storage);
+        }
+    }
+    _segmentActive = NO;
 }
 
 - (void)flushPushBufferToGpfifoWithSync:(BOOL)sync
@@ -195,38 +277,23 @@ static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuf
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
 
-    if (storage && abi->beginKernelCommands && abi->endKernelCommands) {
-        void *cur = nullptr;
-        void *end = nullptr;
-        abi->beginKernelCommands(storage, &cur, &end);
-        if (cur && end && static_cast<size_t>(static_cast<uint8_t *>(end) - static_cast<uint8_t *>(cur)) < pktSize) {
-            abi->endKernelCommands(storage, cur);
-            if (abi->growKernelCommandBuffer) {
-                abi->growKernelCommandBuffer(storage, static_cast<uint32_t>(pktSize));
-            }
-            cur = nullptr;
-            end = nullptr;
-            abi->beginKernelCommands(storage, &cur, &end);
+    if (storage) {
+        [self ensureSegmentBegunWithStorage:storage];
+        uint8_t *raw = reinterpret_cast<uint8_t *>(storage);
+        void **curSlot = reinterpret_cast<void **>(raw + kNVMTLStorageKernelCmdCurOff);
+        void **endSlot = reinterpret_cast<void **>(raw + kNVMTLStorageKernelCmdEndOff);
+        uint8_t *cur = static_cast<uint8_t *>(*curSlot);
+        uint8_t *end = static_cast<uint8_t *>(*endSlot);
+
+        if ((!cur || !end || static_cast<size_t>(end - cur) < pktSize) && abi->growKernelCommandBuffer) {
+            uint32_t growBytes = (pktSize > 1024u) ? static_cast<uint32_t>(pktSize) : 1024u;
+            abi->growKernelCommandBuffer(storage, growBytes);
+            cur = static_cast<uint8_t *>(*curSlot);
+            end = static_cast<uint8_t *>(*endSlot);
         }
-        if (cur && end && static_cast<size_t>(static_cast<uint8_t *>(end) - static_cast<uint8_t *>(cur)) >= pktSize) {
+        if (cur && end && static_cast<size_t>(end - cur) >= pktSize) {
             memcpy(cur, packet, pktSize);
-            abi->endKernelCommands(storage, static_cast<uint8_t *>(cur) + pktSize);
-        } else if (cur) {
-            abi->endKernelCommands(storage, cur);
-        }
-    } else if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferStart:current:end:)]) {
-        void *start = nullptr;
-        void *cur = nullptr;
-        void *end = nullptr;
-        [self getCurrentKernelCommandBufferStart:&start current:&cur end:&end];
-        if (cur && end && static_cast<size_t>(static_cast<uint8_t *>(end) - static_cast<uint8_t *>(cur)) < pktSize) {
-            if ([self respondsToSelector:@selector(growKernelCommandBuffer:)]) {
-                [self growKernelCommandBuffer:pktSize];
-                [self getCurrentKernelCommandBufferStart:&start current:&cur end:&end];
-            }
-        }
-        if (cur && end && static_cast<size_t>(static_cast<uint8_t *>(end) - static_cast<uint8_t *>(cur)) >= pktSize) {
-            memcpy(cur, packet, pktSize);
+            *curSlot = cur + pktSize;
         }
     }
 
@@ -283,6 +350,7 @@ static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuf
 - (void)commit
 {
     [self flushPushBufferToGpfifoWithSync:YES];
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     [super commit];
 }
 

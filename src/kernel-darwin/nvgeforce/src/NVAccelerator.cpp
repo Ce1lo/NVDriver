@@ -197,13 +197,15 @@ void NVAccelerator::rmCompletionCallback(void *context, uint32_t engineMask) {
 }
 
 void NVAccelerator::applyAcceleratorProperties() {
-    setProperty("IODVDBundleName",   "NVVADriver");
-    setProperty("NVChipName",        _gpuInfo.chipName);
-    setProperty("NVSMVersion",       static_cast<uint64_t>(_gpuInfo.smVersion), 32);
-    setProperty("NVClassGpfifo",     static_cast<uint64_t>(_gpuInfo.classes.clsGpfifo), 32);
-    setProperty("NVClassEng3D",      static_cast<uint64_t>(_gpuInfo.classes.clsEng3D), 32);
-    setProperty("NVClassCompute",    static_cast<uint64_t>(_gpuInfo.classes.clsCompute), 32);
-    setProperty("NVClassCopy",       static_cast<uint64_t>(_gpuInfo.classes.clsCopy), 32);
+    setProperty("IODVDBundleName",        "NVVADriver");
+    setProperty("NVChipName",             _gpuInfo.chipName);
+    setProperty("VRAM,totalMB",           static_cast<uint64_t>(_gpuInfo.vramSizeBytes >> 20), 32);
+    setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(_gpuInfo.displayConnectedMask), 32);
+    setProperty("NVSMVersion",            static_cast<uint64_t>(_gpuInfo.smVersion), 32);
+    setProperty("NVClassGpfifo",          static_cast<uint64_t>(_gpuInfo.classes.clsGpfifo), 32);
+    setProperty("NVClassEng3D",           static_cast<uint64_t>(_gpuInfo.classes.clsEng3D), 32);
+    setProperty("NVClassCompute",         static_cast<uint64_t>(_gpuInfo.classes.clsCompute), 32);
+    setProperty("NVClassCopy",            static_cast<uint64_t>(_gpuInfo.classes.clsCopy), 32);
 
     int disableMetal = (_pciDevice != nullptr && _pciDevice->getProperty("disable-metal") != nullptr) ? 1 : 0;
     PE_parse_boot_argn("-nvnomtl", &disableMetal, sizeof(disableMetal));
@@ -244,15 +246,15 @@ void NVAccelerator::populateAccelConfig(IOAccelConfig *config) {
     if (config == nullptr) {
         return;
     }
-    // IOGraphicsAccelerator2 pre-populates defaults before invoking this hook.
+    // Preserve IOGraphicsAccelerator2 defaults; only populate verified capability/limit fields.
     auto *raw = reinterpret_cast<uint8_t *>(config);
-    *reinterpret_cast<const char **>(raw + 0x00) = _gpuInfo.chipName;      // name
-    *reinterpret_cast<uint32_t *>(raw + 0x0C)    = _gpuInfo.pciVendorId;   // vendorId
-    *reinterpret_cast<uint32_t *>(raw + 0x10)    = _gpuInfo.pciDeviceId;   // deviceId
-    *reinterpret_cast<uint64_t *>(raw + 0x20)    = _gpuInfo.vramSizeBytes; // vramSizeBytes
-    *reinterpret_cast<uint16_t *>(raw + 0x30)    = 16384U;                 // maxSurfaceWidth
-    *reinterpret_cast<uint16_t *>(raw + 0x32)    = 16384U;                 // maxSurfaceHeight
-    raw[0x47]                                    = (_gpuInfo.displayConnectedMask != 0) ? 1 : 0;
+    *reinterpret_cast<const char **>(raw + 0x00)  = _gpuInfo.chipName;
+    *reinterpret_cast<uint32_t *>(raw + 0x08)    |= 0x00040100U;
+    *reinterpret_cast<uint64_t *>(raw + 0x20)     = _gpuInfo.vramSizeBytes;
+    *reinterpret_cast<uint16_t *>(raw + 0x30)     = 16384U;
+    *reinterpret_cast<uint16_t *>(raw + 0x32)     = 16384U;
+    raw[0x46]                                     = 1;
+    raw[0x47]                                     = (_gpuInfo.displayConnectedMask != 0) ? 1 : 0;
 }
 
 bool NVAccelerator::configureDevice(IOPCIDevice *pci) {
@@ -301,11 +303,11 @@ IOAccelVideoContext2 *NVAccelerator::newVideoContext() {
 }
 
 IOAccelSysMemory *NVAccelerator::newSysMemory() {
-    return nullptr;
+    return NVSysMemory::withAccelerator(this);
 }
 
 IOAccelVidMemory *NVAccelerator::newVidMemory() {
-    return nullptr;
+    return NVVidMemory::withAccelerator(this);
 }
 
 IOAccelResource2 *NVAccelerator::newResource() {

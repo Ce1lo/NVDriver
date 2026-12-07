@@ -39,7 +39,8 @@ class NVDisplayFramebuffer : public IOFramebuffer {
     typedef IOFramebuffer super;
 
 private:
-    static constexpr uint32_t kMaxDisplayModes = 64;
+    static constexpr uint32_t        kMaxDisplayModes = 64;
+    static constexpr IODisplayModeID kOfflineModeId   = 0x3000;
 
     NVRMOpenAdapter       *_adapter          = nullptr;
     IOLock                *_fbLock           = nullptr;
@@ -48,7 +49,7 @@ private:
     uint64_t               _vramApertureSz   = 0;
     NVDisplayModeEntry    *_modes            = nullptr;
     uint32_t               _modeCount        = 0;
-    IODisplayModeID        _currentModeId    = 1;
+    IODisplayModeID        _currentModeId    = kOfflineModeId;
     NvKmsKapiDisplay       _displayHandle    = 0;
     uint8_t                _edidData[NVKMS_KAPI_EDID_BUFFER_SIZE] = {};
     uint32_t               _edidLength       = 0;
@@ -59,9 +60,11 @@ private:
     NVDisplayInterruptSlot _vblIntr          = {};
     NVDisplayInterruptSlot _connectIntr      = {};
 
-    void     populateModesFromNvkmsOrConsole();
-    IOReturn applyNvkmsMode(const NVDisplayModeEntry &entry);
-    void     unregisterVblankLocked();
+    void                       populateModesFromNvkmsOrConsole();
+    const NVDisplayModeEntry  *findModeLocked(IODisplayModeID displayMode) const;
+    IOReturn                   applyNvkmsMode(const NVDisplayModeEntry &entry);
+    void                       disableNvkmsHeadLocked();
+    void                       unregisterVblankLocked();
 
     static void nvkmsVblankCallback(NvU64 clientData, NvU64 timestamp);
 

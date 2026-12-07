@@ -12,6 +12,7 @@
 #include <libkern/OSAtomic.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <pexpert/pexpert.h>
 
@@ -415,7 +416,9 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->adapterLock = IOLockAlloc();
     _adapter->eventLock   = IOSimpleLockAlloc();
     _adapter->workLoop    = IOWorkLoop::workLoop();
-    if (_adapter->adapterLock == nullptr || _adapter->eventLock == nullptr || _adapter->workLoop == nullptr) {
+    _adapter->workQueue   = NVRMOpenRegistry::allocWorkQueue();
+    if (_adapter->adapterLock == nullptr || _adapter->eventLock == nullptr ||
+        _adapter->workLoop == nullptr || _adapter->workQueue == nullptr) {
         teardown();
         return false;
     }
@@ -454,6 +457,8 @@ bool NVRMOpen::start(IOService *provider) {
     nv->subsystem_vendor   = subVendorId;
     nv->subsystem_id       = subDeviceId;
     nv->dma_mask           = 0x00007FFFFFFFFFFFULL;
+    nv->queue              = _adapter->workQueue;
+    nv->cpu_numa_node_id   = -1;
     nv->request_firmware   = NV_TRUE;
     nv->request_fw_client_rm = NV_TRUE;
     nv->allow_fallback_to_monolithic_rm = NV_FALSE;
@@ -501,8 +506,9 @@ bool NVRMOpen::start(IOService *provider) {
 
     publishGpuRegistryProperties();
 
-    // Signal IOAccelerator matching (NVGeForce) that GSP-RM is ready.
+    // Signal IOAccelerator matching (NVGeForce) and re-trigger IOPCIDevice matching.
     _pciDevice->setProperty("LoadAccelerator", kOSBooleanTrue);
+    _pciDevice->registerService();
 
     registerService();
     NVRM_LOG("Started %s at PCI %02x:%02x.%x (BAR0=0x%llx, BAR1=0x%llx [%llu MiB], GSP-RM=%u)",
@@ -530,6 +536,11 @@ void NVRMOpen::teardown() {
     unmapPciBars();
 
     if (_adapter != nullptr) {
+        if (_adapter->workQueue != nullptr) {
+            _adapter->nv.queue = nullptr;
+            NVRMOpenRegistry::freeWorkQueue(_adapter->workQueue);
+            _adapter->workQueue = nullptr;
+        }
         OSSafeReleaseNULL(_adapter->workLoop);
         if (_adapter->eventLock != nullptr) {
             IOSimpleLockFree(_adapter->eventLock);
@@ -691,7 +702,8 @@ void NVRMOpen::teardownInterrupts() {
 bool NVRMOpen::interruptFilter(OSObject *owner, IOFilterInterruptEventSource *sender) {
     (void)sender;
     auto *self = OSDynamicCast(NVRMOpen, owner);
-    if (self == nullptr || self->_adapter == nullptr || !self->_adapter->rmAdapterInit) {
+    // Allow interrupts as soon as RM private state and event locks exist so GSP boot RPCs work.
+    if (self == nullptr || self->_adapter == nullptr || !self->_adapter->rmPrivateInit) {
         return false;
     }
     NvU32 needBottomHalf = 0;
@@ -703,12 +715,14 @@ void NVRMOpen::interruptHandler(OSObject *owner, IOInterruptEventSource *sender,
     (void)sender;
     (void)count;
     auto *self = OSDynamicCast(NVRMOpen, owner);
-    if (self == nullptr || self->_adapter == nullptr || !self->_adapter->rmAdapterInit) {
+    if (self == nullptr || self->_adapter == nullptr || !self->_adapter->rmPrivateInit) {
         return;
     }
     rm_isr_bh(nullptr, &self->_adapter->nv);
     rm_isr_bh_unlocked(nullptr, &self->_adapter->nv);
-    NVRMOpenRegistry::notifyAdapterEvents(self->_adapter, 0xFFFFFFFFU);
+    if (self->_adapter->rmAdapterInit) {
+        NVRMOpenRegistry::notifyAdapterEvents(self->_adapter, 0xFFFFFFFFU);
+    }
 }
 
 void NVRMOpen::rcTimerHandler(OSObject *owner, IOTimerEventSource *sender) {
@@ -733,9 +747,8 @@ bool NVRMOpen::bringupGspRm() {
         NVRM_LOG("rm_init_private_state() failed");
         return false;
     }
-    _adapter->rmPrivateInit = true;
-
     rm_init_event_locks(nullptr, &_adapter->nv);
+    _adapter->rmPrivateInit = true;
 
     if (!rm_init_adapter(nullptr, &_adapter->nv)) {
         NVRM_LOG("rm_init_adapter() failed (verify gsp_tu10x.bin/gsp_ga10x.bin in Contents/Resources)");
@@ -797,7 +810,7 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
 }
 
 bool NVRMOpen::bringupNvkmsAndDisplay() {
-    uint32_t headCount = 1;
+    uint32_t headCount = 0;
 
     if (NVRMOpenRegistry::retainGlobalNvkms()) {
         _nvkmsRef = true;
@@ -824,13 +837,6 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
                 if (kapi.grabOwnership != nullptr && kapi.grabOwnership(dev)) {
                     _adapter->nvkmsOwnerHeld = true;
                 }
-                if (kapi.declareEventInterest != nullptr) {
-                    const NvU32 mask =
-                        (1U << NVKMS_EVENT_TYPE_DPY_CHANGED) |
-                        (1U << NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED) |
-                        (1U << NVKMS_EVENT_TYPE_FLIP_OCCURRED);
-                    kapi.declareEventInterest(dev, mask);
-                }
                 if (kapi.getDeviceResourcesInfo != nullptr) {
                     struct NvKmsKapiDeviceResourcesInfo resInfo = {};
                     if (kapi.getDeviceResourcesInfo(dev, &resInfo) && resInfo.numHeads > 0) {
@@ -843,13 +849,35 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
         }
     }
 
+    // Fall back to a single framebuffer head if NVKMS is unavailable but this GPU owns the boot console.
+    if (headCount == 0 && _adapter->info.bar1PhysAddr != 0 && _adapter->info.bar1Length != 0) {
+        PE_Video consoleInfo = {};
+        IOPlatformExpert *platform = getPlatform();
+        if (platform != nullptr && platform->getConsoleInfo(&consoleInfo) == kIOReturnSuccess &&
+            consoleInfo.v_baseAddr != 0) {
+            const uint64_t cBase = static_cast<uint64_t>(consoleInfo.v_baseAddr);
+            const uint64_t bar1  = _adapter->info.bar1PhysAddr;
+            if (cBase >= bar1 && cBase < (bar1 + _adapter->info.bar1Length)) {
+                headCount = 1;
+            }
+        }
+    }
+
+    _adapter->info.displayConnectedMask = 0;
+    if (headCount == 0) {
+        _adapter->numHeads = 0;
+        NVRM_LOG("Display bringup: heads=0 (no display engine or console aperture)");
+        return _adapter->nvkmsKapiReady;
+    }
+
+    // Attach all hardware heads; heads without a connected display stay in kOfflineModeId until hotplug.
     _adapter->numHeads = headCount;
     for (uint32_t h = 0; h < headCount && h < NVKMS_KAPI_MAX_HEADS; ++h) {
         NVDisplayFramebuffer *fb = NVDisplayFramebuffer::withAdapter(_adapter, h);
         if (fb != nullptr) {
             if (fb->attach(this)) {
                 if (fb->start(this)) {
-                    _framebuffers[_fbCount++]    = fb;
+                    _framebuffers[_fbCount++]      = fb;
                     _adapter->heads[h].framebuffer = fb;
                     fb->registerService();
                 } else {
@@ -861,6 +889,18 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
             }
         }
     }
+
+    if (_adapter->nvkmsKapiReady && _adapter->nvkmsKapiDevice != nullptr &&
+        _adapter->nvkmsKapiTable.declareEventInterest != nullptr) {
+        const NvU32 mask =
+            (1U << NVKMS_EVENT_TYPE_DPY_CHANGED) |
+            (1U << NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED) |
+            (1U << NVKMS_EVENT_TYPE_FLIP_OCCURRED);
+        _adapter->nvkmsKapiTable.declareEventInterest(_adapter->nvkmsKapiDevice, mask);
+    }
+
+    NVRM_LOG("Display bringup: heads=%u, connectedMask=0x%x",
+        _fbCount, _adapter->info.displayConnectedMask);
     return _adapter->nvkmsKapiReady;
 }
 
@@ -924,6 +964,7 @@ void NVRMOpen::teardownNvkmsAndDisplay() {
 void NVRMOpen::publishGpuRegistryProperties() {
     _pciDevice->setProperty("model", _adapter->info.chipName);
     _pciDevice->setProperty("VRAM,totalMB", static_cast<uint64_t>(_adapter->info.vramSizeBytes >> 20), 32);
+    _pciDevice->setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(_adapter->info.displayConnectedMask), 32);
     _pciDevice->setProperty("NVRMArch", static_cast<uint64_t>(_adapter->info.arch), 32);
     _pciDevice->setProperty("NVRMSMVersion", static_cast<uint64_t>(_adapter->info.smVersion), 32);
     _pciDevice->setProperty("NVRMGspActive", _adapter->info.gspRmActive ? kOSBooleanTrue : kOSBooleanFalse);

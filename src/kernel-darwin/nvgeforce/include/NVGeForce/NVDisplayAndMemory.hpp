@@ -133,6 +133,38 @@ public:
     virtual IOMemoryDescriptor *getApertureMemoryDescriptor(unsigned long long *outOffset) APPLE_KEXT_OVERRIDE;
 };
 
+class NVSysMemory : public IOAccelSysMemory {
+    OSDeclareDefaultStructors(NVSysMemory)
+    typedef IOAccelSysMemory super;
+
+private:
+    NVAccelerator *_accel = nullptr;
+
+public:
+    static NVSysMemory *withAccelerator(NVAccelerator *accel);
+    virtual void free() APPLE_KEXT_OVERRIDE;
+};
+
+class NVVidMemory : public IOAccelVidMemory {
+    OSDeclareDefaultStructors(NVVidMemory)
+    typedef IOAccelVidMemory super;
+
+private:
+    NVAccelerator    *_accel     = nullptr;
+    NVRMMemoryHandle *_rmMem     = nullptr;
+    NVRMMemoryDesc    _rmMemDesc = {};
+
+public:
+    static NVVidMemory *withAccelerator(NVAccelerator *accel);
+
+    NVRMMemoryHandle *getRmMemory() const { return _rmMem; }
+
+    virtual void     free() APPLE_KEXT_OVERRIDE;
+    virtual uint64_t getPhysicalSegment(unsigned long long offset, unsigned long long *outLen) APPLE_KEXT_OVERRIDE;
+    virtual bool     allocPhysical() APPLE_KEXT_OVERRIDE;
+    virtual void     deallocPhysical() APPLE_KEXT_OVERRIDE;
+};
+
 class NVMemoryMap : public IOAccelMemoryMap {
     OSDeclareDefaultStructors(NVMemoryMap)
     typedef IOAccelMemoryMap super;
@@ -140,6 +172,7 @@ class NVMemoryMap : public IOAccelMemoryMap {
 private:
     NVAccelerator     *_accel        = nullptr;
     NVRMMemoryHandle  *_rmMem        = nullptr;
+    NVRMMemoryHandle  *_boundVidMem  = nullptr;
     NVRMVASpaceHandle *_boundVaspace = nullptr;
     uint64_t           _mappedGpuVa  = 0;
 

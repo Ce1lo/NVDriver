@@ -517,6 +517,97 @@ IOMemoryDescriptor *NVResource::getApertureMemoryDescriptor(unsigned long long *
     return _apertureDesc;
 }
 
+OSDefineMetaClassAndStructors(NVSysMemory, super)
+
+NVSysMemory *NVSysMemory::withAccelerator(NVAccelerator *accel) {
+    if (accel == nullptr) {
+        return nullptr;
+    }
+    // IOAcceleratorFamily2 calls init(IOGraphicsAccelerator2*) on the returned object.
+    auto *m = OSTypeAlloc(NVSysMemory);
+    if (m == nullptr) {
+        return nullptr;
+    }
+    m->_accel = accel;
+    return m;
+}
+
+void NVSysMemory::free() {
+    _accel = nullptr;
+    super::free();
+}
+
+OSDefineMetaClassAndStructors(NVVidMemory, super)
+
+NVVidMemory *NVVidMemory::withAccelerator(NVAccelerator *accel) {
+    if (accel == nullptr) {
+        return nullptr;
+    }
+    // IOAcceleratorFamily2 calls init(accel, shared, res, size, priv) on the returned object.
+    auto *m = OSTypeAlloc(NVVidMemory);
+    if (m == nullptr) {
+        return nullptr;
+    }
+    m->_accel = accel;
+    return m;
+}
+
+void NVVidMemory::free() {
+    deallocPhysical();
+    _accel = nullptr;
+    super::free();
+}
+
+bool NVVidMemory::allocPhysical() {
+    if (_rmMem != nullptr) {
+        return true;
+    }
+    if (_accel == nullptr || _accel->getRmAdapter() == nullptr) {
+        return false;
+    }
+    const uint64_t len = getLength();
+    if (len == 0) {
+        return false;
+    }
+    const IOReturn rc = nvrm_kpi_alloc_memory(
+        _accel->getRmAdapter(), len,
+        NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_WRITE_COMB,
+        &_rmMem, &_rmMemDesc);
+    if (rc != kIOReturnSuccess || _rmMem == nullptr) {
+        _rmMem = nullptr;
+        memset(&_rmMemDesc, 0, sizeof(_rmMemDesc));
+        return false;
+    }
+    return true;
+}
+
+void NVVidMemory::deallocPhysical() {
+    if (_rmMem != nullptr && _accel != nullptr && _accel->getRmAdapter() != nullptr) {
+        nvrm_kpi_free_memory(_accel->getRmAdapter(), _rmMem);
+    }
+    _rmMem = nullptr;
+    memset(&_rmMemDesc, 0, sizeof(_rmMemDesc));
+}
+
+uint64_t NVVidMemory::getPhysicalSegment(unsigned long long offset, unsigned long long *outLen) {
+    if (_rmMem == nullptr || offset >= _rmMemDesc.sizeBytes) {
+        if (outLen != nullptr) {
+            *outLen = 0;
+        }
+        return 0;
+    }
+    if (outLen != nullptr) {
+        *outLen = _rmMemDesc.sizeBytes - offset;
+    }
+    if (_accel != nullptr) {
+        const NVRMGpuInfo &info = _accel->getGpuInfo();
+        if (info.bar1PhysAddr != 0 && _rmMemDesc.physOrDmaAddr + offset < info.bar1Length) {
+            return info.bar1PhysAddr + _rmMemDesc.physOrDmaAddr + offset;
+        }
+    }
+    return _rmMemDesc.physOrDmaAddr + offset;
+}
+
 OSDefineMetaClassAndStructors(NVMemoryMap, super)
 
 NVMemoryMap *NVMemoryMap::withAccelerator(NVAccelerator *accel) {
@@ -554,6 +645,25 @@ bool NVMemoryMap::commitIntoGPUPageTable() {
     const auto *memObj  = *reinterpret_cast<const IOAccelMemory *const *>(raw + kAccelMemMapMemoryOff);
     auto       *taskObj = *reinterpret_cast<IOAccelTask *const *>(raw + kAccelMemMapTaskOff);
 
+    auto *nvTask = OSDynamicCast(NVTask, taskObj);
+    NVRMVASpaceHandle *vas = (nvTask != nullptr) ? nvTask->getRmVASpace() : nullptr;
+
+    // VidMemory already owns an RM VIDMEM allocation; map it directly without host page import.
+    const auto *vidMem = OSDynamicCast(NVVidMemory, const_cast<IOAccelMemory *>(memObj));
+    if (vidMem != nullptr && vidMem->getRmMemory() != nullptr) {
+        uint64_t mappedVa = 0;
+        const IOReturn mapRc = nvrm_kpi_map_gpu_va(
+            _accel->getRmAdapter(), vas, vidMem->getRmMemory(), gpuVa, 0, length, 0, &mappedVa);
+        if (mapRc != kIOReturnSuccess || mappedVa == 0) {
+            return false;
+        }
+        _rmMem        = nullptr;
+        _boundVidMem  = vidMem->getRmMemory();
+        _boundVaspace = vas;
+        _mappedGpuVa  = mappedVa;
+        return true;
+    }
+
     uint64_t *physPages = nullptr;
     uint32_t  pageCount = 0;
     if (!extractPagesFromAccelMemory(memObj, length, &physPages, &pageCount)) {
@@ -570,9 +680,6 @@ bool NVMemoryMap::commitIntoGPUPageTable() {
         return false;
     }
 
-    auto *nvTask = OSDynamicCast(NVTask, taskObj);
-    NVRMVASpaceHandle *vas = (nvTask != nullptr) ? nvTask->getRmVASpace() : nullptr;
-
     uint64_t mappedVa = 0;
     const IOReturn mapRc = nvrm_kpi_map_gpu_va(
         _accel->getRmAdapter(), vas, rmMem, gpuVa, 0,
@@ -583,19 +690,24 @@ bool NVMemoryMap::commitIntoGPUPageTable() {
     }
 
     _rmMem        = rmMem;
+    _boundVidMem  = nullptr;
     _boundVaspace = vas;
     _mappedGpuVa  = mappedVa;
     return true;
 }
 
 void NVMemoryMap::releaseFromGPUPageTable() {
-    if (_accel != nullptr && _accel->getRmAdapter() != nullptr && _rmMem != nullptr) {
-        if (_mappedGpuVa != 0) {
-            nvrm_kpi_unmap_gpu_va(_accel->getRmAdapter(), _boundVaspace, _rmMem, _mappedGpuVa);
+    if (_accel != nullptr && _accel->getRmAdapter() != nullptr) {
+        NVRMMemoryHandle *mappedHandle = (_rmMem != nullptr) ? _rmMem : _boundVidMem;
+        if (mappedHandle != nullptr && _mappedGpuVa != 0) {
+            nvrm_kpi_unmap_gpu_va(_accel->getRmAdapter(), _boundVaspace, mappedHandle, _mappedGpuVa);
         }
-        nvrm_kpi_free_memory(_accel->getRmAdapter(), _rmMem);
+        if (_rmMem != nullptr) {
+            nvrm_kpi_free_memory(_accel->getRmAdapter(), _rmMem);
+        }
     }
     _rmMem        = nullptr;
+    _boundVidMem  = nullptr;
     _boundVaspace = nullptr;
     _mappedGpuVa  = 0;
 }

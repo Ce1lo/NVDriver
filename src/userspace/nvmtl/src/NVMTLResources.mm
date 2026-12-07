@@ -12,7 +12,8 @@
 static uint32_t resourceCacheMode(MTLResourceOptions options)
 {
     MTLCPUCacheMode mode = static_cast<MTLCPUCacheMode>(options & MTLResourceCPUCacheModeMask);
-    return (mode == MTLCPUCacheModeWriteCombined) ? 1u : 0u;
+    // IOAccelNewResourceArgs::cache_mode uses IOKit map cache bits [11:8] (kIOMapWriteCombineCache = 0x400).
+    return (mode == MTLCPUCacheModeWriteCombined) ? 0x400u : 0u;
 }
 
 static NVMTLTextureDim toHwTexDim(MTLTextureType type)
@@ -107,6 +108,26 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op)
     }
 }
 
+static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res)
+{
+    if (!res) {
+        return nullptr;
+    }
+    if ([res respondsToSelector:@selector(resourceRef)]) {
+        IOAccelResourceRef ref = [res resourceRef];
+        if (ref) {
+            return ref;
+        }
+    }
+    const NVMTLDynamicABI *abi = nvmtl_get_abi();
+    if (abi->ivarResourceRes >= 0) {
+        const uint8_t *raw = reinterpret_cast<const uint8_t *>((__bridge const void *)res);
+        return *reinterpret_cast<const IOAccelResourceRef *>(
+            raw + abi->ivarResourceRes + kNVMTLResourcePrivateRefOff);
+    }
+    return nullptr;
+}
+
 @implementation NVMTLBuffer {
     __weak NVMTLDevice *_nvDevice;
 }
@@ -122,12 +143,13 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op)
         return nil;
     }
 
-    NSUInteger alignedLen = (length + 255u) & ~static_cast<NSUInteger>(255u);
+    NSUInteger alignedLen = (length + 4095u) & ~static_cast<NSUInteger>(4095u);
     IOAccelNewResourceArgs args = {};
-    args.data.type = 0u;
+    args.data.type = 0x40u;
     args.data.cache_mode = resourceCacheMode(options);
-    args.data.resident_size = alignedLen;
+    args.data.version_tag = 1u;
     args.data.virtual_size = alignedLen;
+    args.data.resident_size = alignedLen;
 
     void *ptrArg = noCopy ? const_cast<void *>(bytes) : nullptr;
     self = [super initWithDevice:device
@@ -241,22 +263,25 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op)
         return nil;
     }
 
+    uint64_t alignedSize = (layout.size_bytes + 4095ull) & ~4095ull;
     IOAccelNewResourceArgs args = {};
-    args.data.type = 1u;
+    args.data.type = 0x40u;
     args.data.cache_mode = resourceCacheMode(descriptor.resourceOptions);
-    args.data.plane_width = layout.width;
-    args.data.plane_height = layout.height;
-    args.data.plane_bytes_per_row = layout.levels[0].row_stride_bytes;
-    args.data.resident_size = layout.size_bytes;
-    args.data.virtual_size = layout.size_bytes;
+    args.data.plane_width = static_cast<uint16_t>(layout.width);
+    args.data.plane_height = static_cast<uint16_t>(layout.height);
+    args.data.plane_pitch = layout.levels[0].row_stride_bytes;
+    args.data.version_tag = 1u;
+    args.data.virtual_size = alignedSize;
+    args.data.resident_size = alignedSize;
 
     self = [super initWithDevice:device
                       descriptor:descriptor
-                      sysMemSize:static_cast<NSUInteger>(layout.size_bytes)
+                      sysMemSize:static_cast<NSUInteger>(alignedSize)
                   sysMemRowBytes:layout.levels[0].row_stride_bytes
                       vidMemSize:0u
                   vidMemRowBytes:0u
-                            args:&args];
+                            args:&args
+                        argsSize:sizeof(args)];
     if (!self) {
         return nil;
     }
@@ -265,15 +290,17 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op)
     _layout = layout;
     _baseGpuVa = [self gpuAddress];
 
+    if ([self respondsToSelector:@selector(virtualAddress)]) {
+        _cpuBase = [self virtualAddress];
+    }
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    if (abi->ivarResourceRes >= 0 && abi->resourceGetDataBytes) {
-        const uint8_t *raw = reinterpret_cast<const uint8_t *>((__bridge const void *)self);
-        IOAccelResourceRef resRef = *reinterpret_cast<const IOAccelResourceRef *>(raw + abi->ivarResourceRes);
-        if (resRef) {
+    IOAccelResourceRef resRef = resolveIOAccelResourceRef(self);
+    if (resRef) {
+        if (!_cpuBase && abi->resourceGetDataBytes) {
             _cpuBase = abi->resourceGetDataBytes(resRef);
-            if (_baseGpuVa == 0u && abi->resourceGetGpuVa) {
-                _baseGpuVa = abi->resourceGetGpuVa(resRef);
-            }
+        }
+        if (_baseGpuVa == 0u && abi->resourceGetGpuVa) {
+            _baseGpuVa = abi->resourceGetGpuVa(resRef);
         }
     }
 
@@ -319,22 +346,25 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op)
         return nil;
     }
 
+    uint64_t alignedSize = (layout.size_bytes + 4095ull) & ~4095ull;
     IOAccelNewResourceArgs args = {};
-    args.data.type = 2u;
-    args.data.plane_width = layout.width;
-    args.data.plane_height = layout.height;
-    args.data.plane_bytes_per_row = static_cast<uint32_t>(rowBytes);
+    args.data.type = 0x82u;
+    args.data.plane_width = static_cast<uint16_t>(layout.width);
+    args.data.plane_height = static_cast<uint16_t>(layout.height);
+    args.data.plane_pitch = static_cast<uint32_t>(rowBytes);
+    args.data.version_tag = 1u;
     args.data.surface_id = IOSurfaceGetID(iosurface);
     args.data.surface_plane = static_cast<uint32_t>(plane);
-    args.data.resident_size = layout.size_bytes;
-    args.data.virtual_size = layout.size_bytes;
+    args.data.virtual_size = alignedSize;
+    args.data.resident_size = alignedSize;
 
     self = [super initWithDevice:device
                       descriptor:descriptor
                        iosurface:iosurface
                            plane:plane
                            field:0u
-                            args:&args];
+                            args:&args
+                        argsSize:sizeof(args)];
     if (!self) {
         return nil;
     }
@@ -383,10 +413,26 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op)
         return nil;
     }
 
+    uint64_t alignedSize = (layout.size_bytes + 4095ull) & ~4095ull;
+    IOAccelNewResourceArgs args = {};
+    args.data.type = 0x40u;
+    args.data.cache_mode = resourceCacheMode(descriptor.resourceOptions);
+    args.data.plane_width = static_cast<uint16_t>(layout.width);
+    args.data.plane_height = static_cast<uint16_t>(layout.height);
+    args.data.plane_pitch = static_cast<uint32_t>(bytesPerRow);
+    args.data.version_tag = 1u;
+    args.data.virtual_size = alignedSize;
+    args.data.resident_size = alignedSize;
+
     self = [super initWithBuffer:buffer
                       descriptor:descriptor
-                          offset:offset
-                     bytesPerRow:bytesPerRow];
+                    sysMemOffset:offset
+                  sysMemRowBytes:bytesPerRow
+                      vidMemSize:0u
+                  vidMemRowBytes:0u
+                            args:&args
+                        argsSize:sizeof(args)
+                 isStrideTexture:YES];
     if (!self) {
         return nil;
     }

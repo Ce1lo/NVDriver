@@ -557,6 +557,126 @@ protected:
 };
 static_assert(sizeof(IOAccelResource2) == 384, "ABI sizeof mismatch for IOAccelResource2");
 
+class IOAccelMemory : public OSObject {
+    OSDeclareAbstractStructors(IOAccelMemory)
+public:
+    virtual void release() const APPLE_KEXT_OVERRIDE;
+    virtual void free() APPLE_KEXT_OVERRIDE;
+
+    virtual bool init(IOGraphicsAccelerator2*);
+    virtual uint64_t getLength() const { return *reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(this) + 0x40); }
+    virtual uint64_t getDirtySize() const = 0;
+    virtual uint64_t getResidentSize() const = 0;
+    virtual IOAccelMemoryMap* createMappingInTask(IOAccelTask*, unsigned int);
+    virtual IOAccelMemoryMap* createMappingInTaskAtAddressLength(IOAccelTask*, unsigned int, unsigned long long, unsigned long long);
+    virtual IOReturn prepare();
+    virtual void complete();
+    virtual uint64_t getPhysicalSegment(unsigned long long, unsigned long long*) = 0;
+    virtual IOReturn setPurgeable(unsigned int, unsigned int*) = 0;
+    virtual void setTag(unsigned int) = 0;
+    virtual unsigned int getTag() = 0;
+    virtual bool matchForReuse(void*, unsigned long long) = 0;
+    virtual void _RESERVEDIOAccelMemory0();
+    virtual void _RESERVEDIOAccelMemory1();
+    virtual void _RESERVEDIOAccelMemory2();
+    virtual void _RESERVEDIOAccelMemory3();
+    virtual void _RESERVEDIOAccelMemory4();
+    virtual void _RESERVEDIOAccelMemory5();
+    virtual IOReturn wire() = 0;
+    virtual void unwire() = 0;
+    virtual void orphanIt();
+    virtual void unorphanIt(IOAccelShared2*);
+    virtual void increment_wire_count() = 0;
+    virtual void decrement_wire_count() = 0;
+
+protected:
+    uint8_t _ioaccel_opaque_IOAccelMemory[160];
+};
+static_assert(sizeof(IOAccelMemory) == 176, "ABI sizeof mismatch for IOAccelMemory");
+
+class IOAccelSysMemory : public IOAccelMemory {
+    OSDeclareAbstractStructors(IOAccelSysMemory)
+public:
+    virtual void free() APPLE_KEXT_OVERRIDE;
+    virtual bool init(IOGraphicsAccelerator2*) APPLE_KEXT_OVERRIDE;
+    virtual uint64_t getDirtySize() const APPLE_KEXT_OVERRIDE;
+    virtual uint64_t getResidentSize() const APPLE_KEXT_OVERRIDE;
+    virtual void complete() APPLE_KEXT_OVERRIDE;
+    virtual uint64_t getPhysicalSegment(unsigned long long, unsigned long long*) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn setPurgeable(unsigned int, unsigned int*) APPLE_KEXT_OVERRIDE;
+    virtual void setTag(unsigned int tag) APPLE_KEXT_OVERRIDE {
+        void* md = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(this) + 0xd0);
+        if (md != nullptr) {
+            using SetTagFn = void (*)(void*, unsigned int);
+            (*reinterpret_cast<const SetTagFn* const*>(md))[0x1d0 / sizeof(void*)](md, tag);
+        }
+    }
+    virtual unsigned int getTag() APPLE_KEXT_OVERRIDE {
+        void* md = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(this) + 0xd0);
+        if (md == nullptr) {
+            return 0;
+        }
+        using GetTagFn = unsigned int (*)(void*);
+        return (*reinterpret_cast<const GetTagFn* const*>(md))[0x1d8 / sizeof(void*)](md);
+    }
+    virtual bool matchForReuse(void*, unsigned long long) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn wire() APPLE_KEXT_OVERRIDE;
+    virtual void unwire() APPLE_KEXT_OVERRIDE;
+    virtual void orphanIt() APPLE_KEXT_OVERRIDE;
+    virtual void unorphanIt(IOAccelShared2*) APPLE_KEXT_OVERRIDE;
+    virtual void increment_wire_count() APPLE_KEXT_OVERRIDE;
+    virtual void decrement_wire_count() APPLE_KEXT_OVERRIDE;
+
+    virtual void _RESERVEDIOAccelSysMemory0();
+    virtual void _RESERVEDIOAccelSysMemory1();
+    virtual void _RESERVEDIOAccelSysMemory2();
+    virtual void _RESERVEDIOAccelSysMemory3();
+    virtual void _RESERVEDIOAccelSysMemory4();
+    virtual void _RESERVEDIOAccelSysMemory5();
+
+protected:
+    uint8_t _ioaccel_opaque_IOAccelSysMemory[232];
+};
+static_assert(sizeof(IOAccelSysMemory) == 408, "ABI sizeof mismatch for IOAccelSysMemory");
+
+class IOAccelVidMemory : public IOAccelMemory {
+    OSDeclareAbstractStructors(IOAccelVidMemory)
+public:
+    virtual void free() APPLE_KEXT_OVERRIDE;
+    virtual uint64_t getDirtySize() const APPLE_KEXT_OVERRIDE;
+    virtual uint64_t getResidentSize() const APPLE_KEXT_OVERRIDE;
+    virtual IOReturn prepare() APPLE_KEXT_OVERRIDE;
+    virtual void complete() APPLE_KEXT_OVERRIDE;
+    virtual IOReturn setPurgeable(unsigned int, unsigned int*) APPLE_KEXT_OVERRIDE;
+    virtual void setTag(unsigned int tag) APPLE_KEXT_OVERRIDE {
+        *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(this) + 0xc0) = tag;
+    }
+    virtual unsigned int getTag() APPLE_KEXT_OVERRIDE {
+        return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(this) + 0xc0);
+    }
+    virtual bool matchForReuse(void*, unsigned long long) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn wire() APPLE_KEXT_OVERRIDE;
+    virtual void unwire() APPLE_KEXT_OVERRIDE;
+    virtual void orphanIt() APPLE_KEXT_OVERRIDE;
+    virtual void unorphanIt(IOAccelShared2*) APPLE_KEXT_OVERRIDE;
+    virtual void increment_wire_count() APPLE_KEXT_OVERRIDE;
+    virtual void decrement_wire_count() APPLE_KEXT_OVERRIDE;
+
+    virtual bool init(IOGraphicsAccelerator2*, IOAccelShared2*, IOAccelResource2*, unsigned long long, void*);
+    virtual bool allocPhysical() = 0;
+    virtual void deallocPhysical() = 0;
+    virtual void _RESERVEDIOAccelVidMemory0();
+    virtual void _RESERVEDIOAccelVidMemory1();
+    virtual void _RESERVEDIOAccelVidMemory2();
+    virtual void _RESERVEDIOAccelVidMemory3();
+    virtual void _RESERVEDIOAccelVidMemory4();
+    virtual void _RESERVEDIOAccelVidMemory5();
+
+protected:
+    uint8_t _ioaccel_opaque_IOAccelVidMemory[96];
+};
+static_assert(sizeof(IOAccelVidMemory) == 272, "ABI sizeof mismatch for IOAccelVidMemory");
+
 class IOAccelMemoryMap : public OSObject {
     OSDeclareAbstractStructors(IOAccelMemoryMap)
 public:

@@ -32,6 +32,7 @@ extern "C" {
 #include <nvkms-kapi.h>
 }
 
+struct os_work_queue;
 class NVDisplayFramebuffer;
 
 static constexpr uint32_t kNVRMMaxAdapters       = 8;
@@ -96,6 +97,7 @@ struct NVRMOpenAdapter {
     IOFilterInterruptEventSource  *intrSources[kNVRMMaxMsixVectors];
     uint32_t                       intrCount;
     IOTimerEventSource            *rcTimer;
+    os_work_queue                 *workQueue;
     IOLock                        *adapterLock;
     IOSimpleLock                  *eventLock;
     NVRMEventSlot                  eventSlots[kNVRMMaxEventCallbacks];
@@ -136,6 +138,8 @@ void releaseGlobalNvkms();
 
 IOLock *getKernelMapLock();
 IOLock *getNvkmsLock();
+os_work_queue *allocWorkQueue();
+void           freeWorkQueue(os_work_queue *queue);
 
 bool registerAdapter(NVRMOpenAdapter *adapter);
 void unregisterAdapter(NVRMOpenAdapter *adapter);
