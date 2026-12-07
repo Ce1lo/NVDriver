@@ -48,6 +48,34 @@
                ReferencedContainer = "container:NVDriver.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "CC6641D930C67DF00031E87D"
+               BuildableName = "NVMesaNAK"
+               BlueprintName = "NVMesaNAK"
+               ReferencedContainer = "container:NVDriver.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "CC6641DE30C67DF00031E87D"
+               BuildableName = "libnvair2nak.dylib"
+               BlueprintName = "NVAir2Nak"
+               ReferencedContainer = "container:NVDriver.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
    <TestAction

@@ -1,0 +1,409 @@
+//
+// nvair_internal.hpp
+// NVAir2Nak
+//
+// Copyright © 2026 lzhoang2801. All rights reserved.
+//
+
+#ifndef NVAIR2NIR_INTERNAL_HPP
+#define NVAIR2NIR_INTERNAL_HPP
+
+#include "nvair2nir/nvair2nir.h"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace nvair {
+
+static constexpr uint32_t kInvalidId = 0xFFFFFFFFu;
+
+enum class TypeKind : uint8_t {
+    Void = 0,
+    Half,
+    Float,
+    Double,
+    BFloat,
+    Integer,
+    Pointer,
+    OpaquePointer,
+    Vector,
+    Array,
+    Struct,
+    Function,
+    Label,
+    Metadata,
+    Token,
+    Opaque,
+};
+
+struct AirType {
+    TypeKind kind = TypeKind::Void;
+    uint32_t bit_width = 0;
+    uint32_t addrspace = 0;
+    uint32_t elem_type = kInvalidId;
+    uint64_t num_elems = 0;
+    uint32_t ret_type = kInvalidId;
+    bool is_packed = false;
+    bool is_vararg = false;
+    std::string name;
+    std::vector<uint32_t> fields;
+};
+
+enum class ValueKind : uint8_t {
+    Unknown = 0,
+    GlobalVar,
+    Function,
+    Argument,
+    ConstInt,
+    ConstFloat,
+    ConstNull,
+    ConstUndef,
+    ConstAggregate,
+    ConstData,
+    ConstExpr,
+    Instruction,
+    BasicBlock,
+};
+
+struct AirValue {
+    ValueKind kind = ValueKind::Unknown;
+    uint32_t type_id = kInvalidId;
+    std::string name;
+    uint64_t int_val = 0;
+    uint64_t float_bits = 0;
+    uint32_t addrspace = 0;
+    uint32_t global_init_val = kInvalidId;
+    uint32_t global_elem_type = kInvalidId;
+    uint32_t func_index = kInvalidId;
+    uint32_t arg_index = kInvalidId;
+    uint32_t inst_index = kInvalidId;
+    uint32_t bb_index = kInvalidId;
+    bool is_constant_global = false;
+    std::vector<uint32_t> elements;
+    std::vector<uint64_t> data_elems;
+    uint32_t expr_op = 0;
+    uint32_t expr_subop = 0;
+    uint32_t expr_type_id = kInvalidId;
+    std::vector<uint32_t> expr_operands;
+};
+
+enum class InstOp : uint8_t {
+    Nop = 0,
+    BinOp,
+    UnOp,
+    Cast,
+    Gep,
+    Select,
+    ExtractElt,
+    InsertElt,
+    ShuffleVec,
+    Cmp,
+    Ret,
+    Br,
+    Switch,
+    Unreachable,
+    Phi,
+    Alloca,
+    Load,
+    Store,
+    Call,
+    ExtractVal,
+    InsertVal,
+    AtomicRmw,
+    CmpXchg,
+    Fence,
+    Freeze,
+};
+
+enum class BinOpKind : uint8_t {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    UDiv = 3,
+    SDiv = 4,
+    URem = 5,
+    SRem = 6,
+    Shl = 7,
+    LShr = 8,
+    AShr = 9,
+    And = 10,
+    Or = 11,
+    Xor = 12,
+    FAdd = 20,
+    FSub = 21,
+    FMul = 22,
+    FDiv = 23,
+    FRem = 24,
+};
+
+enum class CastKind : uint8_t {
+    Trunc = 0,
+    ZExt = 1,
+    SExt = 2,
+    FPToUI = 3,
+    FPToSI = 4,
+    UIToFP = 5,
+    SIToFP = 6,
+    FPTrunc = 7,
+    FPExt = 8,
+    PtrToInt = 9,
+    IntToPtr = 10,
+    BitCast = 11,
+    AddrSpaceCast = 12,
+};
+
+enum class AtomicOpKind : uint8_t {
+    Xchg = 0,
+    Add = 1,
+    Sub = 2,
+    And = 3,
+    Nand = 4,
+    Or = 5,
+    Xor = 6,
+    Max = 7,
+    Min = 8,
+    UMax = 9,
+    UMin = 10,
+    FAdd = 11,
+    FSub = 12,
+    FMax = 13,
+    FMin = 14,
+};
+
+struct AirInst {
+    InstOp op = InstOp::Nop;
+    uint32_t result_val = kInvalidId;
+    uint32_t type_id = kInvalidId;
+    uint32_t explicit_type_id = kInvalidId;
+    uint32_t subop = 0;
+    uint32_t align = 0;
+    uint32_t fast_math = 0;
+    uint32_t atomic_ordering = 0;
+    bool is_volatile = false;
+    bool is_fcmp = false;
+    bool is_inbounds = false;
+    uint32_t true_bb = kInvalidId;
+    uint32_t false_bb = kInvalidId;
+    uint32_t switch_default_bb = kInvalidId;
+    std::vector<uint32_t> operands;
+    std::vector<uint32_t> indices;
+    std::vector<uint64_t> switch_vals;
+    std::vector<uint32_t> switch_bbs;
+    std::vector<uint32_t> phi_bbs;
+};
+
+struct AirBasicBlock {
+    uint32_t id = 0;
+    std::vector<uint32_t> insts;
+    std::vector<uint32_t> preds;
+    std::vector<uint32_t> succs;
+};
+
+struct AirFunction {
+    uint32_t val_id = kInvalidId;
+    uint32_t func_type_id = kInvalidId;
+    std::string name;
+    bool is_declaration = true;
+    uint32_t module_val_base = 0;
+    std::vector<uint32_t> arg_vals;
+    std::vector<AirValue> local_values;
+    std::vector<AirInst> insts;
+    std::vector<AirBasicBlock> blocks;
+};
+
+struct AirModule;
+
+const AirValue *get_value(const AirModule &mod, const AirFunction *fn, uint32_t id);
+
+enum class MdKind : uint8_t {
+    Null = 0,
+    String,
+    Tuple,
+    Value,
+};
+
+struct AirMetadata {
+    MdKind kind = MdKind::Null;
+    std::string str;
+    uint32_t value_id = kInvalidId;
+    uint32_t value_type_id = kInvalidId;
+    std::vector<uint32_t> operands;
+};
+
+struct AirModule {
+    std::string target_triple;
+    std::string data_layout;
+    std::string source_filename;
+    std::vector<AirType> types;
+    std::vector<AirValue> values;
+    std::vector<AirFunction> functions;
+    std::vector<AirMetadata> metadata;
+    std::unordered_map<std::string, std::vector<uint32_t>> named_metadata;
+    std::unordered_map<uint32_t, uint32_t> func_const_globals;
+
+    uint32_t find_function(const std::string &name) const;
+    uint64_t type_size_bytes(uint32_t ty_id) const;
+    uint64_t type_align_bytes(uint32_t ty_id) const;
+    uint64_t struct_field_offset(uint32_t struct_ty, uint32_t field_idx) const;
+};
+
+enum class ArgSemantic : uint8_t {
+    Unknown = 0,
+    Buffer,
+    IndirectBuffer,
+    Texture,
+    Sampler,
+    Threadgroup,
+    StageInput,
+    Position,
+    VertexId,
+    InstanceId,
+    BaseVertex,
+    BaseInstance,
+    ThreadPosInGrid,
+    ThreadPosInThreadgroup,
+    ThreadgroupPosInGrid,
+    ThreadIndexInThreadgroup,
+    ThreadIndexInSimdgroup,
+    SimdgroupIndexInThreadgroup,
+    ThreadsPerGrid,
+    ThreadgroupsPerGrid,
+    ThreadsPerThreadgroup,
+    ThreadsPerSimdgroup,
+    SimdgroupsPerThreadgroup,
+    FrontFacing,
+    SampleId,
+    SampleMask,
+    PrimitiveId,
+    PointCoord,
+    BarycentricCoord,
+    Layer,
+    ViewportIndex,
+    BufferSize,
+    ObjectPayload,
+    Unused,
+};
+
+enum class OutSemantic : uint8_t {
+    Unknown = 0,
+    Position,
+    PointSize,
+    RenderTarget,
+    Depth,
+    SampleMask,
+    ClipDistance,
+    Layer,
+    ViewportIndex,
+    UserOutput,
+};
+
+struct AirArgDesc {
+    uint32_t arg_index = 0;
+    ArgSemantic semantic = ArgSemantic::Unknown;
+    NVAirAccess access = NVAIR_ACCESS_READ;
+    NVAirInterpMode interp = NVAIR_INTERP_SMOOTH;
+    uint32_t location_index = 0;
+    uint32_t array_size = 1;
+    uint32_t address_space = 0;
+    uint32_t elem_size = 0;
+    uint32_t buffer_size = 0;
+    uint32_t user_loc = 0;
+    bool unused = false;
+    std::string name;
+    std::string attr_name;
+    std::string type_name;
+};
+
+struct AirOutDesc {
+    uint32_t field_index = 0;
+    OutSemantic semantic = OutSemantic::Unknown;
+    uint32_t index = 0;
+    uint32_t user_loc = 0;
+    std::string name;
+    std::string attr_name;
+    std::string type_name;
+};
+
+struct AirEntryPoint {
+    NVAirStage stage = NVAIR_STAGE_UNKNOWN;
+    uint32_t func_index = kInvalidId;
+    std::string name;
+    uint16_t air_version[3] = {0, 0, 0};
+    uint16_t metal_version[3] = {0, 0, 0};
+    uint16_t workgroup_size[3] = {1, 1, 1};
+    bool has_fixed_workgroup_size = false;
+    uint16_t max_vertices = 0;
+    uint16_t max_primitives = 0;
+    uint8_t mesh_topology = 4;
+    bool early_fragment_tests = false;
+    std::vector<AirArgDesc> args;
+    std::vector<AirOutDesc> outputs;
+};
+
+struct MetallibSlice {
+    NVAirMetallibEntry entry;
+    const uint8_t *bitcode_ptr = nullptr;
+    size_t bitcode_size = 0;
+};
+
+NVAirStatus parse_metallib_container(
+    const uint8_t *data,
+    size_t size,
+    std::vector<MetallibSlice> &out_slices,
+    std::string &out_err);
+
+NVAirStatus parse_llvm_bitcode(
+    const uint8_t *data,
+    size_t size,
+    AirModule &out_mod,
+    std::string &out_err);
+
+NVAirStatus decode_air_entry_points(
+    const AirModule &mod,
+    std::vector<AirEntryPoint> &out_entries,
+    std::string &out_err);
+
+struct CacheRecord {
+    uint8_t sm = 0;
+    uint8_t stage = 0;
+    uint8_t num_gprs = 0;
+    uint8_t num_control_barriers = 0;
+    uint32_t max_warps_per_sm = 0;
+    uint32_t num_instrs = 0;
+    uint64_t num_static_cycles = 0;
+    uint32_t slm_size = 0;
+    uint32_t crs_size = 0;
+    uint32_t smem_size = 0;
+    uint16_t local_size[3] = {0, 0, 0};
+    bool writes_depth = false;
+    bool early_fragment_tests = false;
+    bool writes_layer = false;
+    bool writes_point_size = false;
+    uint32_t sph[32] = {};
+    NVAirReflection reflection = {};
+    std::vector<uint8_t> code;
+    std::string asm_str;
+};
+
+void compute_compile_cache_key(
+    uint8_t sm,
+    const uint8_t *bitcode,
+    size_t bitcode_size,
+    const NVAirCompileOptions *opts,
+    uint8_t out_key[32]);
+
+bool cache_load_record(
+    const char *cache_dir,
+    const uint8_t key[32],
+    CacheRecord &out_rec);
+
+bool cache_store_record(
+    const char *cache_dir,
+    const uint8_t key[32],
+    const CacheRecord &rec);
+
+}
+
+#endif
