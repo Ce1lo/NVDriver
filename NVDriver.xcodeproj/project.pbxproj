@@ -40,6 +40,14 @@
 		CC6641FB30C67DF00031E87D /* air_to_nir.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC6641F430C67DF00031E87D /* air_to_nir.cpp */; };
 		CC6641FC30C67DF00031E87D /* nvair_nak_pipeline.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC6641F530C67DF00031E87D /* nvair_nak_pipeline.cpp */; };
 		CC6641FD30C67DF00031E87D /* nvair_cache.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC6641F630C67DF00031E87D /* nvair_cache.cpp */; };
+		CC83082830C690A3002A95C0 /* nvmtl_formats.c in Sources */ = {isa = PBXBuildFile; fileRef = CC83082030C690A3002A95C0 /* nvmtl_formats.c */; };
+		CC83082930C690A3002A95C0 /* nvmtl_descriptors.c in Sources */ = {isa = PBXBuildFile; fileRef = CC83082130C690A3002A95C0 /* nvmtl_descriptors.c */; };
+		CC83082A30C690A3002A95C0 /* nvmtl_hw_encoder.c in Sources */ = {isa = PBXBuildFile; fileRef = CC83082230C690A3002A95C0 /* nvmtl_hw_encoder.c */; };
+		CC83082B30C690A3002A95C0 /* NVMTLDevice.mm in Sources */ = {isa = PBXBuildFile; fileRef = CC83082330C690A3002A95C0 /* NVMTLDevice.mm */; };
+		CC83082C30C690A3002A95C0 /* NVMTLResources.mm in Sources */ = {isa = PBXBuildFile; fileRef = CC83082430C690A3002A95C0 /* NVMTLResources.mm */; };
+		CC83082D30C690A3002A95C0 /* NVMTLPipeline.mm in Sources */ = {isa = PBXBuildFile; fileRef = CC83082530C690A3002A95C0 /* NVMTLPipeline.mm */; };
+		CC83082E30C690A3002A95C0 /* NVMTLCommandQueue.mm in Sources */ = {isa = PBXBuildFile; fileRef = CC83082630C690A3002A95C0 /* NVMTLCommandQueue.mm */; };
+		CC83082F30C690A3002A95C0 /* NVMTLEncoders.mm in Sources */ = {isa = PBXBuildFile; fileRef = CC83082730C690A3002A95C0 /* NVMTLEncoders.mm */; };
 		CCF4361A30C6459900B7FB76 /* nvrm_os_interface.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4360330C6459900B7FB76 /* nvrm_os_interface.cpp */; };
 		CCF4361B30C6459900B7FB76 /* nvrm_nv_interface.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4360430C6459900B7FB76 /* nvrm_nv_interface.cpp */; };
 		CCF4361C30C6459900B7FB76 /* nvrm_nvkms_os.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4360530C6459900B7FB76 /* nvrm_nvkms_os.cpp */; };
@@ -62,6 +70,20 @@
 			proxyType = 1;
 			remoteGlobalIDString = CC6641D930C67DF00031E87D;
 			remoteInfo = NVMesaNAK;
+		};
+		CC83081330C690A3002A95C0 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = CCF435CE30C6459900B7FB76 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CC6641D930C67DF00031E87D;
+			remoteInfo = NVMesaNAK;
+		};
+		CC83081530C690A3002A95C0 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = CCF435CE30C6459900B7FB76 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CC6641DE30C67DF00031E87D;
+			remoteInfo = NVAir2Nak;
 		};
 		CCF435EA30C6459900B7FB76 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -92,6 +114,19 @@
 		CC6641F430C67DF00031E87D /* air_to_nir.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = air_to_nir.cpp; sourceTree = "<group>"; };
 		CC6641F530C67DF00031E87D /* nvair_nak_pipeline.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvair_nak_pipeline.cpp; sourceTree = "<group>"; };
 		CC6641F630C67DF00031E87D /* nvair_cache.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvair_cache.cpp; sourceTree = "<group>"; };
+		CC83081B30C690A3002A95C0 /* NVMTLDriver.bundle */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NVMTLDriver.bundle; sourceTree = BUILT_PRODUCTS_DIR; };
+		CC83081C30C690A3002A95C0 /* Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		CC83081D30C690A3002A95C0 /* nvmtl_hw.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = nvmtl_hw.h; sourceTree = "<group>"; };
+		CC83081E30C690A3002A95C0 /* nvmtl_private_abi.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = nvmtl_private_abi.hpp; sourceTree = "<group>"; };
+		CC83081F30C690A3002A95C0 /* nvmtl_internal.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = nvmtl_internal.hpp; sourceTree = "<group>"; };
+		CC83082030C690A3002A95C0 /* nvmtl_formats.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = nvmtl_formats.c; sourceTree = "<group>"; };
+		CC83082130C690A3002A95C0 /* nvmtl_descriptors.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = nvmtl_descriptors.c; sourceTree = "<group>"; };
+		CC83082230C690A3002A95C0 /* nvmtl_hw_encoder.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = nvmtl_hw_encoder.c; sourceTree = "<group>"; };
+		CC83082330C690A3002A95C0 /* NVMTLDevice.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = NVMTLDevice.mm; sourceTree = "<group>"; };
+		CC83082430C690A3002A95C0 /* NVMTLResources.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = NVMTLResources.mm; sourceTree = "<group>"; };
+		CC83082530C690A3002A95C0 /* NVMTLPipeline.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = NVMTLPipeline.mm; sourceTree = "<group>"; };
+		CC83082630C690A3002A95C0 /* NVMTLCommandQueue.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = NVMTLCommandQueue.mm; sourceTree = "<group>"; };
+		CC83082730C690A3002A95C0 /* NVMTLEncoders.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = NVMTLEncoders.mm; sourceTree = "<group>"; };
 		CCF435FC30C6459900B7FB76 /* NVRMOpen.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NVRMOpen.kext; sourceTree = BUILT_PRODUCTS_DIR; };
 		CCF435FD30C6459900B7FB76 /* NVGeForce.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NVGeForce.kext; sourceTree = BUILT_PRODUCTS_DIR; };
 		CCF435FE30C6459900B7FB76 /* Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -125,6 +160,13 @@
 
 /* Begin PBXFrameworksBuildPhase section */
 		CC6641E330C67DF00031E87D /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CC83080E30C690A3002A95C0 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -191,12 +233,57 @@
 			path = src;
 			sourceTree = "<group>";
 		};
+		CC83081730C690A3002A95C0 /* NVMTLDriver */ = {
+			isa = PBXGroup;
+			children = (
+				CC83081C30C690A3002A95C0 /* Info.plist */,
+				CC83081830C690A3002A95C0 /* include */,
+				CC83081A30C690A3002A95C0 /* src */,
+			);
+			name = NVMTLDriver;
+			path = "src/userspace/nvmtl";
+			sourceTree = "<group>";
+		};
+		CC83081830C690A3002A95C0 /* include */ = {
+			isa = PBXGroup;
+			children = (
+				CC83081930C690A3002A95C0 /* nvmtl */,
+			);
+			path = include;
+			sourceTree = "<group>";
+		};
+		CC83081930C690A3002A95C0 /* nvmtl */ = {
+			isa = PBXGroup;
+			children = (
+				CC83081D30C690A3002A95C0 /* nvmtl_hw.h */,
+			);
+			path = nvmtl;
+			sourceTree = "<group>";
+		};
+		CC83081A30C690A3002A95C0 /* src */ = {
+			isa = PBXGroup;
+			children = (
+				CC83081E30C690A3002A95C0 /* nvmtl_private_abi.hpp */,
+				CC83081F30C690A3002A95C0 /* nvmtl_internal.hpp */,
+				CC83082030C690A3002A95C0 /* nvmtl_formats.c */,
+				CC83082130C690A3002A95C0 /* nvmtl_descriptors.c */,
+				CC83082230C690A3002A95C0 /* nvmtl_hw_encoder.c */,
+				CC83082330C690A3002A95C0 /* NVMTLDevice.mm */,
+				CC83082430C690A3002A95C0 /* NVMTLResources.mm */,
+				CC83082530C690A3002A95C0 /* NVMTLPipeline.mm */,
+				CC83082630C690A3002A95C0 /* NVMTLCommandQueue.mm */,
+				CC83082730C690A3002A95C0 /* NVMTLEncoders.mm */,
+			);
+			path = src;
+			sourceTree = "<group>";
+		};
 		CCF435EE30C6459900B7FB76 = {
 			isa = PBXGroup;
 			children = (
 				CCF435EF30C6459900B7FB76 /* NVRMOpen */,
 				CCF435F330C6459900B7FB76 /* NVGeForce */,
 				CC6641E830C67DF00031E87D /* NVAir2Nak */,
+				CC83081730C690A3002A95C0 /* NVMTLDriver */,
 				CCF435F830C6459900B7FB76 /* Tools */,
 				CCF435F930C6459900B7FB76 /* Docs */,
 				CCF435FA30C6459900B7FB76 /* Products */,
@@ -326,6 +413,7 @@
 				CCF435FC30C6459900B7FB76 /* NVRMOpen.kext */,
 				CCF435FD30C6459900B7FB76 /* NVGeForce.kext */,
 				CC6641EC30C67DF00031E87D /* libnvair2nak.dylib */,
+				CC83081B30C690A3002A95C0 /* NVMTLDriver.bundle */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -346,6 +434,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				CC6641F730C67DF00031E87D /* nvair2nir.h in Headers */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CC83080F30C690A3002A95C0 /* Headers */ = {
+			isa = PBXHeadersBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -384,6 +479,28 @@
 			productName = nvair2nak;
 			productReference = CC6641EC30C67DF00031E87D /* libnvair2nak.dylib */;
 			productType = "com.apple.product-type.library.dynamic";
+		};
+		CC83080930C690A3002A95C0 /* NVMTLDriver */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CC83080A30C690A3002A95C0 /* Build configuration list for PBXNativeTarget "NVMTLDriver" */;
+			buildPhases = (
+				CC83080D30C690A3002A95C0 /* Sources */,
+				CC83080E30C690A3002A95C0 /* Frameworks */,
+				CC83080F30C690A3002A95C0 /* Headers */,
+				CC83081030C690A3002A95C0 /* Resources */,
+				CC83081130C690A3002A95C0 /* Embed NVAir2Nak */,
+				CC83081230C690A3002A95C0 /* Archive */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				CC83081430C690A3002A95C0 /* PBXTargetDependency */,
+				CC83081630C690A3002A95C0 /* PBXTargetDependency */,
+			);
+			name = NVMTLDriver;
+			productName = NVMTLDriver;
+			productReference = CC83081B30C690A3002A95C0 /* NVMTLDriver.bundle */;
+			productType = "com.apple.product-type.bundle";
 		};
 		CCF435D730C6459900B7FB76 /* NVRMOpen */ = {
 			isa = PBXNativeTarget;
@@ -441,6 +558,9 @@
 					CC6641DE30C67DF00031E87D = {
 						CreatedOnToolsVersion = 15.0;
 					};
+					CC83080930C690A3002A95C0 = {
+						CreatedOnToolsVersion = 15.0;
+					};
 					CCF435D230C6459900B7FB76 = {
 						CreatedOnToolsVersion = 15.0;
 					};
@@ -470,11 +590,19 @@
 				CCF435E130C6459900B7FB76 /* NVGeForce */,
 				CC6641D930C67DF00031E87D /* NVMesaNAK */,
 				CC6641DE30C67DF00031E87D /* NVAir2Nak */,
+				CC83080930C690A3002A95C0 /* NVMTLDriver */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		CC83081030C690A3002A95C0 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		CCF435DE30C6459900B7FB76 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -509,6 +637,7 @@
 				"$(MESA_NAK_LIB_DIR)/libnvidia_headers.a",
 				"$(MESA_NAK_LIB_DIR)/libnak.a",
 				"$(MESA_NAK_LIB_DIR)/libnak_rs.a",
+				"$(MESA_NAK_LIB_DIR)/libnil_rs.a",
 				"$(MESA_NAK_LIB_DIR)/gen/nouveau/nil/nil.h",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -529,6 +658,38 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
 			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
+		};
+		CC83081130C690A3002A95C0 /* Embed NVAir2Nak */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(BUILD_DIR)/$(CONFIGURATION)/NVAir2Nak/libnvair2nak.dylib",
+			);
+			name = "Embed NVAir2Nak";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/libnvair2nak.dylib",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\nSRC_DYLIB=\"${BUILD_DIR}/${CONFIGURATION}/NVAir2Nak/libnvair2nak.dylib\"\nif [ ! -f \"${SRC_DYLIB}\" ]; then exit 0; fi\nFW_DIR=\"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\nmkdir -p \"${FW_DIR}\"\ncp -f \"${SRC_DYLIB}\" \"${FW_DIR}/libnvair2nak.dylib\"\n";
+		};
+		CC83081230C690A3002A95C0 /* Archive */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = Archive;
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nEMBEDDED_DYLIB=\"${FULL_PRODUCT_NAME}/Contents/Frameworks/libnvair2nak.dylib\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x \"${EXECUTABLE_PATH}\"\n  if [ -f \"${EMBEDDED_DYLIB}\" ]; then strip -x \"${EMBEDDED_DYLIB}\"; fi\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  if [ -f \"${EMBEDDED_DYLIB}\" ]; then\n    /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${EMBEDDED_DYLIB}\"\n  fi\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
 		};
 		CCF435D630C6459900B7FB76 /* Build OGKM Core */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -611,6 +772,21 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		CC83080D30C690A3002A95C0 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CC83082830C690A3002A95C0 /* nvmtl_formats.c in Sources */,
+				CC83082930C690A3002A95C0 /* nvmtl_descriptors.c in Sources */,
+				CC83082A30C690A3002A95C0 /* nvmtl_hw_encoder.c in Sources */,
+				CC83082B30C690A3002A95C0 /* NVMTLDevice.mm in Sources */,
+				CC83082C30C690A3002A95C0 /* NVMTLResources.mm in Sources */,
+				CC83082D30C690A3002A95C0 /* NVMTLPipeline.mm in Sources */,
+				CC83082E30C690A3002A95C0 /* NVMTLCommandQueue.mm in Sources */,
+				CC83082F30C690A3002A95C0 /* NVMTLEncoders.mm in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		CCF435DB30C6459900B7FB76 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -644,6 +820,16 @@
 			isa = PBXTargetDependency;
 			target = CC6641D930C67DF00031E87D /* NVMesaNAK */;
 			targetProxy = CC6641E630C67DF00031E87D /* PBXContainerItemProxy */;
+		};
+		CC83081430C690A3002A95C0 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = CC6641D930C67DF00031E87D /* NVMesaNAK */;
+			targetProxy = CC83081330C690A3002A95C0 /* PBXContainerItemProxy */;
+		};
+		CC83081630C690A3002A95C0 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = CC6641DE30C67DF00031E87D /* NVAir2Nak */;
+			targetProxy = CC83081530C690A3002A95C0 /* PBXContainerItemProxy */;
 		};
 		CCF435EB30C6459900B7FB76 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
@@ -874,7 +1060,283 @@
 				PRODUCT_NAME = nvair2nak;
 				PUBLIC_HEADERS_FOLDER_PATH = include/nvair2nir;
 				SKIP_INSTALL = YES;
+				STRIP_INSTALLED_PRODUCT = NO;
 				STRIP_STYLE = "non-global";
+			};
+			name = Release;
+		};
+		CC83080B30C690A3002A95C0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				CODE_SIGN_STYLE = Manual;
+				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/$(TARGET_NAME)";
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = "$(MODULE_VERSION)";
+				DEPLOYMENT_POSTPROCESSING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"HAVE_PTHREAD=1",
+					"HAVE_FUNC_ATTRIBUTE_PACKED=1",
+					"HAVE_FUNC_ATTRIBUTE_UNUSED=1",
+					"HAVE_FUNC_ATTRIBUTE_FORMAT=1",
+					"HAVE_FUNC_ATTRIBUTE_MALLOC=1",
+					"HAVE_FUNC_ATTRIBUTE_NORETURN=1",
+					"HAVE_FUNC_ATTRIBUTE_CONST=1",
+					"HAVE_FUNC_ATTRIBUTE_PURE=1",
+					"HAVE_FUNC_ATTRIBUTE_RETURNS_NONNULL=1",
+					"HAVE_FUNC_ATTRIBUTE_WARN_UNUSED_RESULT=1",
+					"HAVE___BUILTIN_BSWAP32=1",
+					"HAVE___BUILTIN_BSWAP64=1",
+					"HAVE___BUILTIN_CLZ=1",
+					"HAVE___BUILTIN_CLZLL=1",
+					"HAVE___BUILTIN_EXPECT=1",
+					"HAVE___BUILTIN_FFS=1",
+					"HAVE___BUILTIN_FFSLL=1",
+					"HAVE___BUILTIN_POPCOUNT=1",
+					"HAVE___BUILTIN_POPCOUNTLL=1",
+					"HAVE___BUILTIN_UNREACHABLE=1",
+					"HAVE___BUILTIN_TYPES_COMPATIBLE_P=1",
+					"HAVE_UINT128=1",
+					"HAVE_STRUCT_TIMESPEC=1",
+					"HAVE_TIMESPEC_GET=1",
+					"__STDC_CONSTANT_MACROS",
+					"__STDC_FORMAT_MACROS",
+					"__STDC_LIMIT_MACROS",
+					"$(inherited)",
+				);
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/src/userspace/nvmtl/include",
+					"$(PROJECT_DIR)/src/userspace/nvmtl/src",
+					"$(PROJECT_DIR)/src/userspace/nvair2nir/include",
+				);
+				INFOPLIST_FILE = "src/userspace/nvmtl/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MARKETING_VERSION = "$(MODULE_VERSION)";
+				MODULE_VERSION = 1.0.0;
+				OTHER_CFLAGS = (
+					"-Wno-gnu-zero-variadic-macro-arguments",
+					"-isystem",
+					"$(MESA_NAK_LIB_DIR)/gen",
+					"-isystem",
+					"$(MESA_NAK_LIB_DIR)/gen/util",
+					"-isystem",
+					"$(MESA_NAK_LIB_DIR)/gen/util/format",
+					"-isystem",
+					"$(MESA_NAK_LIB_DIR)/gen/nouveau/headers",
+					"-isystem",
+					"$(MESA_NAK_LIB_DIR)/gen/nouveau/nil",
+					"-isystem",
+					"$(MESA_ROOT)/include",
+					"-isystem",
+					"$(MESA_ROOT)/src",
+					"-isystem",
+					"$(MESA_ROOT)/src/util",
+					"-isystem",
+					"$(MESA_ROOT)/src/nouveau/headers",
+					"-isystem",
+					"$(MESA_ROOT)/src/nouveau/headers/nvidia/classes",
+				);
+				OTHER_CPLUSPLUSFLAGS = (
+					"$(OTHER_CFLAGS)",
+					"-Wno-nullability-completeness",
+				);
+				OTHER_LDFLAGS = (
+					"-framework",
+					Foundation,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					IOKit,
+					"-framework",
+					IOSurface,
+					"-framework",
+					Metal,
+					"$(BUILD_DIR)/$(CONFIGURATION)/NVAir2Nak/libnvair2nak.dylib",
+					"$(MESA_NAK_LIB_DIR)/libnil_rs.a",
+					"$(MESA_NAK_LIB_DIR)/libnvidia_headers.a",
+					"$(MESA_NAK_LIB_DIR)/libmesa_util.a",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelDevice",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelDevice",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelCommandQueue",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelCommandQueue",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelCommandBuffer",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelCommandBuffer",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelBuffer",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelBuffer",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelTexture",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelTexture",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelRenderCommandEncoder",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelRenderCommandEncoder",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelComputeCommandEncoder",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelComputeCommandEncoder",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelBlitCommandEncoder",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelBlitCommandEncoder",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelFence",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelFence",
+					"-Wl,-U,_OBJC_CLASS_$__MTLSamplerState",
+					"-Wl,-U,_OBJC_METACLASS_$__MTLSamplerState",
+					"-Wl,-U,_OBJC_CLASS_$__MTLDepthStencilState",
+					"-Wl,-U,_OBJC_METACLASS_$__MTLDepthStencilState",
+					"-Wl,-U,_OBJC_CLASS_$__MTLRenderPipelineState",
+					"-Wl,-U,_OBJC_METACLASS_$__MTLRenderPipelineState",
+					"-Wl,-U,_OBJC_CLASS_$__MTLComputePipelineState",
+					"-Wl,-U,_OBJC_METACLASS_$__MTLComputePipelineState",
+					"-Wl,-U,_OBJC_CLASS_$__MTLHeap",
+					"-Wl,-U,_OBJC_METACLASS_$__MTLHeap",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.lzhoang2801.NVMTLDriver;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = bundle;
+			};
+			name = Debug;
+		};
+		CC83080C30C690A3002A95C0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				CODE_SIGN_STYLE = Manual;
+				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/$(TARGET_NAME)";
+				CURRENT_PROJECT_VERSION = "$(MODULE_VERSION)";
+				DEAD_CODE_STRIPPING = YES;
+				DEPLOYMENT_POSTPROCESSING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"NDEBUG=1",
+					"HAVE_PTHREAD=1",
+					"HAVE_FUNC_ATTRIBUTE_PACKED=1",
+					"HAVE_FUNC_ATTRIBUTE_UNUSED=1",
+					"HAVE_FUNC_ATTRIBUTE_FORMAT=1",
+					"HAVE_FUNC_ATTRIBUTE_MALLOC=1",
+					"HAVE_FUNC_ATTRIBUTE_NORETURN=1",
+					"HAVE_FUNC_ATTRIBUTE_CONST=1",
+					"HAVE_FUNC_ATTRIBUTE_PURE=1",
+					"HAVE_FUNC_ATTRIBUTE_RETURNS_NONNULL=1",
+					"HAVE_FUNC_ATTRIBUTE_WARN_UNUSED_RESULT=1",
+					"HAVE___BUILTIN_BSWAP32=1",
+					"HAVE___BUILTIN_BSWAP64=1",
+					"HAVE___BUILTIN_CLZ=1",
+					"HAVE___BUILTIN_CLZLL=1",
+					"HAVE___BUILTIN_EXPECT=1",
+					"HAVE___BUILTIN_FFS=1",
+					"HAVE___BUILTIN_FFSLL=1",
+					"HAVE___BUILTIN_POPCOUNT=1",
+					"HAVE___BUILTIN_POPCOUNTLL=1",
+					"HAVE___BUILTIN_UNREACHABLE=1",
+					"HAVE___BUILTIN_TYPES_COMPATIBLE_P=1",
+					"HAVE_UINT128=1",
+					"HAVE_STRUCT_TIMESPEC=1",
+					"HAVE_TIMESPEC_GET=1",
+					"__STDC_CONSTANT_MACROS",
+					"__STDC_FORMAT_MACROS",
+					"__STDC_LIMIT_MACROS",
+				);
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/src/userspace/nvmtl/include",
+					"$(PROJECT_DIR)/src/userspace/nvmtl/src",
+					"$(PROJECT_DIR)/src/userspace/nvair2nir/include",
+				);
+				INFOPLIST_FILE = "src/userspace/nvmtl/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MARKETING_VERSION = "$(MODULE_VERSION)";
+				MODULE_VERSION = 1.0.0;
+				OTHER_CFLAGS = (
+					"-Wno-gnu-zero-variadic-macro-arguments",
+					"-isystem",
+					"$(MESA_NAK_LIB_DIR)/gen",
+					"-isystem",
+					"$(MESA_NAK_LIB_DIR)/gen/util",
+					"-isystem",
+					"$(MESA_NAK_LIB_DIR)/gen/util/format",
+					"-isystem",
+					"$(MESA_NAK_LIB_DIR)/gen/nouveau/headers",
+					"-isystem",
+					"$(MESA_NAK_LIB_DIR)/gen/nouveau/nil",
+					"-isystem",
+					"$(MESA_ROOT)/include",
+					"-isystem",
+					"$(MESA_ROOT)/src",
+					"-isystem",
+					"$(MESA_ROOT)/src/util",
+					"-isystem",
+					"$(MESA_ROOT)/src/nouveau/headers",
+					"-isystem",
+					"$(MESA_ROOT)/src/nouveau/headers/nvidia/classes",
+				);
+				OTHER_CPLUSPLUSFLAGS = (
+					"$(OTHER_CFLAGS)",
+					"-Wno-nullability-completeness",
+				);
+				OTHER_LDFLAGS = (
+					"-framework",
+					Foundation,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					IOKit,
+					"-framework",
+					IOSurface,
+					"-framework",
+					Metal,
+					"$(BUILD_DIR)/$(CONFIGURATION)/NVAir2Nak/libnvair2nak.dylib",
+					"$(MESA_NAK_LIB_DIR)/libnil_rs.a",
+					"$(MESA_NAK_LIB_DIR)/libnvidia_headers.a",
+					"$(MESA_NAK_LIB_DIR)/libmesa_util.a",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelDevice",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelDevice",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelCommandQueue",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelCommandQueue",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelCommandBuffer",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelCommandBuffer",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelBuffer",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelBuffer",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelTexture",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelTexture",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelRenderCommandEncoder",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelRenderCommandEncoder",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelComputeCommandEncoder",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelComputeCommandEncoder",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelBlitCommandEncoder",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelBlitCommandEncoder",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelFence",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelFence",
+					"-Wl,-U,_OBJC_CLASS_$__MTLSamplerState",
+					"-Wl,-U,_OBJC_METACLASS_$__MTLSamplerState",
+					"-Wl,-U,_OBJC_CLASS_$__MTLDepthStencilState",
+					"-Wl,-U,_OBJC_METACLASS_$__MTLDepthStencilState",
+					"-Wl,-U,_OBJC_CLASS_$__MTLRenderPipelineState",
+					"-Wl,-U,_OBJC_METACLASS_$__MTLRenderPipelineState",
+					"-Wl,-U,_OBJC_CLASS_$__MTLComputePipelineState",
+					"-Wl,-U,_OBJC_METACLASS_$__MTLComputePipelineState",
+					"-Wl,-U,_OBJC_CLASS_$__MTLHeap",
+					"-Wl,-U,_OBJC_METACLASS_$__MTLHeap",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.lzhoang2801.NVMTLDriver;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRIP_INSTALLED_PRODUCT = NO;
+				STRIP_STYLE = "non-global";
+				WRAPPER_EXTENSION = bundle;
 			};
 			name = Release;
 		};
@@ -1249,6 +1711,15 @@
 			buildConfigurations = (
 				CC6641E030C67DF00031E87D /* Debug */,
 				CC6641E130C67DF00031E87D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CC83080A30C690A3002A95C0 /* Build configuration list for PBXNativeTarget "NVMTLDriver" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CC83080B30C690A3002A95C0 /* Debug */,
+				CC83080C30C690A3002A95C0 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

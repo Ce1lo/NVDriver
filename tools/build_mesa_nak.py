@@ -5,9 +5,10 @@ Builds static libraries directly from unmodified upstream Mesa sources
 (zero libdrm dependency, zero upstream source patches):
   - libmesa_util.a     (src/c11 + src/util + src/util/blake3 + src/util/format)
   - libnir.a           (src/compiler + src/compiler/nir + Rust C helpers/wrappers)
-  - libnvidia_headers.a (src/nouveau/headers pushbuffer tables)
+  - libnvidia_headers.a (src/nouveau/headers pushbuffer tables + nil_format_table)
   - libnak.a           (src/nouveau/compiler C NIR lowering passes)
   - libnak_rs.a        (src/nouveau/compiler/nak Rust compiler + SPH + QMD)
+  - libnil_rs.a        (src/nouveau/nil Rust tiling + TIC/image layout)
   - gen/               (generated NIR, NAK, and NIL C headers)
 
 Works identically in:
@@ -1038,6 +1039,35 @@ def generate_mesa_sources(
         cmd.extend(bindgen_clang_args)
         run_checked(cmd, env=env)
 
+    nil_bindings_rs = gen / "nouveau/nil/nil_bindings.rs"
+    if not nil_bindings_rs.is_file():
+        cmd = [bindgen, str(nil_src / "nil_bindings.h")] + bindgen_base_args + [
+            "--allowlist-function",
+            "drm_format_mod_block_linear_2D",
+            "--allowlist-function",
+            "drm_mod_is_nvidia",
+            "--allowlist-type",
+            "nil_format_support_flags",
+            "--allowlist-type",
+            "nv_device_info",
+            "--allowlist-type",
+            "nv_device_type",
+            "--allowlist-type",
+            "nv_zcull_device_info",
+            "--allowlist-type",
+            "pipe_swizzle",
+            "--allowlist-var",
+            "nil_format_table",
+            "--allowlist-var",
+            "drm_format_mod_invalid",
+            "--allowlist-var",
+            "drm_format_mod_linear",
+            "-o",
+            str(nil_bindings_rs),
+            "--",
+        ] + bindgen_clang_args
+        run_checked(cmd, env=env)
+
     print("[mesa-nak] codegen complete in {:.1f}s".format(time.time() - t0), flush=True)
 
     return {
@@ -1055,6 +1085,8 @@ def generate_mesa_sources(
         "util_bindings_c": util_bindings_c,
         "compiler_bindings_c": compiler_bindings_c,
         "nak_bindings_rs": nak_bindings_rs,
+        "nil_fmt_c": nil_fmt_c,
+        "nil_bindings_rs": nil_bindings_rs,
     }
 
 
@@ -1397,44 +1429,99 @@ def build_rust_crates(
         pm_util_proc,
         pm_nak_ir_proc,
     ] + list((mesa / "src/nouveau/compiler/nak").glob("*.rs"))
-    if out_nak_rs.is_file():
-        out_mt = out_nak_rs.stat().st_mtime
-        if all(p.is_file() and out_mt >= p.stat().st_mtime for p in nak_deps):
-            print("[mesa-nak] {} up to date".format(out_nak_rs.name), flush=True)
-            return out_nak_rs
-    cmd = [
-        rustc,
-        "--crate-name",
-        "nak_rs",
-        "--crate-type",
-        "staticlib",
-        "--edition=2021",
-    ] + opt_flags + RUST_COMMON_LINTS
-    if target_triple:
-        cmd.extend(["--target", target_triple])
-    cmd.extend(
-        [
-            "-L", "dependency=" + str(tgt_dir),
-            "-L", "dependency=" + str(host_dir),
-            "--extern", "paste=" + str(pm_paste),
-            "--extern", "rustc_hash=" + str(r_rustc_hash),
-            "--extern", "compiler=" + str(r_compiler),
-            "--extern", "mesa_util=" + str(r_mesa_util),
-            "--extern", "mesa_util_proc=" + str(pm_util_proc),
-            "--extern", "nvidia_headers=" + str(r_nvh),
-            "--extern", "nak_bindings=" + str(r_nak_bind),
-            "--extern", "nak_ir_proc=" + str(pm_nak_ir_proc),
-            "--extern", "nak_latencies=" + str(r_lat),
-            str(mesa / "src/nouveau/compiler/nak/lib.rs"),
-            "-o",
-            str(out_nak_rs),
-        ]
+    nak_uptodate = out_nak_rs.is_file() and all(
+        p.is_file() and out_nak_rs.stat().st_mtime >= p.stat().st_mtime for p in nak_deps
     )
-    run_checked(cmd, env=env)
-    print(
-        "[mesa-nak] built {} ({:.1f}s)".format(out_nak_rs.name, time.time() - t0),
-        flush=True,
+    if nak_uptodate:
+        print("[mesa-nak] {} up to date".format(out_nak_rs.name), flush=True)
+    else:
+        cmd = [
+            rustc,
+            "--crate-name",
+            "nak_rs",
+            "--crate-type",
+            "staticlib",
+            "--edition=2021",
+        ] + opt_flags + RUST_COMMON_LINTS
+        if target_triple:
+            cmd.extend(["--target", target_triple])
+        cmd.extend(
+            [
+                "-L", "dependency=" + str(tgt_dir),
+                "-L", "dependency=" + str(host_dir),
+                "--extern", "paste=" + str(pm_paste),
+                "--extern", "rustc_hash=" + str(r_rustc_hash),
+                "--extern", "compiler=" + str(r_compiler),
+                "--extern", "mesa_util=" + str(r_mesa_util),
+                "--extern", "mesa_util_proc=" + str(pm_util_proc),
+                "--extern", "nvidia_headers=" + str(r_nvh),
+                "--extern", "nak_bindings=" + str(r_nak_bind),
+                "--extern", "nak_ir_proc=" + str(pm_nak_ir_proc),
+                "--extern", "nak_latencies=" + str(r_lat),
+                str(mesa / "src/nouveau/compiler/nak/lib.rs"),
+                "-o",
+                str(out_nak_rs),
+            ]
+        )
+        run_checked(cmd, env=env)
+        print(
+            "[mesa-nak] built {} ({:.1f}s)".format(out_nak_rs.name, time.time() - t0),
+            flush=True,
+        )
+
+    r_nil_bind = tgt_dir / "libnil_rs_bindings.rlib"
+    rustc_cmd(
+        "nil_rs_bindings",
+        "rlib",
+        gen_info["nil_bindings_rs"],  # type: ignore[arg-type]
+        r_nil_bind,
+        "2021",
+        [],
+        for_target=True,
     )
+
+    out_nil_rs = out_dir / "libnil_rs.a"
+    nil_deps = [
+        r_mesa_util,
+        r_nvh,
+        r_nil_bind,
+        pm_paste,
+    ] + list((mesa / "src/nouveau/nil").glob("*.rs"))
+    nil_uptodate = out_nil_rs.is_file() and all(
+        p.is_file() and out_nil_rs.stat().st_mtime >= p.stat().st_mtime for p in nil_deps
+    )
+    if nil_uptodate:
+        print("[mesa-nak] {} up to date".format(out_nil_rs.name), flush=True)
+    else:
+        t1 = time.time()
+        cmd = [
+            rustc,
+            "--crate-name",
+            "nil",
+            "--crate-type",
+            "staticlib",
+            "--edition=2021",
+        ] + opt_flags + RUST_COMMON_LINTS
+        if target_triple:
+            cmd.extend(["--target", target_triple])
+        cmd.extend(
+            [
+                "-L", "dependency=" + str(tgt_dir),
+                "-L", "dependency=" + str(host_dir),
+                "--extern", "paste=" + str(pm_paste),
+                "--extern", "mesa_util=" + str(r_mesa_util),
+                "--extern", "nvidia_headers=" + str(r_nvh),
+                "--extern", "nil_rs_bindings=" + str(r_nil_bind),
+                str(mesa / "src/nouveau/nil/lib.rs"),
+                "-o",
+                str(out_nil_rs),
+            ]
+        )
+        run_checked(cmd, env=env)
+        print(
+            "[mesa-nak] built {} ({:.1f}s)".format(out_nil_rs.name, time.time() - t1),
+            flush=True,
+        )
     return out_nak_rs
 
 
@@ -1599,8 +1686,11 @@ def main(argv: list[str] | None = None) -> int:
         args.jobs,
     )
 
-    # 3. libnvidia_headers.a
-    nvh_srcs: list[tuple[Path, list[str]]] = [(mesa / "src/nouveau/headers/nv_push.c", [])]
+    # 3. libnvidia_headers.a (pushbuffer tables + NIL format table)
+    nvh_srcs: list[tuple[Path, list[str]]] = [
+        (mesa / "src/nouveau/headers/nv_push.c", []),
+        (gen_info["nil_fmt_c"], []),  # type: ignore[list-item]
+    ]
     for cf in gen_info["nvh_c_files"]:  # type: ignore[attr-defined]
         nvh_srcs.append((cf, []))
     compile_c_archive(

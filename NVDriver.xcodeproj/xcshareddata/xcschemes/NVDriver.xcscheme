@@ -76,6 +76,20 @@
                ReferencedContainer = "container:NVDriver.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "CC83080930C690A3002A95C0"
+               BuildableName = "NVMTLDriver.bundle"
+               BlueprintName = "NVMTLDriver"
+               ReferencedContainer = "container:NVDriver.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
    <TestAction
