@@ -1,0 +1,68 @@
+# NVDriver
+
+A macOS GPU driver stack for modern GSP-RM NVIDIA GPUs, built over unmodified upstream [NVIDIA/open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules) and [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (`NIR` / `NAK` / `NIL`).
+
+> [!NOTE]
+> NVDriver is under active development. Use at your own risk and keep a working recovery path available.
+
+#### Components
+
+| Component | Role |
+|---|---|
+| `NVRMOpen.kext` | GSP-RM core, PCI/BAR management, and firmware loader over upstream OGKM |
+| `NVGeForce.kext` | Darwin accelerator, command queues, and VRAM/GART paging |
+| `NVMTLDriver.bundle` | Metal userspace plugin and AIR-to-NAK shader compiler over upstream Mesa |
+
+#### Compatibility
+
+NVDriver is compatible with macOS Ventura 13 up to macOS Tahoe 26.
+
+Supported GSP-RM NVIDIA GPU architectures:
+
+| Architecture | Chip Families |
+|---|---|
+| Turing | `TU10x` / `TU11x` |
+| Ampere | `GA10x` |
+| Ada Lovelace | `AD10x` |
+| Blackwell | `GB10x` / `GB20x` |
+
+#### Boot Arguments
+
+- `-nvrmoff` to disable `NVRMOpen`
+- `-nvrmdbg` to enable debug logging (Debug builds)
+- `-nvnomtl` to disable Metal plugin registration on `NVGeForce`
+
+#### Installation
+
+1. Add kexts to OpenCore `EFI/OC/Kexts` (`Kernel -> Add`) in this exact order:
+   1. `Lilu.kext`
+   2. `AMFIAnchor.kext`
+   3. `NVDriverAnchor.kext`
+2. From the extracted release folder, install the kexts and Metal bundle:
+   ```sh
+   sudo rm -rf /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle
+   sudo ditto NVRMOpen.kext /Library/Extensions/NVRMOpen.kext
+   sudo ditto NVGeForce.kext /Library/Extensions/NVGeForce.kext
+   sudo ditto NVMTLDriver.bundle /Library/GPUBundles/NVMTLDriver.bundle
+   sudo chown -R root:wheel /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle
+   sudo chmod -R 755 /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle
+   sudo xattr -cr /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle
+   sudo kmutil load -p /Library/Extensions/NVRMOpen.kext -p /Library/Extensions/NVGeForce.kext
+   ```
+   If macOS prompts for extension approval, open **System Settings -> Privacy & Security** and click **Allow** (or run `sudo kmutil rebuild` if already approved).
+3. Reboot.
+
+To uninstall, remove the installed bundles and rebuild the `AuxKC`:
+
+```sh
+sudo rm -rf /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle
+sudo kmutil rebuild
+```
+
+#### Credits
+
+- [Apple](https://www.apple.com) for macOS
+- [NVIDIA](https://www.nvidia.com) for [open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules)
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) for `NIR`, `NAK`, and `NIL`
+- [Acidanthera](https://github.com/acidanthera) for [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) and [Lilu](https://github.com/acidanthera/Lilu)
+- [b00t0x](https://github.com/b00t0x) for [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor)

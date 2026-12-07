@@ -1,0 +1,11 @@
+.DS_Store
+DerivedData
+xcuserdata
+*.xcworkspace
+build/
+/MacKernelSDK
+/mesa-crates
+/.mesa-venv
+/firmware
+__pycache__/
+*.pyc

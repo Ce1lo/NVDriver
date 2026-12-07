@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+env:
+  PROJECT_TYPE: KEXT
+
+jobs:
+  build:
+    name: Build
+    runs-on: macos-latest
+    env:
+      JOB_TYPE: BUILD
+      SIGNING_IDENTITY: lzhoang2801 NVDriver Software Signing
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: actions/checkout@v7
+        with:
+          repository: acidanthera/MacKernelSDK
+          path: MacKernelSDK
+      - name: Cache GSP Firmware
+        uses: actions/cache@v4
+        with:
+          path: firmware
+          key: nv-gsp-firmware-${{ hashFiles('open-gpu-kernel-modules/version.mk') }}
+      - name: Cache Mesa Crates
+        uses: actions/cache@v4
+        with:
+          path: mesa-crates
+          key: nv-mesa-crates-${{ hashFiles('mesa/subprojects/*.wrap') }}
+      - name: Bootstrap Mesa NAK Tools
+        run: |
+          export PATH="${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+          if [ ! -x ".mesa-venv/bin/python3" ] || ! .mesa-venv/bin/python3 -c "import mako, yaml" 2>/dev/null; then
+            python3 -m venv .mesa-venv
+            .mesa-venv/bin/pip install --quiet --upgrade pip mako pyyaml
+          fi
+          if ! command -v rustc >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          fi
+          if command -v rustup >/dev/null 2>&1; then
+            rustup target add x86_64-apple-darwin
+          fi
+          for tool in bindgen cbindgen; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              brew install --quiet "$tool"
+            fi
+          done
+      - name: Import Code-Signing Certificates
+        uses: apple-actions/import-codesign-certs@v7
+        with:
+          p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
+          p12-password: ${{ secrets.CERTIFICATES_P12_PASSWORD }}
+      - name: CI Bootstrap
+        run: |
+          src=$(/usr/bin/curl -Lfs https://raw.githubusercontent.com/acidanthera/ocbuild/master/ci-bootstrap.sh) && eval "$src" || exit 1
+
+      - run: xcodebuild -jobs 1 -alltargets -configuration Debug SIGNING_IDENTITY="$SIGNING_IDENTITY"
+      - run: xcodebuild -jobs 1 -alltargets -configuration Release SIGNING_IDENTITY="$SIGNING_IDENTITY"
+
+      - name: Upload to Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: Artifacts
+          path: build/*/*.zip
+      - name: Upload to Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: build/*/*.zip

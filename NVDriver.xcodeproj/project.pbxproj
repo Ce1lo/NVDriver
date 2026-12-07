@@ -1,0 +1,875 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 46;
+	objects = {
+
+/* Begin PBXAggregateTarget section */
+		CCF435D230C6459900B7FB76 /* NVOGKMCore */ = {
+			isa = PBXAggregateTarget;
+			buildConfigurationList = CCF435D330C6459900B7FB76 /* Build configuration list for PBXAggregateTarget "NVOGKMCore" */;
+			buildPhases = (
+				CCF435D630C6459900B7FB76 /* Build OGKM Core */,
+			);
+			dependencies = (
+			);
+			name = NVOGKMCore;
+			productName = NVOGKMCore;
+		};
+/* End PBXAggregateTarget section */
+
+/* Begin PBXBuildFile section */
+		CC4FCF4430C650E7001B81FB /* nvrm_rmapi_client.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC4FCF4330C650E7001B81FB /* nvrm_rmapi_client.cpp */; };
+		CCF4361A30C6459900B7FB76 /* nvrm_os_interface.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4360330C6459900B7FB76 /* nvrm_os_interface.cpp */; };
+		CCF4361B30C6459900B7FB76 /* nvrm_nv_interface.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4360430C6459900B7FB76 /* nvrm_nv_interface.cpp */; };
+		CCF4361C30C6459900B7FB76 /* nvrm_nvkms_os.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4360530C6459900B7FB76 /* nvrm_nvkms_os.cpp */; };
+		CCF4361D30C6459900B7FB76 /* nvrm_libspdm_stub.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4360630C6459900B7FB76 /* nvrm_libspdm_stub.cpp */; };
+		CCF4361E30C6459900B7FB76 /* NVRMOpenService.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4360730C6459900B7FB76 /* NVRMOpenService.cpp */; };
+		CCF4361F30C6459900B7FB76 /* NVDisplayFramebuffer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4360830C6459900B7FB76 /* NVDisplayFramebuffer.cpp */; };
+		CCF4362030C6459900B7FB76 /* nvrm_kpi_exports.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4360930C6459900B7FB76 /* nvrm_kpi_exports.cpp */; };
+		CCF4362130C6459900B7FB76 /* libkmod.a in Frameworks */ = {isa = PBXBuildFile; fileRef = CCF4361730C6459900B7FB76 /* libkmod.a */; };
+		CCF4362230C6459900B7FB76 /* NVAccelerator.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4361130C6459900B7FB76 /* NVAccelerator.cpp */; };
+		CCF4362330C6459900B7FB76 /* NVCommandQueue.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4361230C6459900B7FB76 /* NVCommandQueue.cpp */; };
+		CCF4362430C6459900B7FB76 /* NVEventMachine.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4361330C6459900B7FB76 /* NVEventMachine.cpp */; };
+		CCF4362530C6459900B7FB76 /* NVDisplayAndMemory.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCF4361430C6459900B7FB76 /* NVDisplayAndMemory.cpp */; };
+		CCF4362630C6459900B7FB76 /* libkmod.a in Frameworks */ = {isa = PBXBuildFile; fileRef = CCF4361730C6459900B7FB76 /* libkmod.a */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		CCF435EA30C6459900B7FB76 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = CCF435CE30C6459900B7FB76 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CCF435D230C6459900B7FB76;
+			remoteInfo = NVOGKMCore;
+		};
+		CCF435EC30C6459900B7FB76 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = CCF435CE30C6459900B7FB76 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CCF435D730C6459900B7FB76;
+			remoteInfo = NVRMOpen;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		CC4FCF4330C650E7001B81FB /* nvrm_rmapi_client.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvrm_rmapi_client.cpp; sourceTree = "<group>"; };
+		CCF435FC30C6459900B7FB76 /* NVRMOpen.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NVRMOpen.kext; sourceTree = BUILT_PRODUCTS_DIR; };
+		CCF435FD30C6459900B7FB76 /* NVGeForce.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NVGeForce.kext; sourceTree = BUILT_PRODUCTS_DIR; };
+		CCF435FE30C6459900B7FB76 /* Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		CCF435FF30C6459900B7FB76 /* NVDisplayFramebuffer.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = NVDisplayFramebuffer.hpp; sourceTree = "<group>"; };
+		CCF4360030C6459900B7FB76 /* NVRMOpenInternal.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = NVRMOpenInternal.hpp; sourceTree = "<group>"; };
+		CCF4360130C6459900B7FB76 /* NVRMOpenKPI.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = NVRMOpenKPI.h; sourceTree = "<group>"; };
+		CCF4360230C6459900B7FB76 /* NVRMOpenService.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = NVRMOpenService.hpp; sourceTree = "<group>"; };
+		CCF4360330C6459900B7FB76 /* nvrm_os_interface.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvrm_os_interface.cpp; sourceTree = "<group>"; };
+		CCF4360430C6459900B7FB76 /* nvrm_nv_interface.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvrm_nv_interface.cpp; sourceTree = "<group>"; };
+		CCF4360530C6459900B7FB76 /* nvrm_nvkms_os.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvrm_nvkms_os.cpp; sourceTree = "<group>"; };
+		CCF4360630C6459900B7FB76 /* nvrm_libspdm_stub.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvrm_libspdm_stub.cpp; sourceTree = "<group>"; };
+		CCF4360730C6459900B7FB76 /* NVRMOpenService.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = NVRMOpenService.cpp; sourceTree = "<group>"; };
+		CCF4360830C6459900B7FB76 /* NVDisplayFramebuffer.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = NVDisplayFramebuffer.cpp; sourceTree = "<group>"; };
+		CCF4360930C6459900B7FB76 /* nvrm_kpi_exports.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvrm_kpi_exports.cpp; sourceTree = "<group>"; };
+		CCF4360A30C6459900B7FB76 /* Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		CCF4360B30C6459900B7FB76 /* ioaccel_family2.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = ioaccel_family2.hpp; sourceTree = "<group>"; };
+		CCF4360C30C6459900B7FB76 /* ioaccel_types.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = ioaccel_types.hpp; sourceTree = "<group>"; };
+		CCF4360D30C6459900B7FB76 /* NVAccelerator.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = NVAccelerator.hpp; sourceTree = "<group>"; };
+		CCF4360E30C6459900B7FB76 /* NVCommandQueue.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = NVCommandQueue.hpp; sourceTree = "<group>"; };
+		CCF4360F30C6459900B7FB76 /* NVDisplayAndMemory.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = NVDisplayAndMemory.hpp; sourceTree = "<group>"; };
+		CCF4361030C6459900B7FB76 /* NVEventMachine.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = NVEventMachine.hpp; sourceTree = "<group>"; };
+		CCF4361130C6459900B7FB76 /* NVAccelerator.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = NVAccelerator.cpp; sourceTree = "<group>"; };
+		CCF4361230C6459900B7FB76 /* NVCommandQueue.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = NVCommandQueue.cpp; sourceTree = "<group>"; };
+		CCF4361330C6459900B7FB76 /* NVEventMachine.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = NVEventMachine.cpp; sourceTree = "<group>"; };
+		CCF4361430C6459900B7FB76 /* NVDisplayAndMemory.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = NVDisplayAndMemory.cpp; sourceTree = "<group>"; };
+		CCF4361530C6459900B7FB76 /* build_ogkm_core.py */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.script.python; path = build_ogkm_core.py; sourceTree = "<group>"; };
+		CCF4361630C6459900B7FB76 /* fetch_gsp_firmware.py */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.script.python; path = fetch_gsp_firmware.py; sourceTree = "<group>"; };
+		CCF4361730C6459900B7FB76 /* libkmod.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = libkmod.a; path = MacKernelSDK/Library/x86_64/libkmod.a; sourceTree = SOURCE_ROOT; };
+		CCF4361830C6459900B7FB76 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		CCF435DC30C6459900B7FB76 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CCF4362130C6459900B7FB76 /* libkmod.a in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CCF435E630C6459900B7FB76 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CCF4362630C6459900B7FB76 /* libkmod.a in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		CCF435EE30C6459900B7FB76 = {
+			isa = PBXGroup;
+			children = (
+				CCF435EF30C6459900B7FB76 /* NVRMOpen */,
+				CCF435F330C6459900B7FB76 /* NVGeForce */,
+				CCF435F830C6459900B7FB76 /* Tools */,
+				CCF435F930C6459900B7FB76 /* Docs */,
+				CCF435FA30C6459900B7FB76 /* Products */,
+				CCF435FB30C6459900B7FB76 /* Frameworks */,
+			);
+			sourceTree = "<group>";
+			usesTabs = 1;
+		};
+		CCF435EF30C6459900B7FB76 /* NVRMOpen */ = {
+			isa = PBXGroup;
+			children = (
+				CCF435FE30C6459900B7FB76 /* Info.plist */,
+				CCF435F030C6459900B7FB76 /* include */,
+				CCF435F230C6459900B7FB76 /* src */,
+			);
+			name = NVRMOpen;
+			path = "src/kernel-darwin/nvrm-os";
+			sourceTree = "<group>";
+		};
+		CCF435F030C6459900B7FB76 /* include */ = {
+			isa = PBXGroup;
+			children = (
+				CCF435F130C6459900B7FB76 /* NVRMOpen */,
+			);
+			path = include;
+			sourceTree = "<group>";
+		};
+		CCF435F130C6459900B7FB76 /* NVRMOpen */ = {
+			isa = PBXGroup;
+			children = (
+				CCF435FF30C6459900B7FB76 /* NVDisplayFramebuffer.hpp */,
+				CCF4360030C6459900B7FB76 /* NVRMOpenInternal.hpp */,
+				CCF4360130C6459900B7FB76 /* NVRMOpenKPI.h */,
+				CCF4360230C6459900B7FB76 /* NVRMOpenService.hpp */,
+			);
+			path = NVRMOpen;
+			sourceTree = "<group>";
+		};
+		CCF435F230C6459900B7FB76 /* src */ = {
+			isa = PBXGroup;
+			children = (
+				CCF4360330C6459900B7FB76 /* nvrm_os_interface.cpp */,
+				CCF4360430C6459900B7FB76 /* nvrm_nv_interface.cpp */,
+				CCF4360530C6459900B7FB76 /* nvrm_nvkms_os.cpp */,
+				CCF4360630C6459900B7FB76 /* nvrm_libspdm_stub.cpp */,
+				CCF4360730C6459900B7FB76 /* NVRMOpenService.cpp */,
+				CCF4360830C6459900B7FB76 /* NVDisplayFramebuffer.cpp */,
+				CCF4360930C6459900B7FB76 /* nvrm_kpi_exports.cpp */,
+				CC4FCF4330C650E7001B81FB /* nvrm_rmapi_client.cpp */,
+			);
+			path = src;
+			sourceTree = "<group>";
+		};
+		CCF435F330C6459900B7FB76 /* NVGeForce */ = {
+			isa = PBXGroup;
+			children = (
+				CCF4360A30C6459900B7FB76 /* Info.plist */,
+				CCF435F430C6459900B7FB76 /* include */,
+				CCF435F730C6459900B7FB76 /* src */,
+			);
+			name = NVGeForce;
+			path = "src/kernel-darwin/nvgeforce";
+			sourceTree = "<group>";
+		};
+		CCF435F430C6459900B7FB76 /* include */ = {
+			isa = PBXGroup;
+			children = (
+				CCF435F530C6459900B7FB76 /* ioaccel_abi */,
+				CCF435F630C6459900B7FB76 /* NVGeForce */,
+			);
+			path = include;
+			sourceTree = "<group>";
+		};
+		CCF435F530C6459900B7FB76 /* ioaccel_abi */ = {
+			isa = PBXGroup;
+			children = (
+				CCF4360B30C6459900B7FB76 /* ioaccel_family2.hpp */,
+				CCF4360C30C6459900B7FB76 /* ioaccel_types.hpp */,
+			);
+			path = ioaccel_abi;
+			sourceTree = "<group>";
+		};
+		CCF435F630C6459900B7FB76 /* NVGeForce */ = {
+			isa = PBXGroup;
+			children = (
+				CCF4360D30C6459900B7FB76 /* NVAccelerator.hpp */,
+				CCF4360E30C6459900B7FB76 /* NVCommandQueue.hpp */,
+				CCF4360F30C6459900B7FB76 /* NVDisplayAndMemory.hpp */,
+				CCF4361030C6459900B7FB76 /* NVEventMachine.hpp */,
+			);
+			path = NVGeForce;
+			sourceTree = "<group>";
+		};
+		CCF435F730C6459900B7FB76 /* src */ = {
+			isa = PBXGroup;
+			children = (
+				CCF4361130C6459900B7FB76 /* NVAccelerator.cpp */,
+				CCF4361230C6459900B7FB76 /* NVCommandQueue.cpp */,
+				CCF4361330C6459900B7FB76 /* NVEventMachine.cpp */,
+				CCF4361430C6459900B7FB76 /* NVDisplayAndMemory.cpp */,
+			);
+			path = src;
+			sourceTree = "<group>";
+		};
+		CCF435F830C6459900B7FB76 /* Tools */ = {
+			isa = PBXGroup;
+			children = (
+				CCF4361530C6459900B7FB76 /* build_ogkm_core.py */,
+				CCF4361630C6459900B7FB76 /* fetch_gsp_firmware.py */,
+			);
+			name = Tools;
+			path = tools;
+			sourceTree = "<group>";
+		};
+		CCF435F930C6459900B7FB76 /* Docs */ = {
+			isa = PBXGroup;
+			children = (
+				CCF4361830C6459900B7FB76 /* README.md */,
+			);
+			name = Docs;
+			sourceTree = "<group>";
+		};
+		CCF435FA30C6459900B7FB76 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				CCF435FC30C6459900B7FB76 /* NVRMOpen.kext */,
+				CCF435FD30C6459900B7FB76 /* NVGeForce.kext */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		CCF435FB30C6459900B7FB76 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				CCF4361730C6459900B7FB76 /* libkmod.a */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXHeadersBuildPhase section */
+		CCF435DD30C6459900B7FB76 /* Headers */ = {
+			isa = PBXHeadersBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CCF435E730C6459900B7FB76 /* Headers */ = {
+			isa = PBXHeadersBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXHeadersBuildPhase section */
+
+/* Begin PBXNativeTarget section */
+		CCF435D730C6459900B7FB76 /* NVRMOpen */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CCF435D830C6459900B7FB76 /* Build configuration list for PBXNativeTarget "NVRMOpen" */;
+			buildPhases = (
+				CCF435DB30C6459900B7FB76 /* Sources */,
+				CCF435DC30C6459900B7FB76 /* Frameworks */,
+				CCF435DD30C6459900B7FB76 /* Headers */,
+				CCF435DE30C6459900B7FB76 /* Resources */,
+				CCF435DF30C6459900B7FB76 /* Copy GSP Firmware */,
+				CCF435E030C6459900B7FB76 /* Archive */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				CCF435EB30C6459900B7FB76 /* PBXTargetDependency */,
+			);
+			name = NVRMOpen;
+			productName = NVRMOpen;
+			productReference = CCF435FC30C6459900B7FB76 /* NVRMOpen.kext */;
+			productType = "com.apple.product-type.kernel-extension";
+		};
+		CCF435E130C6459900B7FB76 /* NVGeForce */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CCF435E230C6459900B7FB76 /* Build configuration list for PBXNativeTarget "NVGeForce" */;
+			buildPhases = (
+				CCF435E530C6459900B7FB76 /* Sources */,
+				CCF435E630C6459900B7FB76 /* Frameworks */,
+				CCF435E730C6459900B7FB76 /* Headers */,
+				CCF435E830C6459900B7FB76 /* Resources */,
+				CCF435E930C6459900B7FB76 /* Archive */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				CCF435ED30C6459900B7FB76 /* PBXTargetDependency */,
+			);
+			name = NVGeForce;
+			productName = NVGeForce;
+			productReference = CCF435FD30C6459900B7FB76 /* NVGeForce.kext */;
+			productType = "com.apple.product-type.kernel-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		CCF435CE30C6459900B7FB76 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 1500;
+				ORGANIZATIONNAME = lzhoang2801;
+				TargetAttributes = {
+					CCF435D230C6459900B7FB76 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+					CCF435D730C6459900B7FB76 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+					CCF435E130C6459900B7FB76 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = CCF435CF30C6459900B7FB76 /* Build configuration list for PBXProject "NVDriver" */;
+			compatibilityVersion = "Xcode 3.2";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = CCF435EE30C6459900B7FB76;
+			productRefGroup = CCF435FA30C6459900B7FB76 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				CCF435D230C6459900B7FB76 /* NVOGKMCore */,
+				CCF435D730C6459900B7FB76 /* NVRMOpen */,
+				CCF435E130C6459900B7FB76 /* NVGeForce */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		CCF435DE30C6459900B7FB76 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CCF435E830C6459900B7FB76 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		CCF435D630C6459900B7FB76 /* Build OGKM Core */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(OGKM_ROOT)/version.mk",
+				"$(OGKM_ROOT)/src/nvidia/srcs.mk",
+				"$(OGKM_ROOT)/src/nvidia-modeset/srcs.mk",
+			);
+			name = "Build OGKM Core";
+			outputPaths = (
+				"$(OGKM_LIB_DIR)/libnv_kernel.a",
+				"$(OGKM_LIB_DIR)/libnv_modeset_kernel.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\nPYTHON_BIN=\"$(command -v python3 || echo /usr/bin/python3)\"\n\"${PYTHON_BIN}\" \"${PROJECT_DIR}/tools/build_ogkm_core.py\" \\\n  --ogkm-root \"${OGKM_ROOT}\" \\\n  --work-dir \"${TARGET_TEMP_DIR}/ogkm\" \\\n  --out-dir \"${OGKM_LIB_DIR}\" \\\n  --deployment-target \"${MACOSX_DEPLOYMENT_TARGET}\" \\\n  --config \"${CONFIGURATION}\"\n";
+		};
+		CCF435DF30C6459900B7FB76 /* Copy GSP Firmware */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(OGKM_ROOT)/version.mk",
+			);
+			name = "Copy GSP Firmware";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\nif [ \"${NVRM_SKIP_FIRMWARE:-0}\" = \"1\" ]; then\n  exit 0\nfi\nFW_DIR=\"${PROJECT_DIR}/firmware\"\nPYTHON_BIN=\"$(command -v python3 || echo /usr/bin/python3)\"\n\"${PYTHON_BIN}\" \"${PROJECT_DIR}/tools/fetch_gsp_firmware.py\" \\\n  --ogkm-root \"${OGKM_ROOT}\" \\\n  --out-dir \"${FW_DIR}\"\nRES_DIR=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"${RES_DIR}\"\ncp -f \"${FW_DIR}\"/*.bin \"${RES_DIR}/\"\n";
+		};
+		CCF435E030C6459900B7FB76 /* Archive */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = Archive;
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
+		};
+		CCF435E930C6459900B7FB76 /* Archive */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = Archive;
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		CCF435DB30C6459900B7FB76 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CCF4361A30C6459900B7FB76 /* nvrm_os_interface.cpp in Sources */,
+				CCF4361B30C6459900B7FB76 /* nvrm_nv_interface.cpp in Sources */,
+				CCF4361C30C6459900B7FB76 /* nvrm_nvkms_os.cpp in Sources */,
+				CCF4361D30C6459900B7FB76 /* nvrm_libspdm_stub.cpp in Sources */,
+				CCF4361E30C6459900B7FB76 /* NVRMOpenService.cpp in Sources */,
+				CCF4361F30C6459900B7FB76 /* NVDisplayFramebuffer.cpp in Sources */,
+				CCF4362030C6459900B7FB76 /* nvrm_kpi_exports.cpp in Sources */,
+				CC4FCF4430C650E7001B81FB /* nvrm_rmapi_client.cpp in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CCF435E530C6459900B7FB76 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CCF4362230C6459900B7FB76 /* NVAccelerator.cpp in Sources */,
+				CCF4362330C6459900B7FB76 /* NVCommandQueue.cpp in Sources */,
+				CCF4362430C6459900B7FB76 /* NVEventMachine.cpp in Sources */,
+				CCF4362530C6459900B7FB76 /* NVDisplayAndMemory.cpp in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		CCF435EB30C6459900B7FB76 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = CCF435D230C6459900B7FB76 /* NVOGKMCore */;
+			targetProxy = CCF435EA30C6459900B7FB76 /* PBXContainerItemProxy */;
+		};
+		CCF435ED30C6459900B7FB76 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = CCF435D730C6459900B7FB76 /* NVRMOpen */;
+			targetProxy = CCF435EC30C6459900B7FB76 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		CCF435D030C6459900B7FB76 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = x86_64;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				KERNEL_EXTENSION_HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/MacKernelSDK/Headers";
+				KERNEL_FRAMEWORK_HEADERS = "$(PROJECT_DIR)/MacKernelSDK/Headers";
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				OGKM_LIB_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/NVOGKMCore";
+				OGKM_ROOT = "$(PROJECT_DIR)/open-gpu-kernel-modules";
+				ONLY_ACTIVE_ARCH = NO;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		CCF435D130C6459900B7FB76 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = x86_64;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 3;
+				GCC_PREPROCESSOR_DEFINITIONS = "";
+				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
+				GCC_UNROLL_LOOPS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				KERNEL_EXTENSION_HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/MacKernelSDK/Headers";
+				KERNEL_FRAMEWORK_HEADERS = "$(PROJECT_DIR)/MacKernelSDK/Headers";
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				OGKM_LIB_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/NVOGKMCore";
+				OGKM_ROOT = "$(PROJECT_DIR)/open-gpu-kernel-modules";
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		CCF435D430C6459900B7FB76 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		CCF435D530C6459900B7FB76 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		CCF435D930C6459900B7FB76 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_CXX_LIBRARY = "compiler-default";
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGN_IDENTITY = "";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Manual;
+				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/$(TARGET_NAME)";
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = "$(MODULE_VERSION)";
+				DEPLOYMENT_POSTPROCESSING = YES;
+				GCC_ENABLE_FLOATING_POINT_LIBRARY_CALLS = NO;
+				GCC_ENABLE_KERNEL_DEVELOPMENT = NO;
+				GCC_GENERATE_DEBUGGING_SYMBOLS = NO;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"MODULE_VERSION=$(MODULE_VERSION)",
+					"PRODUCT_NAME=$(PRODUCT_NAME)",
+					NVRM,
+					"NV_UNIX=1",
+					"NV_KERNEL_INTERFACE_LAYER=1",
+					"$(inherited)",
+				);
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/include",
+					"$(OGKM_ROOT)/kernel-open/common/inc",
+					"$(OGKM_ROOT)/kernel-open/nvidia-modeset",
+					"$(OGKM_ROOT)/src/common/sdk/nvidia/inc",
+					"$(OGKM_ROOT)/src/common/shared/inc",
+					"$(OGKM_ROOT)/src/common/inc",
+					"$(OGKM_ROOT)/src/common/nvlink/interface",
+					"$(OGKM_ROOT)/src/nvidia/inc",
+					"$(OGKM_ROOT)/src/nvidia/inc/os",
+					"$(OGKM_ROOT)/src/nvidia/arch/nvalloc/unix/include",
+					"$(OGKM_ROOT)/src/nvidia-modeset/interface",
+					"$(OGKM_ROOT)/src/nvidia-modeset/kapi/interface",
+				);
+				INFOPLIST_FILE = "src/kernel-darwin/nvrm-os/Info.plist";
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/MacKernelSDK/Library/x86_64",
+					"$(OGKM_LIB_DIR)",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MARKETING_VERSION = "$(MODULE_VERSION)";
+				MODULE_NAME = com.lzhoang2801.NVRMOpen;
+				MODULE_VERSION = 1.0.0;
+				OTHER_CFLAGS = (
+					"-include",
+					"$(OGKM_ROOT)/src/common/sdk/nvidia/inc/cpuopsys.h",
+					"-fno-non-call-exceptions",
+					"-fno-builtin",
+					"-fno-asynchronous-unwind-tables",
+					"-Wno-unknown-warning-option",
+					"-Wno-ossharedptr-misuse",
+					"-Wno-vla",
+				);
+				OTHER_LDFLAGS = (
+					"-static",
+					"$(OGKM_LIB_DIR)/libnv_kernel.a",
+					"$(OGKM_LIB_DIR)/libnv_modeset_kernel.a",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.lzhoang2801.NVRMOpen;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				WRAPPER_EXTENSION = kext;
+			};
+			name = Debug;
+		};
+		CCF435DA30C6459900B7FB76 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_CXX_LIBRARY = "compiler-default";
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGN_IDENTITY = "";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Manual;
+				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/$(TARGET_NAME)";
+				CURRENT_PROJECT_VERSION = "$(MODULE_VERSION)";
+				DEAD_CODE_STRIPPING = YES;
+				DEPLOYMENT_POSTPROCESSING = YES;
+				GCC_ENABLE_FLOATING_POINT_LIBRARY_CALLS = NO;
+				GCC_ENABLE_KERNEL_DEVELOPMENT = NO;
+				GCC_GENERATE_DEBUGGING_SYMBOLS = YES;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"MODULE_VERSION=$(MODULE_VERSION)",
+					"PRODUCT_NAME=$(PRODUCT_NAME)",
+					NVRM,
+					"NV_UNIX=1",
+					"NV_KERNEL_INTERFACE_LAYER=1",
+				);
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/include",
+					"$(OGKM_ROOT)/kernel-open/common/inc",
+					"$(OGKM_ROOT)/kernel-open/nvidia-modeset",
+					"$(OGKM_ROOT)/src/common/sdk/nvidia/inc",
+					"$(OGKM_ROOT)/src/common/shared/inc",
+					"$(OGKM_ROOT)/src/common/inc",
+					"$(OGKM_ROOT)/src/common/nvlink/interface",
+					"$(OGKM_ROOT)/src/nvidia/inc",
+					"$(OGKM_ROOT)/src/nvidia/inc/os",
+					"$(OGKM_ROOT)/src/nvidia/arch/nvalloc/unix/include",
+					"$(OGKM_ROOT)/src/nvidia-modeset/interface",
+					"$(OGKM_ROOT)/src/nvidia-modeset/kapi/interface",
+				);
+				INFOPLIST_FILE = "src/kernel-darwin/nvrm-os/Info.plist";
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/MacKernelSDK/Library/x86_64",
+					"$(OGKM_LIB_DIR)",
+				);
+				LLVM_LTO = NO;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MARKETING_VERSION = "$(MODULE_VERSION)";
+				MODULE_NAME = com.lzhoang2801.NVRMOpen;
+				MODULE_VERSION = 1.0.0;
+				OTHER_CFLAGS = (
+					"-include",
+					"$(OGKM_ROOT)/src/common/sdk/nvidia/inc/cpuopsys.h",
+					"-fno-non-call-exceptions",
+					"-fno-builtin",
+					"-fno-asynchronous-unwind-tables",
+					"-Wno-unknown-warning-option",
+					"-Wno-ossharedptr-misuse",
+					"-Wno-vla",
+				);
+				OTHER_LDFLAGS = (
+					"-static",
+					"$(OGKM_LIB_DIR)/libnv_kernel.a",
+					"$(OGKM_LIB_DIR)/libnv_modeset_kernel.a",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.lzhoang2801.NVRMOpen;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRIP_STYLE = "non-global";
+				WRAPPER_EXTENSION = kext;
+			};
+			name = Release;
+		};
+		CCF435E330C6459900B7FB76 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_CXX_LIBRARY = "compiler-default";
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGN_IDENTITY = "";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Manual;
+				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/$(TARGET_NAME)";
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = "$(MODULE_VERSION)";
+				DEPLOYMENT_POSTPROCESSING = YES;
+				GCC_ENABLE_FLOATING_POINT_LIBRARY_CALLS = NO;
+				GCC_ENABLE_KERNEL_DEVELOPMENT = NO;
+				GCC_GENERATE_DEBUGGING_SYMBOLS = NO;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"MODULE_VERSION=$(MODULE_VERSION)",
+					"PRODUCT_NAME=$(PRODUCT_NAME)",
+					"$(inherited)",
+				);
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/src/kernel-darwin/nvgeforce/include",
+					"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/include",
+				);
+				INFOPLIST_FILE = "src/kernel-darwin/nvgeforce/Info.plist";
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/MacKernelSDK/Library/x86_64",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MARKETING_VERSION = "$(MODULE_VERSION)";
+				MODULE_NAME = com.lzhoang2801.NVGeForce;
+				MODULE_VERSION = 1.0.0;
+				OTHER_CFLAGS = (
+					"-fno-non-call-exceptions",
+					"-fno-builtin",
+					"-fno-asynchronous-unwind-tables",
+					"-Wno-unknown-warning-option",
+					"-Wno-ossharedptr-misuse",
+					"-Wno-vla",
+				);
+				OTHER_LDFLAGS = "-static";
+				PRODUCT_BUNDLE_IDENTIFIER = com.lzhoang2801.NVGeForce;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				WRAPPER_EXTENSION = kext;
+			};
+			name = Debug;
+		};
+		CCF435E430C6459900B7FB76 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_CXX_LIBRARY = "compiler-default";
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGN_IDENTITY = "";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Manual;
+				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/$(TARGET_NAME)";
+				CURRENT_PROJECT_VERSION = "$(MODULE_VERSION)";
+				DEAD_CODE_STRIPPING = YES;
+				DEPLOYMENT_POSTPROCESSING = YES;
+				GCC_ENABLE_FLOATING_POINT_LIBRARY_CALLS = NO;
+				GCC_ENABLE_KERNEL_DEVELOPMENT = NO;
+				GCC_GENERATE_DEBUGGING_SYMBOLS = YES;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"MODULE_VERSION=$(MODULE_VERSION)",
+					"PRODUCT_NAME=$(PRODUCT_NAME)",
+				);
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/src/kernel-darwin/nvgeforce/include",
+					"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/include",
+				);
+				INFOPLIST_FILE = "src/kernel-darwin/nvgeforce/Info.plist";
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/MacKernelSDK/Library/x86_64",
+				);
+				LLVM_LTO = YES;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MARKETING_VERSION = "$(MODULE_VERSION)";
+				MODULE_NAME = com.lzhoang2801.NVGeForce;
+				MODULE_VERSION = 1.0.0;
+				OTHER_CFLAGS = (
+					"-fno-non-call-exceptions",
+					"-fno-builtin",
+					"-fno-asynchronous-unwind-tables",
+					"-Wno-unknown-warning-option",
+					"-Wno-ossharedptr-misuse",
+					"-Wno-vla",
+				);
+				OTHER_LDFLAGS = "-static";
+				PRODUCT_BUNDLE_IDENTIFIER = com.lzhoang2801.NVGeForce;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRIP_STYLE = "non-global";
+				WRAPPER_EXTENSION = kext;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		CCF435CF30C6459900B7FB76 /* Build configuration list for PBXProject "NVDriver" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CCF435D030C6459900B7FB76 /* Debug */,
+				CCF435D130C6459900B7FB76 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CCF435D330C6459900B7FB76 /* Build configuration list for PBXAggregateTarget "NVOGKMCore" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CCF435D430C6459900B7FB76 /* Debug */,
+				CCF435D530C6459900B7FB76 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CCF435D830C6459900B7FB76 /* Build configuration list for PBXNativeTarget "NVRMOpen" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CCF435D930C6459900B7FB76 /* Debug */,
+				CCF435DA30C6459900B7FB76 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CCF435E230C6459900B7FB76 /* Build configuration list for PBXNativeTarget "NVGeForce" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CCF435E330C6459900B7FB76 /* Debug */,
+				CCF435E430C6459900B7FB76 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = CCF435CE30C6459900B7FB76 /* Project object */;
+}
