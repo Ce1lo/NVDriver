@@ -17,39 +17,157 @@ extern "C" {
 #endif
 
 #if defined(_WIN32)
-#  if defined(NVAIR2NAK_EXPORTS)
-#    define NVAIR_API __declspec(dllexport)
-#  elif defined(NVAIR2NAK_SHARED)
-#    define NVAIR_API __declspec(dllimport)
-#  else
-#    define NVAIR_API
-#  endif
+#if defined(NVAIR2NAK_EXPORTS)
+#define NVAIR_API __declspec(dllexport)
+#elif defined(NVAIR2NAK_SHARED)
+#define NVAIR_API __declspec(dllimport)
 #else
-#  define NVAIR_API __attribute__((visibility("default")))
+#define NVAIR_API
+#endif
+#else
+#define NVAIR_API __attribute__((visibility("default")))
 #endif
 
-#define NV_ROOT_CBUF_INDEX               0u
-#define NV_ROOT_CBUF_BUFFERS_OFFSET      0x000u
-#define NV_ROOT_CBUF_MAX_BUFFERS         31u
+#define NV_ROOT_CBUF_INDEX 0u
+#define NV_ROOT_CBUF_BUFFERS_OFFSET 0x000u
+#define NV_ROOT_CBUF_MAX_BUFFERS 31u
 #define NV_ROOT_CBUF_BUFFER_SIZES_OFFSET 0x100u
-#define NV_ROOT_CBUF_TEXTURES_OFFSET     0x180u
-#define NV_ROOT_CBUF_MAX_TEXTURES        128u
-#define NV_ROOT_CBUF_SAMPLERS_OFFSET     0x380u
-#define NV_ROOT_CBUF_MAX_SAMPLERS        16u
-#define NV_ROOT_CBUF_TG_OFFSETS_OFFSET   0x3C0u
-#define NV_ROOT_CBUF_MAX_TG_BUFFERS      31u
+#define NV_ROOT_CBUF_TEXTURES_OFFSET 0x180u
+#define NV_ROOT_CBUF_MAX_TEXTURES 128u
+#define NV_ROOT_CBUF_SAMPLERS_OFFSET 0x380u
+#define NV_ROOT_CBUF_MAX_SAMPLERS 16u
+#define NV_ROOT_CBUF_TG_OFFSETS_OFFSET 0x3C0u
+#define NV_ROOT_CBUF_MAX_TG_BUFFERS 31u
 #define NV_ROOT_CBUF_GRID_THREADS_OFFSET 0x440u
-#define NV_ROOT_CBUF_GRID_GROUPS_OFFSET  0x450u
-#define NV_ROOT_CBUF_TG_THREADS_OFFSET   0x460u
-#define NV_ROOT_CBUF_BASE_DRAW_OFFSET    0x470u
-#define NV_ROOT_CBUF_SAMPLE_LOCS_OFFSET  0x480u
+#define NV_ROOT_CBUF_GRID_GROUPS_OFFSET 0x450u
+#define NV_ROOT_CBUF_TG_THREADS_OFFSET 0x460u
+#define NV_ROOT_CBUF_BASE_DRAW_OFFSET 0x470u
+#define NV_ROOT_CBUF_SAMPLE_LOCS_OFFSET 0x480u
 #define NV_ROOT_CBUF_SAMPLE_MASKS_OFFSET 0x490u
-#define NV_ROOT_CBUF_PRINTF_BUF_OFFSET   0x4A0u
-#define NV_ROOT_CBUF_TOTAL_SIZE          0x500u
+#define NV_ROOT_CBUF_PRINTF_BUF_OFFSET 0x4A0u
+#define NV_ROOT_CBUF_RODATA_VA_OFFSET 0x4A8u
+#define NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET 0x4C0u
+#define NV_ROOT_CBUF_MAX_INLINE_SAMPLERS 16u
+#define NV_ROOT_CBUF_TOTAL_SIZE 0x500u
+#define NV_MAX_HW_CBUFS 7u
+#define NV_HW_CBUF_MAX_BYTES 65536u
 
-#define NVAIR_MAX_BINDINGS               64u
-#define NVAIR_MAX_STAGE_IOS              32u
-#define NVAIR_MAX_QMD_SIZE               384u
+#define NVAIR_MAX_BINDINGS 64u
+#define NVAIR_MAX_STAGE_IOS 32u
+#define NVAIR_MAX_QMD_SIZE 384u
+
+#define NV_ICB_HEADER_BYTES 0x100u
+#define NV_ICB_SLOT_BYTES 0x400u
+#define NV_ICB_SLOT_SHIFT 10u
+
+#define NV_ICB_CMD_NONE 0u
+#define NV_ICB_CMD_DRAW 1u
+#define NV_ICB_CMD_DRAW_INDEXED 2u
+#define NV_ICB_CMD_DISPATCH_GROUPS 3u
+#define NV_ICB_CMD_DISPATCH_THREADS 4u
+
+#define NV_ICB_FLAG_BARRIER (1u << 0)
+#define NV_ICB_FLAG_HAS_PIPELINE (1u << 1)
+#define NV_ICB_FLAG_HAS_STAGE_IN (1u << 2)
+
+#define NV_ICB_OFF_CMD_TYPE 0x000u
+#define NV_ICB_OFF_FLAGS 0x004u
+#define NV_ICB_OFF_PIPELINE_ID 0x008u
+#define NV_ICB_OFF_P0 0x010u
+#define NV_ICB_OFF_P1 0x014u
+#define NV_ICB_OFF_P2 0x018u
+#define NV_ICB_OFF_P3 0x01Cu
+#define NV_ICB_OFF_P4 0x020u
+#define NV_ICB_OFF_P5 0x024u
+#define NV_ICB_OFF_P6 0x028u
+#define NV_ICB_OFF_P7 0x02Cu
+#define NV_ICB_OFF_P8 0x030u
+#define NV_ICB_OFF_P9 0x034u
+#define NV_ICB_OFF_P10 0x038u
+#define NV_ICB_OFF_P11 0x03Cu
+#define NV_ICB_OFF_INDEX_VA 0x040u
+#define NV_ICB_OFF_INDEX_SIZE 0x048u
+#define NV_ICB_OFF_BUF_MASK_A 0x050u
+#define NV_ICB_OFF_BUF_MASK_B 0x054u
+#define NV_ICB_OFF_TG_MEM_MASK 0x058u
+#define NV_ICB_OFF_BUFS_A 0x060u
+#define NV_ICB_OFF_BUFS_B 0x160u
+#define NV_ICB_OFF_TG_MEM_LENS 0x260u
+#define NV_ICB_OFF_VTX_STRIDES 0x2E0u
+
+#define NV_ICB_COMPUTE_TMPL_BYTES 512u
+#define NV_ICB_COMPUTE_TMPL_SMEM_OFF 384u
+#define NV_ICB_COMPUTE_PUSH_DWORDS 8u
+
+#define NV_ICB_RENDER_TMPL_BYTES 2048u
+#define NV_ICB_RENDER_TMPL_DW_COUNT_OFF 0x00u
+#define NV_ICB_RENDER_TMPL_STRM_MASK_OFF 0x04u
+#define NV_ICB_RENDER_TMPL_STRIDES_OFF 0x10u
+#define NV_ICB_RENDER_TMPL_DWORDS_OFF 0x50u
+#define NV_ICB_RENDER_TMPL_MAX_DWORDS 480u
+#define NV_ICB_RENDER_PUSH_INHERIT_DW 160u
+#define NV_ICB_RENDER_PUSH_SWITCH_DW 640u
+
+typedef struct NVAirIcbComputePrepParams {
+    uint64_t icb_va;
+    uint64_t indirect_range_va;
+    uint64_t default_qmd_va;
+    uint64_t default_cbuf_va;
+    uint64_t out_push_va;
+    uint64_t out_qmd_pool_va;
+    uint64_t out_cbuf_pool_va;
+    uint32_t range_start;
+    uint32_t range_len;
+    uint32_t max_range;
+    uint32_t max_icb_cmds;
+    uint32_t flags;
+    uint32_t qmd_stride;
+    uint32_t hw_nop;
+    uint32_t hw_wfi;
+    uint32_t hw_inv_cache;
+    uint32_t hw_pcas_a_hdr;
+    uint32_t hw_pcas_b_immd;
+    uint32_t _pad;
+} NVAirIcbComputePrepParams;
+
+typedef struct NVAirIcbRenderPrepParams {
+    uint64_t icb_va;
+    uint64_t indirect_range_va;
+    uint64_t default_pipe_va;
+    uint64_t default_vs_cbuf_va;
+    uint64_t default_fs_cbuf_va;
+    uint64_t out_push_va;
+    uint64_t out_vs_cbuf_pool_va;
+    uint64_t out_fs_cbuf_pool_va;
+    uint32_t range_start;
+    uint32_t range_len;
+    uint32_t max_range;
+    uint32_t max_icb_cmds;
+    uint32_t flags;
+    uint32_t slot_push_dwords;
+    uint32_t hw_nop;
+    uint32_t hw_wfi;
+    uint32_t hw_inv_cache;
+    uint32_t hw_cb_sel_hdr;
+    uint32_t hw_cb_size;
+    uint32_t hw_cb_bind_vs;
+    uint32_t hw_cb_bind_fs;
+    uint32_t hw_cb_inv_nowfi;
+    uint32_t hw_topo[5];
+    uint32_t hw_base_vtx_hdr;
+    uint32_t hw_base_inst_hdr;
+    uint32_t hw_idx_va_hdr;
+    uint32_t hw_idx_sz_hdr;
+    uint32_t hw_idx_u16;
+    uint32_t hw_idx_u32;
+    uint32_t hw_draw_ctrl_hdr;
+    uint32_t hw_draw_ctrl_a;
+    uint32_t hw_draw_vtx_be_hdr;
+    uint32_t hw_draw_idx_be_hdr;
+    uint32_t hw_vs_fmt_hdr[16];
+    uint32_t hw_vs_loc_hdr[16];
+    uint32_t hw_vs_lim_hdr[16];
+} NVAirIcbRenderPrepParams;
 
 typedef enum NVAirStatus {
     NVAIR_OK = 0,
@@ -100,11 +218,31 @@ typedef struct NVAirFunctionConstant {
     uint8_t data[16];
 } NVAirFunctionConstant;
 
+typedef struct NVAirLinkedFunction {
+    const char *name;
+    const void *bitcode;
+    size_t bitcode_size;
+    const NVAirFunctionConstant *function_constants;
+    uint32_t num_function_constants;
+    uint64_t function_id;
+} NVAirLinkedFunction;
+
+typedef struct NVAirStageIO NVAirStageIO;
+
 typedef struct NVAirCompileOptions {
     const char *entry_name;
     const NVAirFunctionConstant *function_constants;
     uint32_t num_function_constants;
+    const NVAirLinkedFunction *linked_functions;
+    uint32_t num_linked_functions;
+    const NVAirStageIO *prev_stage_outputs;
+    uint32_t num_prev_stage_outputs;
+    uint32_t prev_stage_prim_omap[4];
     uint16_t workgroup_size_override[3];
+    uint16_t max_total_threads_per_threadgroup;
+    bool disable_tensor_cores;
+    bool disable_hw_cbufs;
+    bool disable_smem_scratch;
     bool force_sample_shading;
     bool has_object_shader;
     bool dump_asm;
@@ -121,6 +259,8 @@ typedef struct NVAirBinding {
     uint32_t address_space;
     uint32_t elem_size;
     uint32_t arg_index;
+    bool is_depth_texture;
+    uint8_t tex_data_type;
     char name[64];
 } NVAirBinding;
 
@@ -130,8 +270,25 @@ typedef struct NVAirStageIO {
     uint32_t components;
     NVAirInterpMode interp;
     bool is_output;
+    bool is_per_primitive;
     char name[64];
+    char attr_name[128];
 } NVAirStageIO;
+
+typedef struct NVAirInlineSampler {
+    uint64_t raw_bits;
+    uint8_t addr_u;
+    uint8_t addr_v;
+    uint8_t addr_w;
+    uint8_t min_filter;
+    uint8_t mag_filter;
+    uint8_t mip_filter;
+    uint8_t border_color;
+    uint8_t max_anisotropy;
+    bool normalized_coords;
+    float lod_min_clamp;
+    float lod_max_clamp;
+} NVAirInlineSampler;
 
 typedef struct NVAirReflection {
     NVAirStage stage;
@@ -142,12 +299,17 @@ typedef struct NVAirReflection {
     uint32_t num_bindings;
     NVAirStageIO stage_ios[NVAIR_MAX_STAGE_IOS];
     uint32_t num_stage_ios;
+    NVAirInlineSampler inline_samplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
+    uint32_t num_inline_samplers;
     uint16_t workgroup_size[3];
     bool has_fixed_workgroup_size;
     uint16_t max_vertices;
     uint16_t max_primitives;
     bool uses_discard;
     bool writes_depth;
+    uint8_t num_hw_cbufs;
+    uint8_t hw_cbuf_slots[NV_MAX_HW_CBUFS];
+    uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
 } NVAirReflection;
 
 typedef struct NVAirMetallibEntry {
@@ -172,14 +334,28 @@ typedef struct NVAirShaderResult {
     uint32_t slm_size;
     uint32_t crs_size;
     uint32_t smem_size;
+    uint16_t smem_scratch_per_thread;
     uint16_t local_size[3];
     bool writes_depth;
+    bool z_min_bounded;
+    bool z_max_bounded;
     bool early_fragment_tests;
+    bool uses_sample_shading;
     bool writes_layer;
     bool writes_point_size;
+    uint8_t clip_enable;
+    uint8_t cull_enable;
     uint32_t sph[32];
+    uint32_t gs_sph[32];
+    bool has_gs_sph;
+    uint8_t mesh_topology;
+    uint16_t mesh_max_vertices;
+    uint16_t mesh_max_primitives;
+    uint32_t task_payload_smem_size;
     const uint8_t *code;
     uint32_t code_size;
+    const uint8_t *rodata;
+    uint32_t rodata_size;
     const char *asm_str;
     const char *nir_str;
     uint8_t cache_key[32];
@@ -198,47 +374,139 @@ typedef struct NVAirQmdDesc {
     uint64_t program_addr;
     uint32_t smem_size;
     uint32_t grid_size[3];
+    uint16_t local_size[3];
     uint32_t num_cbufs;
     NVAirQmdCbuf cbufs[8];
 } NVAirQmdDesc;
 
+typedef struct NVAirDeviceDesc {
+    uint8_t sm;
+    uint16_t chipset;
+    uint16_t cls_gpfifo;
+    uint16_t cls_eng3d;
+    uint16_t cls_compute;
+    uint16_t cls_copy;
+    uint16_t tpc_count;
+    uint64_t vram_bytes;
+} NVAirDeviceDesc;
+
 typedef struct NVAirCompiler NVAirCompiler;
 
 NVAIR_API NVAirCompiler *nvair_compiler_create(uint8_t sm);
+NVAIR_API NVAirCompiler *nvair_compiler_create_for_device(const NVAirDeviceDesc *desc);
 NVAIR_API void nvair_compiler_destroy(NVAirCompiler *compiler);
 
 NVAIR_API NVAirStatus nvair_metallib_list(
-    const void *data,
-    size_t size,
-    NVAirMetallibEntry *out_entries,
-    uint32_t max_entries,
-    uint32_t *out_total_count);
+    const void *data, size_t size, NVAirMetallibEntry *out_entries, uint32_t max_entries, uint32_t *out_total_count);
 
-NVAIR_API NVAirStatus nvair_compile_metallib(
-    NVAirCompiler *compiler,
-    const void *data,
-    size_t size,
-    const NVAirCompileOptions *options,
-    NVAirShaderResult **out_result);
+NVAIR_API NVAirStatus nvair_compile_metallib(NVAirCompiler *compiler,
+                                             const void *data,
+                                             size_t size,
+                                             const NVAirCompileOptions *options,
+                                             NVAirShaderResult **out_result);
 
-NVAIR_API NVAirStatus nvair_compile_bitcode(
-    NVAirCompiler *compiler,
-    const void *bitcode,
-    size_t bitcode_size,
-    const NVAirCompileOptions *options,
-    NVAirShaderResult **out_result);
+NVAIR_API NVAirStatus nvair_compile_bitcode(NVAirCompiler *compiler,
+                                            const void *bitcode,
+                                            size_t bitcode_size,
+                                            const NVAirCompileOptions *options,
+                                            NVAirShaderResult **out_result);
+
+typedef enum NVAirBuiltinShader {
+    NVAIR_BUILTIN_FULLSCREEN_VS = 0,
+    NVAIR_BUILTIN_MIPGEN_2D_FS = 1,
+    NVAIR_BUILTIN_MIPGEN_3D_FS = 2,
+    NVAIR_BUILTIN_MSAA_RESOLVE_FS = 3,
+    NVAIR_BUILTIN_INDIRECT_DISPATCH_PREP_CS = 4,
+    NVAIR_BUILTIN_ICB_COMPUTE_PREP_CS = 5,
+    NVAIR_BUILTIN_ICB_RENDER_PREP_CS = 6,
+    NVAIR_BUILTIN_MSAA_DEPTH_RESOLVE_FS = 7,
+    NVAIR_BUILTIN_BUFFER_COPY_CS = 8,
+    NVAIR_BUILTIN_BUFFER_FILL_CS = 9,
+} NVAirBuiltinShader;
+
+NVAIR_API NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
+                                                   NVAirBuiltinShader kind,
+                                                   NVAirShaderResult **out_result);
 
 NVAIR_API void nvair_result_destroy(NVAirShaderResult *result);
 
 NVAIR_API uint32_t nvair_qmd_size(const NVAirCompiler *compiler);
-NVAIR_API NVAirStatus nvair_fill_qmd(
-    const NVAirCompiler *compiler,
-    const NVAirShaderResult *result,
-    const NVAirQmdDesc *desc,
-    void *qmd_out,
-    size_t qmd_size);
+NVAIR_API bool nvair_qmd_dispatch_size_layout(const NVAirCompiler *compiler,
+                                              uint32_t out_byte_offset[3],
+                                              uint32_t out_byte_size[3]);
+NVAIR_API NVAirStatus nvair_fill_qmd(const NVAirCompiler *compiler,
+                                     const NVAirShaderResult *result,
+                                     const NVAirQmdDesc *desc,
+                                     void *qmd_out,
+                                     size_t qmd_size);
+
+typedef enum NVAirArgSlotKind {
+    NVAIR_ARG_SLOT_CONSTANT = 0,
+    NVAIR_ARG_SLOT_BUFFER = 1,
+    NVAIR_ARG_SLOT_TEXTURE = 2,
+    NVAIR_ARG_SLOT_SAMPLER = 3,
+    NVAIR_ARG_SLOT_INDIRECT_BUFFER = 4,
+    NVAIR_ARG_SLOT_ICB = 5,
+    NVAIR_ARG_SLOT_RENDER_PIPELINE = 6,
+    NVAIR_ARG_SLOT_COMPUTE_PIPELINE = 7,
+    NVAIR_ARG_SLOT_VISIBLE_FUNC_TABLE = 8,
+    NVAIR_ARG_SLOT_INTERSECTION_FUNC_TABLE = 9,
+} NVAirArgSlotKind;
+
+typedef struct NVAirArgBufferSlot {
+    uint32_t arg_index;
+    uint32_t byte_offset;
+    uint32_t byte_size;
+    NVAirArgSlotKind kind;
+    int32_t nested_layout_index;
+} NVAirArgBufferSlot;
+
+typedef struct NVAirArgBufferLayout {
+    uint32_t encoded_length;
+    uint32_t alignment;
+    uint32_t first_slot;
+    uint32_t num_slots;
+} NVAirArgBufferLayout;
+
+typedef struct NVAirArgBufferReflection {
+    NVAirArgBufferLayout *layouts;
+    uint32_t num_layouts;
+    NVAirArgBufferSlot *slots;
+    uint32_t num_slots;
+} NVAirArgBufferReflection;
+
+NVAIR_API NVAirStatus nvair_reflect_arg_buffer(const void *data,
+                                               size_t size,
+                                               bool is_metallib,
+                                               const char *entry_name,
+                                               uint32_t buffer_index,
+                                               NVAirArgBufferReflection **out_reflection);
+NVAIR_API void nvair_arg_buffer_reflection_destroy(NVAirArgBufferReflection *refl);
 
 NVAIR_API void nvair_sha256(const void *data, size_t size, uint8_t out_hash[32]);
+
+NVAIR_API NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
+                                              const void *payload,
+                                              size_t payload_size,
+                                              bool is_metallib,
+                                              const NVAirCompileOptions *options,
+                                              uint8_t out_key[32]);
+
+NVAIR_API NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
+                                             const uint8_t key[32],
+                                             uint8_t **out_data,
+                                             size_t *out_size);
+
+NVAIR_API NVAirStatus nvair_result_deserialize(
+    const void *data, size_t size, const uint8_t *expected_key, uint8_t expected_sm, NVAirShaderResult **out_result);
+
+NVAIR_API void nvair_free_blob(void *blob);
+
+NVAIR_API uint64_t nvair_visible_function_id(const char *name,
+                                             const void *bitcode,
+                                             size_t bitcode_size,
+                                             const NVAirFunctionConstant *fconsts,
+                                             uint32_t num_fconsts);
 
 #ifdef __cplusplus
 }

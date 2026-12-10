@@ -177,22 +177,32 @@ def generate_nvid_string(out_path: Path, sym: str, desc: str, nv_version: str, c
     return out_path
 
 
-def generate_nvkms_shader_asms(ogkm: Path, gen_dir: Path) -> list[Path]:
+def generate_nvkms_shader_asms(ogkm: Path, gen_dir: Path) -> list[tuple[Path, Path]]:
     shader_src_dir = ogkm / "src" / "nvidia-modeset" / "src" / "shaders"
-    asms: list[Path] = []
+    asms: list[tuple[Path, Path]] = []
     for arch in NVKMS_SHADER_ARCHS:
         raw_blob = shader_src_dir / f"g_{arch}_shaders"
         xz_path = gen_dir / f"{arch}_shaders.xz"
+        raw_sig_path = gen_dir / f"{arch}_shaders.raw.sha256"
         asm_path = gen_dir / f"{arch}_shaders_xz.S"
 
-        if not xz_path.exists() or xz_path.stat().st_mtime < raw_blob.stat().st_mtime:
+        raw_bytes = raw_blob.read_bytes()
+        raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+        need_compress = (
+            not xz_path.exists()
+            or not raw_sig_path.exists()
+            or raw_sig_path.read_text(encoding="utf-8").strip() != raw_sha
+            or xz_path.stat().st_mtime < raw_blob.stat().st_mtime
+        )
+        if need_compress:
             compressed = lzma.compress(
-                raw_blob.read_bytes(),
+                raw_bytes,
                 format=lzma.FORMAT_XZ,
                 check=lzma.CHECK_NONE,
             )
             xz_path.parent.mkdir(parents=True, exist_ok=True)
             xz_path.write_bytes(compressed)
+            raw_sig_path.write_text(raw_sha, encoding="utf-8")
 
         xz_posix = xz_path.resolve().as_posix()
         asm_src = (
@@ -206,7 +216,7 @@ def generate_nvkms_shader_asms(ogkm: Path, gen_dir: Path) -> list[Path]:
             f"__binary_{arch}_shaders_xz_end:\n"
         )
         write_if_changed(asm_path, asm_src)
-        asms.append(asm_path)
+        asms.append((asm_path, xz_path))
     return asms
 
 
@@ -220,7 +230,7 @@ def make_obj_path(obj_root: Path, rel_src: str) -> Path:
 
 def build_jobs(
     label: str,
-    jobs: list[tuple[Path, Path, list[str]]],
+    jobs: list[tuple[Path, Path, list[str], tuple[Path, ...]]],
     max_workers: int,
     verbose: bool,
 ) -> list[Path]:
@@ -229,14 +239,23 @@ def build_jobs(
     skipped = 0
     failures: list[tuple[Path, int, str]] = []
 
-    def run_one(job: tuple[Path, Path, list[str]]) -> tuple[Path, bool, int, str]:
-        src, obj, cmd = job
+    def run_one(job: tuple[Path, Path, list[str], tuple[Path, ...]]) -> tuple[Path, bool, int, str]:
+        src, obj, cmd, extra_deps = job
         obj.parent.mkdir(parents=True, exist_ok=True)
         sig_path = obj.with_suffix(".o.sig")
-        sig = hashlib.sha256("\0".join(cmd).encode("utf-8")).hexdigest()
+        hasher = hashlib.sha256("\0".join(cmd).encode("utf-8"))
+        for dep in extra_deps:
+            hasher.update(b"\0")
+            hasher.update(hashlib.sha256(dep.read_bytes()).digest())
+        sig = hasher.hexdigest()
 
         if obj.exists() and sig_path.exists():
-            if sig_path.read_text(encoding="utf-8").strip() == sig and obj.stat().st_mtime >= src.stat().st_mtime:
+            obj_mt = obj.stat().st_mtime
+            if (
+                sig_path.read_text(encoding="utf-8").strip() == sig
+                and obj_mt >= src.stat().st_mtime
+                and all(obj_mt >= dep.stat().st_mtime for dep in extra_deps)
+            ):
                 return src, True, 0, ""
 
         r = subprocess.run(cmd, capture_output=True, text=True)
@@ -267,24 +286,29 @@ def build_jobs(
             print(f"  ... and {len(failures) - 12} more failures", file=sys.stderr)
         raise SystemExit(1)
 
-    return [obj for _, obj, _ in jobs]
+    return [obj for _, obj, _, _ in jobs]
 
 
 def archive_objects(ar: str, ranlib: str | None, out_lib: Path, objs: Iterable[Path]) -> None:
     objs_list = sorted(set(objs))
     out_lib.parent.mkdir(parents=True, exist_ok=True)
-    # Skip re-archiving if archive is already newer than all objects
-    if out_lib.exists():
+    manifest_path = out_lib.with_suffix(".a.manifest")
+    manifest_text = "\n".join(str(o) for o in objs_list) + "\n"
+    if out_lib.exists() and manifest_path.exists():
         lib_mt = out_lib.stat().st_mtime
-        if all(o.stat().st_mtime <= lib_mt for o in objs_list):
+        if (
+            manifest_path.read_text(encoding="utf-8") == manifest_text
+            and all(o.stat().st_mtime <= lib_mt for o in objs_list)
+        ):
             print(f"[AR  ] {out_lib.name} up-to-date ({len(objs_list)} objs)")
             return
+    if out_lib.exists():
         out_lib.unlink()
 
     # On macOS, libtool -static -filelist handles 1,100+ objects cleanly in one pass.
     if IS_MACOS and shutil.which("libtool"):
         flist = out_lib.with_suffix(".filelist")
-        flist.write_text("\n".join(str(o) for o in objs_list) + "\n", encoding="utf-8")
+        flist.write_text(manifest_text, encoding="utf-8")
         subprocess.run(["libtool", "-static", "-no_warning_for_no_symbols", "-o", str(out_lib), "-filelist", str(flist)], check=True)
     else:
         chunk_size = 120
@@ -295,6 +319,7 @@ def archive_objects(ar: str, ranlib: str | None, out_lib: Path, objs: Iterable[P
         if ranlib:
             subprocess.run([ranlib, str(out_lib)], check=True)
 
+    manifest_path.write_text(manifest_text, encoding="utf-8")
     size_mb = out_lib.stat().st_size / (1024 * 1024)
     print(f"[AR  ] {out_lib} ({len(objs_list)} objs, {size_mb:.2f} MiB)")
 
@@ -327,7 +352,8 @@ def build_nvrm_core(
     spdm_srcs, spdm_incs, spdm_defs = parse_openspdm_mk(nv_dir / "src/libraries/libspdm/nvidia/openspdm.mk")
     mbedtls_ver = parse_mbedtls_version(nv_dir)
 
-    opt_flags = ["-O0", "-g"] if config.lower() == "debug" else ["-O2"]
+    # Upstream OGKM requires -O2 to stay within XNU's 16 KiB kernel stack on deep RMAPI/MMU walks.
+    opt_flags = ["-O2", "-g"] if config.lower() == "debug" else ["-O2"]
     base_flags = [
         f"--target=x86_64-apple-macos{deployment_target}",
         "-mkernel",
@@ -341,6 +367,7 @@ def build_nvrm_core(
         "-mno-sse",
         "-mno-sse2",
         "-mno-3dnow",
+        "-mno-avx",
         "-fno-jump-tables",
         "-fvisibility=hidden",
         "-std=gnu11",
@@ -423,7 +450,7 @@ def build_nvrm_core(
     for d in spdm_defs:
         spdm_extra.append(f"-D{d}")
 
-    jobs: list[tuple[Path, Path, list[str]]] = []
+    jobs: list[tuple[Path, Path, list[str], tuple[Path, ...]]] = []
     for rel in c_srcs:
         norm = rel.replace("\\", "/")
         if norm in DARWIN_SKIP_NVRM_SRCS:
@@ -431,9 +458,9 @@ def build_nvrm_core(
         src = (nv_dir / norm).resolve()
         obj = make_obj_path(obj_dir, norm)
         extra = spdm_extra if norm in spdm_srcs else []
-        jobs.append((src, obj, [cc, *base_flags, *extra, "-c", str(src), "-o", str(obj)]))
+        jobs.append((src, obj, [cc, *base_flags, *extra, "-c", str(src), "-o", str(obj)], ()))
 
-    jobs.append((nvid_c, obj_dir / "g_nvid_string.o", [cc, *base_flags, "-c", str(nvid_c), "-o", str(obj_dir / "g_nvid_string.o")]))
+    jobs.append((nvid_c, obj_dir / "g_nvid_string.o", [cc, *base_flags, "-c", str(nvid_c), "-o", str(obj_dir / "g_nvid_string.o")], ()))
     objs = build_jobs("OGKM-NVRM", jobs, jobs_n, verbose)
     archive_objects(ar, ranlib, out_lib, objs)
     return out_lib
@@ -463,7 +490,8 @@ def build_nvkms_core(
     shader_asms = generate_nvkms_shader_asms(ogkm, gen_dir)
 
     c_srcs, cxx_srcs = parse_srcs_mk(kms_dir / "srcs.mk")
-    opt_flags = ["-O0", "-g"] if config.lower() == "debug" else ["-O2"]
+    # Upstream OGKM requires -O2 to stay within XNU's 16 KiB kernel stack on deep RMAPI/MMU walks.
+    opt_flags = ["-O2", "-g"] if config.lower() == "debug" else ["-O2"]
 
     common_flags = [
         f"--target=x86_64-apple-macos{deployment_target}",
@@ -478,6 +506,7 @@ def build_nvkms_core(
         "-mno-sse",
         "-mno-sse2",
         "-mno-3dnow",
+        "-mno-avx",
         "-fno-jump-tables",
         "-fvisibility=hidden",
         *opt_flags,
@@ -547,27 +576,27 @@ def build_nvkms_core(
         "-fcheck-new",
     ]
 
-    jobs: list[tuple[Path, Path, list[str]]] = []
+    jobs: list[tuple[Path, Path, list[str], tuple[Path, ...]]] = []
     for rel in c_srcs:
         norm = rel.replace("\\", "/")
         if norm in DARWIN_SKIP_NVKMS_SRCS:
             continue
         src = (kms_dir / norm).resolve()
         obj = make_obj_path(obj_dir, norm)
-        jobs.append((src, obj, [cc, *common_flags, *c_only, "-c", str(src), "-o", str(obj)]))
+        jobs.append((src, obj, [cc, *common_flags, *c_only, "-c", str(src), "-o", str(obj)], ()))
 
     for rel in cxx_srcs:
         norm = rel.replace("\\", "/")
         src = (kms_dir / norm).resolve()
         obj = make_obj_path(obj_dir, norm)
-        jobs.append((src, obj, [cxx, *common_flags, *cxx_only, "-c", str(src), "-o", str(obj)]))
+        jobs.append((src, obj, [cxx, *common_flags, *cxx_only, "-c", str(src), "-o", str(obj)], ()))
 
-    jobs.append((nvid_c, obj_dir / "g_nvid_string.o", [cc, *common_flags, *c_only, "-c", str(nvid_c), "-o", str(obj_dir / "g_nvid_string.o")]))
+    jobs.append((nvid_c, obj_dir / "g_nvid_string.o", [cc, *common_flags, *c_only, "-c", str(nvid_c), "-o", str(obj_dir / "g_nvid_string.o")], ()))
 
     asm_flags = [f"--target=x86_64-apple-macos{deployment_target}", "-c"]
-    for asm in shader_asms:
+    for asm, xz_path in shader_asms:
         obj = obj_dir / f"{asm.stem}.o"
-        jobs.append((asm, obj, [cc, *asm_flags, str(asm), "-o", str(obj)]))
+        jobs.append((asm, obj, [cc, *asm_flags, str(asm), "-o", str(obj)], (xz_path,)))
 
     objs = build_jobs("OGKM-NVKMS", jobs, jobs_n, verbose)
     archive_objects(ar, ranlib, out_lib, objs)

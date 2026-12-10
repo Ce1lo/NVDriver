@@ -11,60 +11,61 @@
 
 namespace nvair {
 
-namespace {
-
-constexpr uint32_t make_fourcc(char a, char b, char c, char d) {
+static constexpr uint32_t make_fourcc(char a, char b, char c, char d) {
     return static_cast<uint32_t>(static_cast<uint8_t>(a)) |
            (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
            (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
            (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
 }
 
-constexpr uint32_t kMagicMtlb = make_fourcc('M', 'T', 'L', 'B');
-constexpr uint32_t kTagName = make_fourcc('N', 'A', 'M', 'E');
-constexpr uint32_t kTagType = make_fourcc('T', 'Y', 'P', 'E');
-constexpr uint32_t kTagHash = make_fourcc('H', 'A', 'S', 'H');
-constexpr uint32_t kTagMdsz = make_fourcc('M', 'D', 'S', 'Z');
-constexpr uint32_t kTagOfft = make_fourcc('O', 'F', 'F', 'T');
-constexpr uint32_t kTagVers = make_fourcc('V', 'E', 'R', 'S');
-constexpr uint32_t kTagEndt = make_fourcc('E', 'N', 'D', 'T');
+static constexpr uint32_t kMagicMtlb = make_fourcc('M', 'T', 'L', 'B');
+static constexpr uint32_t kTagName = make_fourcc('N', 'A', 'M', 'E');
+static constexpr uint32_t kTagType = make_fourcc('T', 'Y', 'P', 'E');
+static constexpr uint32_t kTagHash = make_fourcc('H', 'A', 'S', 'H');
+static constexpr uint32_t kTagMdsz = make_fourcc('M', 'D', 'S', 'Z');
+static constexpr uint32_t kTagOfft = make_fourcc('O', 'F', 'F', 'T');
+static constexpr uint32_t kTagVers = make_fourcc('V', 'E', 'R', 'S');
+static constexpr uint32_t kTagEndt = make_fourcc('E', 'N', 'D', 'T');
 
-uint16_t read_u16(const uint8_t *p) {
+static uint16_t read_u16(const uint8_t *p) {
     uint16_t v = 0;
     std::memcpy(&v, p, sizeof(v));
     return v;
 }
 
-uint32_t read_u32(const uint8_t *p) {
+static uint32_t read_u32(const uint8_t *p) {
     uint32_t v = 0;
     std::memcpy(&v, p, sizeof(v));
     return v;
 }
 
-uint64_t read_u64(const uint8_t *p) {
+static uint64_t read_u64(const uint8_t *p) {
     uint64_t v = 0;
     std::memcpy(&v, p, sizeof(v));
     return v;
 }
 
-NVAirStage map_mtlb_stage(uint8_t ftype) {
+static NVAirStage map_mtlb_stage(uint8_t ftype) {
     switch (ftype) {
-    case 0: return NVAIR_STAGE_VERTEX;
-    case 1: return NVAIR_STAGE_FRAGMENT;
-    case 2: return NVAIR_STAGE_COMPUTE;
-    case 7: return NVAIR_STAGE_MESH;
-    case 8: return NVAIR_STAGE_OBJECT;
-    default: return NVAIR_STAGE_UNKNOWN;
+    case 0:
+        return NVAIR_STAGE_VERTEX;
+    case 1:
+        return NVAIR_STAGE_FRAGMENT;
+    case 2:
+        return NVAIR_STAGE_COMPUTE;
+    case 7:
+        return NVAIR_STAGE_MESH;
+    case 8:
+        return NVAIR_STAGE_OBJECT;
+    default:
+        return NVAIR_STAGE_UNKNOWN;
     }
 }
 
-}
-
-NVAirStatus parse_metallib_container(
-    const uint8_t *data,
-    size_t size,
-    std::vector<MetallibSlice> &out_slices,
-    std::string &out_err) {
+NVAirStatus parse_metallib_container(const uint8_t *data,
+                                     size_t size,
+                                     std::vector<MetallibSlice> &out_slices,
+                                     std::string &out_err) {
     out_slices.clear();
     if (!data || size < 88) {
         out_err = "metallib buffer smaller than 88-byte header";
@@ -106,7 +107,7 @@ NVAirStatus parse_metallib_container(
         const size_t group_end = pos + group_sz;
         pos += 4;
 
-        MetallibSlice slice = {};
+        MetallibSlice slice {};
         slice.entry.stage = NVAIR_STAGE_UNKNOWN;
         uint64_t bc_rel_off = 0;
         uint64_t bc_len = 0;

@@ -10,8 +10,9 @@
 
 #include "NVGeForce/NVEventMachine.hpp"
 #include "NVGeForce/NVAccelerator.hpp"
+#include "NVGeForce/NVCommandQueue.hpp"
 
-OSDefineMetaClassAndStructors(NVEventMachine, super)
+OSDefineMetaClassAndStructors(NVEventMachine, super);
 
 NVEventMachine *NVEventMachine::withAccelerator(NVAccelerator *accel) {
     if (accel == nullptr) {
@@ -31,17 +32,47 @@ void NVEventMachine::free() {
     super::free();
 }
 
+bool NVEventMachine::init(IOGraphicsAccelerator2 *accel, unsigned int timeoutMs, int numStamps) {
+    if (!super::init(accel, timeoutMs, numStamps)) {
+        return false;
+    }
+    NVAccelerator *nvAccel = (_accel != nullptr) ? _accel : OSDynamicCast(NVAccelerator, accel);
+    if (nvAccel != nullptr && nvAccel->getStampCpuPtr() != nullptr) {
+        setStampBaseAddress(static_cast<volatile unsigned int *>(nvAccel->getStampCpuPtr()));
+    }
+    return true;
+}
+
+IOAccelChannel2 *NVEventMachine::eventTimeout(int stampIndex) {
+    NVGFX_LOG("NVEventMachine: stamp %d timed out; scheduling channel restart", stampIndex);
+    if (_accel == nullptr) {
+        return nullptr;
+    }
+    NVChannel *ch = _accel->lookupChannelForStamp(stampIndex);
+    if (ch != nullptr) {
+        ch->restart();
+        ch->release();
+        return nullptr;
+    }
+    return super::eventTimeout(stampIndex);
+}
+
 void NVEventMachine::onHardwareInterrupt(uint32_t engineMask) {
-    (void)engineMask;
-    if (_accel != nullptr) {
-        _accel->signalStampsUpdated();
+    if (_accel == nullptr) {
+        return;
+    }
+    // Wake userspace waiters before scanning sleeping GPFIFO channels or RC errors.
+    _accel->signalStampsUpdated();
+    _accel->wakeAllChannels();
+    if ((engineMask & NVRM_EVENT_MASK_RC_ERROR) != 0) {
+        _accel->scheduleRcRecovery();
     }
 }
 
 void NVEventMachine::writeStamp(int stampIndex, vendevtCommandRec *cmdRec, unsigned int value) {
     // Record target stamp for GPU host semaphore release; never fake CPU completion.
     if (cmdRec != nullptr) {
-        cmdRec->value      = value;
+        cmdRec->value = value;
         cmdRec->stampIndex = stampIndex;
     }
 }
@@ -52,18 +83,14 @@ void NVEventMachine::prepareBarrier(vendevtBarrierRec *barrierRec) {
     }
 }
 
-bool NVEventMachine::completeBarrier(vendevtBarrierRec *barrierRec) {
-    return (barrierRec != nullptr);
-}
+bool NVEventMachine::completeBarrier(vendevtBarrierRec *barrierRec) { return (barrierRec != nullptr); }
 
-void NVEventMachine::writeBarrierElement(
-    vendevtBarrierRec *barrierRec, int stampIndex, unsigned int value)
-{
+void NVEventMachine::writeBarrierElement(vendevtBarrierRec *barrierRec, int stampIndex, unsigned int value) {
     if (barrierRec == nullptr || barrierRec->count >= 8U) {
         return;
     }
     const uint32_t idx = barrierRec->count;
     barrierRec->entries[idx].stampIndex = stampIndex;
-    barrierRec->entries[idx].value      = value;
-    barrierRec->count                   = idx + 1U;
+    barrierRec->entries[idx].value = value;
+    barrierRec->count = idx + 1U;
 }

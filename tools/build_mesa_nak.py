@@ -1164,6 +1164,14 @@ def build_rust_crates(
     tgt_dir.mkdir(parents=True, exist_ok=True)
 
     opt_flags = ["-C", "opt-level=2"] if config == "Release" else ["-C", "opt-level=1", "-C", "debuginfo=2"]
+    target_cpu_flags: list[str] = []
+    if IS_MACOS and target_triple and target_triple.startswith("x86_64"):
+        target_cpu_flags = ["-C", "target-cpu=haswell"]
+    target_sig_file = tgt_dir / ".rustc_target_flags.sig"
+    target_sig = "\0".join(opt_flags + target_cpu_flags + ([target_triple] if target_triple else []))
+    force_target_rebuild = (
+        not target_sig_file.is_file() or target_sig_file.read_text(encoding="utf-8").strip() != target_sig
+    )
     dylib_prefix = "" if IS_WINDOWS else "lib"
     dylib_ext = ".dll" if IS_WINDOWS else ".dylib"
 
@@ -1176,7 +1184,7 @@ def build_rust_crates(
         extra: list[str],
         for_target: bool,
     ) -> None:
-        if out_path.is_file() and out_path.stat().st_mtime >= src.stat().st_mtime:
+        if (not (for_target and force_target_rebuild)) and out_path.is_file() and out_path.stat().st_mtime >= src.stat().st_mtime:
             return
         cmd = [
             rustc,
@@ -1186,8 +1194,10 @@ def build_rust_crates(
             crate_type,
             "--edition=" + edition,
         ] + opt_flags + RUST_COMMON_LINTS
-        if for_target and target_triple:
-            cmd.extend(["--target", target_triple])
+        if for_target:
+            if target_triple:
+                cmd.extend(["--target", target_triple])
+            cmd.extend(target_cpu_flags)
         cmd.extend(extra)
         cmd.extend([str(src), "-o", str(out_path)])
         run_checked(cmd, env=env)
@@ -1429,7 +1439,7 @@ def build_rust_crates(
         pm_util_proc,
         pm_nak_ir_proc,
     ] + list((mesa / "src/nouveau/compiler/nak").glob("*.rs"))
-    nak_uptodate = out_nak_rs.is_file() and all(
+    nak_uptodate = (not force_target_rebuild) and out_nak_rs.is_file() and all(
         p.is_file() and out_nak_rs.stat().st_mtime >= p.stat().st_mtime for p in nak_deps
     )
     if nak_uptodate:
@@ -1445,6 +1455,7 @@ def build_rust_crates(
         ] + opt_flags + RUST_COMMON_LINTS
         if target_triple:
             cmd.extend(["--target", target_triple])
+        cmd.extend(target_cpu_flags)
         cmd.extend(
             [
                 "-L", "dependency=" + str(tgt_dir),
@@ -1487,7 +1498,7 @@ def build_rust_crates(
         r_nil_bind,
         pm_paste,
     ] + list((mesa / "src/nouveau/nil").glob("*.rs"))
-    nil_uptodate = out_nil_rs.is_file() and all(
+    nil_uptodate = (not force_target_rebuild) and out_nil_rs.is_file() and all(
         p.is_file() and out_nil_rs.stat().st_mtime >= p.stat().st_mtime for p in nil_deps
     )
     if nil_uptodate:
@@ -1504,6 +1515,7 @@ def build_rust_crates(
         ] + opt_flags + RUST_COMMON_LINTS
         if target_triple:
             cmd.extend(["--target", target_triple])
+        cmd.extend(target_cpu_flags)
         cmd.extend(
             [
                 "-L", "dependency=" + str(tgt_dir),
@@ -1522,6 +1534,8 @@ def build_rust_crates(
             "[mesa-nak] built {} ({:.1f}s)".format(out_nil_rs.name, time.time() - t1),
             flush=True,
         )
+    if force_target_rebuild:
+        write_text_lf(target_sig_file, target_sig + "\n")
     return out_nak_rs
 
 
@@ -1584,12 +1598,14 @@ def main(argv: list[str] | None = None) -> int:
 
     inc_flags = ["-I" + str(d) for d in get_include_dirs(mesa, gen)]
     opt_c = ["-O2"] if args.config == "Release" else ["-O0", "-g"]
+    cpu_c_flags = ["-march=haswell"] if (IS_MACOS and target_triple and target_triple.startswith("x86_64")) else []
     common_warn_suppress = [
         "-w",
         "-fvisibility=hidden" if not IS_WINDOWS else "-Wno-everything",
     ]
     base_c_flags = (
         clang_target_args
+        + cpu_c_flags
         + ["-std=gnu11"]
         + opt_c
         + common_warn_suppress
@@ -1598,6 +1614,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     base_cxx_flags = (
         clang_target_args
+        + cpu_c_flags
         + ["-std=c++17"]
         + opt_c
         + common_warn_suppress

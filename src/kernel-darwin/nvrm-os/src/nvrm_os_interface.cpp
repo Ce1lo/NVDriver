@@ -36,7 +36,9 @@
 
 extern "C" {
 #include <os-interface.h>
+#include <nv-reg.h>
 #include <nv-dev-printf.h>
+extern NvBool NV_API_CALL rm_disable_iomap_wc(void);
 }
 
 extern "C" {
@@ -46,22 +48,21 @@ extern int real_ncpus;
 
 extern "C" {
 
-NvU64  os_page_size                = 4096ULL;
-NvU64  os_max_page_size            = 4096ULL;
-NvU64  os_page_mask                = ~(4096ULL - 1ULL);
-NvU8   os_page_shift               = 12;
-NvBool os_cc_enabled               = NV_FALSE;
-NvBool os_cc_sev_snp_enabled       = NV_FALSE;
-NvBool os_cc_sme_enabled           = NV_FALSE;
-NvBool os_cc_snp_vtom_enabled      = NV_FALSE;
-NvBool os_cc_tdx_enabled           = NV_FALSE;
-NvBool os_tdisp_enabled            = NV_FALSE;
-NvBool os_dma_buf_enabled          = NV_FALSE;
+NvU64 os_page_size = 4096ULL;
+NvU64 os_max_page_size = 4096ULL;
+NvU64 os_page_mask = ~(4096ULL - 1ULL);
+NvU8 os_page_shift = 12;
+NvBool os_cc_enabled = NV_FALSE;
+NvBool os_cc_sev_snp_enabled = NV_FALSE;
+NvBool os_cc_sme_enabled = NV_FALSE;
+NvBool os_cc_snp_vtom_enabled = NV_FALSE;
+NvBool os_cc_tdx_enabled = NV_FALSE;
+NvBool os_tdisp_enabled = NV_FALSE;
+NvBool os_dma_buf_enabled = NV_FALSE;
 NvBool os_imex_channel_is_supported = NV_FALSE;
 
 const NvBool nv_is_rm_firmware_supported_os = NV_TRUE;
 nv_cap_t *nvidia_caps_root = nullptr;
-
 }
 
 // IOMalloc/IOFree require the allocation size on free, so prepend a size header.
@@ -79,58 +80,93 @@ struct NVRMSemaphore {
 
 struct os_wait_queue {
     IOLock *lock;
-    bool    signaled;
+    bool signaled;
 };
 
-struct NVRMWorkItem {
-    thread_call_t call;
-    void         *rmData;
-};
+static constexpr uint32_t kWorkQueueCapacity = 256U;
 
 struct os_work_queue {
-    volatile SInt32 pendingCount;
+    IOSimpleLock *lock;
+    thread_call_t drainCall;
+    void *ring[kWorkQueueCapacity];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+    bool draining;
     volatile SInt32 flushing;
 };
+
+static inline bool nvrmCanSleep() { return (!ml_at_interrupt_context() && ml_get_interrupts_enabled()); }
+
+static void nvrmWorkQueueDrain(thread_call_param_t p0, thread_call_param_t p1) {
+    (void)p1;
+    auto *queue = static_cast<os_work_queue *>(p0);
+    if (queue == nullptr || queue->lock == nullptr) {
+        return;
+    }
+
+    for (;;) {
+        void *rmData = nullptr;
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
+        if (queue->count > 0) {
+            rmData = queue->ring[queue->head];
+            queue->ring[queue->head] = nullptr;
+            queue->head = (queue->head + 1U) % kWorkQueueCapacity;
+            queue->count--;
+        } else {
+            queue->draining = false;
+            IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
+            return;
+        }
+        IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
+
+        if (rmData != nullptr) {
+            rm_execute_work_item(nullptr, rmData);
+        }
+    }
+}
 
 namespace NVRMOpenRegistry {
 
 os_work_queue *allocWorkQueue() {
-    return static_cast<os_work_queue *>(IOMallocZero(sizeof(os_work_queue)));
+    auto *q = static_cast<os_work_queue *>(IOMallocZero(sizeof(os_work_queue)));
+    if (q == nullptr) {
+        return nullptr;
+    }
+    q->lock = IOSimpleLockAlloc();
+    q->drainCall = thread_call_allocate(nvrmWorkQueueDrain, q);
+    if (q->lock == nullptr || q->drainCall == nullptr) {
+        if (q->drainCall != nullptr) {
+            thread_call_free(q->drainCall);
+        }
+        if (q->lock != nullptr) {
+            IOSimpleLockFree(q->lock);
+        }
+        IOFree(q, sizeof(os_work_queue));
+        return nullptr;
+    }
+    return q;
 }
 
 void freeWorkQueue(os_work_queue *queue) {
-    if (queue != nullptr) {
-        os_flush_work_queue(queue, NV_TRUE);
-        IOFree(queue, sizeof(os_work_queue));
+    if (queue == nullptr) {
+        return;
     }
+    os_flush_work_queue(queue, NV_TRUE);
+    if (queue->drainCall != nullptr) {
+        thread_call_cancel(queue->drainCall);
+        thread_call_free(queue->drainCall);
+    }
+    if (queue->lock != nullptr) {
+        IOSimpleLockFree(queue->lock);
+    }
+    IOFree(queue, sizeof(os_work_queue));
 }
 
 }
 
 static NVRMKernelMapping *gKernelMapHead = nullptr;
-static uint32_t           gDbgLevel      = NV_DBG_ERRORS;
-
-static void nvrmWorkItemTrampoline(thread_call_param_t p0, thread_call_param_t p1) {
-    os_work_queue *queue = static_cast<os_work_queue *>(p0);
-    NVRMWorkItem  *item  = static_cast<NVRMWorkItem *>(p1);
-
-    if (item != nullptr) {
-        void *rmData = item->rmData;
-        thread_call_t call = item->call;
-        IOFree(item, sizeof(NVRMWorkItem));
-
-        if (rmData != nullptr) {
-            rm_execute_work_item(nullptr, rmData);
-        }
-        if (call != nullptr) {
-            thread_call_free(call);
-        }
-    }
-
-    if (queue != nullptr) {
-        OSDecrementAtomic(&queue->pendingCount);
-    }
-}
+static uint32_t gDbgLevel = NV_DBG_ERRORS;
 
 extern "C" {
 
@@ -152,9 +188,9 @@ NV_STATUS NV_API_CALL os_alloc_mem(void **address, NvU64 size) {
     if (hdr == nullptr) {
         return NV_ERR_NO_MEMORY;
     }
-    hdr->magic     = kNVRMAllocMagic;
+    hdr->magic = kNVRMAllocMagic;
     hdr->totalSize = total;
-    *address       = hdr + 1;
+    *address = hdr + 1;
     return NV_OK;
 }
 
@@ -173,7 +209,7 @@ void NV_API_CALL os_free_mem(void *address) {
 }
 
 NV_STATUS NV_API_CALL os_get_system_time(NvU32 *seconds, NvU32 *useconds) {
-    clock_sec_t  secs  = 0;
+    clock_sec_t secs = 0;
     clock_usec_t usecs = 0;
     clock_get_calendar_microtime(&secs, &usecs);
     if (seconds != nullptr) {
@@ -187,22 +223,18 @@ NV_STATUS NV_API_CALL os_get_system_time(NvU32 *seconds, NvU32 *useconds) {
 
 NvU64 NV_API_CALL os_get_monotonic_time_ns(void) {
     uint64_t uptime = 0;
-    uint64_t ns     = 0;
+    uint64_t ns = 0;
     clock_get_uptime(&uptime);
     absolutetime_to_nanoseconds(uptime, &ns);
     return ns;
 }
 
-NvU64 NV_API_CALL os_get_monotonic_time_ns_hr(void) {
-    return os_get_monotonic_time_ns();
-}
+NvU64 NV_API_CALL os_get_monotonic_time_ns_hr(void) { return os_get_monotonic_time_ns(); }
 
-NvU64 NV_API_CALL os_get_monotonic_tick_resolution_ns(void) {
-    return 1000ULL;
-}
+NvU64 NV_API_CALL os_get_monotonic_tick_resolution_ns(void) { return 1000ULL; }
 
 NV_STATUS NV_API_CALL os_delay(NvU32 milliSeconds) {
-    if (ml_at_interrupt_context()) {
+    if (!nvrmCanSleep()) {
         IODelay(milliSeconds * 1000U);
     } else {
         IOSleep(milliSeconds);
@@ -211,7 +243,7 @@ NV_STATUS NV_API_CALL os_delay(NvU32 milliSeconds) {
 }
 
 NV_STATUS NV_API_CALL os_delay_us(NvU32 microSeconds) {
-    if (microSeconds >= 2000U && !ml_at_interrupt_context()) {
+    if (microSeconds >= 2000U && nvrmCanSleep()) {
         IOSleep(microSeconds / 1000U);
         const uint32_t rem = microSeconds % 1000U;
         if (rem > 0) {
@@ -230,9 +262,7 @@ NvU64 NV_API_CALL os_get_cpu_frequency(void) {
     return 3000000000ULL;
 }
 
-NvU32 NV_API_CALL os_get_current_process(void) {
-    return static_cast<NvU32>(proc_selfpid());
-}
+NvU32 NV_API_CALL os_get_current_process(void) { return static_cast<NvU32>(proc_selfpid()); }
 
 void NV_API_CALL os_get_current_process_name(char *buf, NvU32 len) {
     if (buf == nullptr || len == 0) {
@@ -253,9 +283,7 @@ NvU32 NV_API_CALL os_get_current_process_flags(void) {
     return (proc_selfpid() == 0) ? OS_CURRENT_PROCESS_FLAG_KERNEL_THREAD : OS_CURRENT_PROCESS_FLAG_NONE;
 }
 
-NvBool NV_API_CALL os_is_administrator(void) {
-    return (kauth_cred_getuid(kauth_cred_get()) == 0) ? NV_TRUE : NV_FALSE;
-}
+NvBool NV_API_CALL os_is_administrator(void) { return (kauth_cred_getuid(kauth_cred_get()) == 0) ? NV_TRUE : NV_FALSE; }
 
 NvBool NV_API_CALL os_check_access(RsAccessRight accessRight) {
     (void)accessRight;
@@ -278,25 +306,19 @@ NV_STATUS NV_API_CALL os_get_random_bytes(NvU8 *bytes, NvU16 numBytes) {
     return NV_OK;
 }
 
-NvU32 NV_API_CALL os_get_cpu_count(void) {
-    return (real_ncpus > 0) ? static_cast<NvU32>(real_ncpus) : 1U;
-}
+NvU32 NV_API_CALL os_get_cpu_count(void) { return (real_ncpus > 0) ? static_cast<NvU32>(real_ncpus) : 1U; }
 
 NvU32 NV_API_CALL os_get_cpu_number(void) {
     const int n = cpu_number();
     return (n >= 0) ? static_cast<NvU32>(n) : 0U;
 }
 
-NvBool NV_API_CALL os_is_isr(void) {
-    return ml_at_interrupt_context() ? NV_TRUE : NV_FALSE;
-}
+NvBool NV_API_CALL os_is_isr(void) { return ml_at_interrupt_context() ? NV_TRUE : NV_FALSE; }
 
-NvBool NV_API_CALL os_semaphore_may_sleep(void) {
-    return ml_at_interrupt_context() ? NV_FALSE : NV_TRUE;
-}
+NvBool NV_API_CALL os_semaphore_may_sleep(void) { return nvrmCanSleep() ? NV_TRUE : NV_FALSE; }
 
 NV_STATUS NV_API_CALL os_schedule(void) {
-    if (ml_at_interrupt_context()) {
+    if (!nvrmCanSleep()) {
         IODelay(1);
     } else {
         IOSleep(1);
@@ -313,9 +335,7 @@ char *NV_API_CALL os_string_copy(char *dst, const char *src) {
     return dst;
 }
 
-NvU32 NV_API_CALL os_string_length(const char *str) {
-    return static_cast<NvU32>(strlen(str));
-}
+NvU32 NV_API_CALL os_string_length(const char *str) { return static_cast<NvU32>(strlen(str)); }
 
 NvU32 NV_API_CALL os_strtoul(const char *str, char **endp, NvU32 base) {
     return static_cast<NvU32>(strtoul(str, endp, static_cast<int>(base)));
@@ -345,16 +365,14 @@ NV_STATUS NV_API_CALL os_memcpy_from_user(void *to, const void *from, NvU32 n) {
     if (to == nullptr || from == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
-    return (copyin(CAST_USER_ADDR_T(from), to, static_cast<size_t>(n)) == 0)
-        ? NV_OK : NV_ERR_INVALID_ADDRESS;
+    return (copyin(CAST_USER_ADDR_T(from), to, static_cast<size_t>(n)) == 0) ? NV_OK : NV_ERR_INVALID_ADDRESS;
 }
 
 NV_STATUS NV_API_CALL os_memcpy_to_user(void *to, const void *from, NvU32 n) {
     if (to == nullptr || from == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
-    return (copyout(from, CAST_USER_ADDR_T(to), static_cast<size_t>(n)) == 0)
-        ? NV_OK : NV_ERR_INVALID_ADDRESS;
+    return (copyout(from, CAST_USER_ADDR_T(to), static_cast<size_t>(n)) == 0) ? NV_OK : NV_ERR_INVALID_ADDRESS;
 }
 
 void *NV_API_CALL os_mem_set(void *dst, NvU8 c, NvU32 length) {
@@ -392,16 +410,14 @@ int NV_API_CALL nv_printf(NvU32 debuglevel, const char *printf_format, ...) {
     return n;
 }
 
-void NV_API_CALL os_log_error(const char *fmt, va_list ap) {
-    nv_vprintf(NV_DBG_ERRORS, fmt, ap);
-}
+void NV_API_CALL os_log_error(const char *fmt, va_list ap) { nv_vprintf(NV_DBG_ERRORS, fmt, ap); }
 
 void NV_API_CALL os_dbg_init(void) {}
 void NV_API_CALL os_dbg_breakpoint(void) {}
 void NV_API_CALL os_dbg_set_level(NvU32 new_level) { gDbgLevel = new_level; }
 
 void NV_API_CALL os_dump_stack(void) {
-    void *frames[16] = {};
+    void *frames[16] {};
     const unsigned int count = OSBacktrace(frames, 16);
     NVRM_LOG("Backtrace (%u frames):", count);
     for (unsigned int i = 0; i < count; ++i) {
@@ -438,9 +454,7 @@ NvU64 NV_API_CALL os_acquire_spinlock(void *pSpinlock) {
 }
 
 void NV_API_CALL os_release_spinlock(void *pSpinlock, NvU64 oldIrql) {
-    IOSimpleLockUnlockEnableInterrupt(
-        static_cast<IOSimpleLock *>(pSpinlock),
-        static_cast<IOInterruptState>(oldIrql));
+    IOSimpleLockUnlockEnableInterrupt(static_cast<IOSimpleLock *>(pSpinlock), static_cast<IOInterruptState>(oldIrql));
 }
 
 NV_STATUS NV_API_CALL os_alloc_mutex(void **ppMutex) {
@@ -549,9 +563,7 @@ NV_STATUS NV_API_CALL os_release_semaphore(void *pSema) {
     return NV_OK;
 }
 
-void *NV_API_CALL os_alloc_rwlock(void) {
-    return IORWLockAlloc();
-}
+void *NV_API_CALL os_alloc_rwlock(void) { return IORWLockAlloc(); }
 
 void NV_API_CALL os_free_rwlock(void *pRwLock) {
     if (pRwLock != nullptr) {
@@ -668,36 +680,45 @@ void NV_API_CALL os_wake_up(os_wait_queue *wq) {
 }
 
 NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pData) {
-    auto *item = static_cast<NVRMWorkItem *>(IOMalloc(sizeof(NVRMWorkItem)));
-    if (item == nullptr) {
-        return NV_ERR_NO_MEMORY;
+    if (queue == nullptr || queue->lock == nullptr || queue->drainCall == nullptr) {
+        return NV_ERR_INVALID_ARGUMENT;
     }
-    item->rmData = pData;
-    item->call = thread_call_allocate_with_options(
-        nvrmWorkItemTrampoline,
-        queue,
-        THREAD_CALL_PRIORITY_KERNEL,
-        THREAD_CALL_OPTIONS_ONCE);
-    if (item->call == nullptr) {
-        IOFree(item, sizeof(NVRMWorkItem));
-        return NV_ERR_NO_MEMORY;
+    bool needKick = false;
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
+    if (queue->count >= kWorkQueueCapacity) {
+        IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
+        return NV_ERR_INSUFFICIENT_RESOURCES;
     }
-    if (queue != nullptr) {
-        OSIncrementAtomic(&queue->pendingCount);
+    queue->ring[queue->tail] = pData;
+    queue->tail = (queue->tail + 1U) % kWorkQueueCapacity;
+    queue->count++;
+    if (!queue->draining) {
+        queue->draining = true;
+        needKick = true;
     }
-    thread_call_enter1(item->call, item);
+    IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
+
+    if (needKick) {
+        thread_call_enter(queue->drainCall);
+    }
     return NV_OK;
 }
 
 NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is_unload) {
     (void)is_unload;
-    if (queue == nullptr) {
+    if (queue == nullptr || queue->lock == nullptr) {
         return NV_OK;
     }
     OSCompareAndSwap(0, 1, &queue->flushing);
     uint32_t waitedMs = 0;
-    while (queue->pendingCount > 0 && waitedMs < 5000U) {
-        if (ml_at_interrupt_context()) {
+    while (waitedMs < 5000U) {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
+        const bool busy = (queue->count > 0 || queue->draining);
+        IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
+        if (!busy) {
+            break;
+        }
+        if (!nvrmCanSleep()) {
             IODelay(1000);
         } else {
             IOSleep(1);
@@ -715,20 +736,21 @@ NvBool NV_API_CALL os_is_queue_flush_ongoing(struct os_work_queue *queue) {
     return (queue->flushing != 0) ? NV_TRUE : NV_FALSE;
 }
 
-void *NV_API_CALL os_pci_init_handle(
-    NvU32 domain, NvU8 bus, NvU8 slot, NvU8 function, NvU16 *vendor, NvU16 *device)
-{
-    NVRMOpenAdapter *adapter = NVRMOpenRegistry::findByBDF(domain, bus, slot, function);
-    if (adapter == nullptr || adapter->pciDevice == nullptr) {
+void *NV_API_CALL os_pci_init_handle(NvU32 domain, NvU8 bus, NvU8 slot, NvU8 function, NvU16 *vendor, NvU16 *device) {
+    if (!nvrmCanSleep()) {
+        return nullptr;
+    }
+    IOPCIDevice *pci = NVRMOpenRegistry::findPciDeviceByBDF(domain, bus, slot, function);
+    if (pci == nullptr) {
         return nullptr;
     }
     if (vendor != nullptr) {
-        *vendor = adapter->pciDevice->configRead16(kIOPCIConfigVendorID);
+        *vendor = pci->configRead16(kIOPCIConfigVendorID);
     }
     if (device != nullptr) {
-        *device = adapter->pciDevice->configRead16(kIOPCIConfigDeviceID);
+        *device = pci->configRead16(kIOPCIConfigDeviceID);
     }
-    return adapter->pciDevice;
+    return pci;
 }
 
 NV_STATUS NV_API_CALL os_pci_read_byte(void *handle, NvU32 offset, NvU8 *pReturnValue) {
@@ -786,8 +808,8 @@ NV_STATUS NV_API_CALL os_pci_write_dword(void *handle, NvU32 offset, NvU32 value
 }
 
 NvBool NV_API_CALL os_pci_remove_supported(void) { return NV_FALSE; }
-void   NV_API_CALL os_pci_remove(void *handle) { (void)handle; }
-void   NV_API_CALL os_pci_trigger_flr(void *handle) { (void)handle; }
+void NV_API_CALL os_pci_remove(void *handle) { (void)handle; }
+void NV_API_CALL os_pci_trigger_flr(void *handle) { (void)handle; }
 
 NV_STATUS NV_API_CALL os_enable_pci_req_atomics(void *handle, enum os_pci_req_atomics_type type) {
     (void)handle;
@@ -796,7 +818,10 @@ NV_STATUS NV_API_CALL os_enable_pci_req_atomics(void *handle, enum os_pci_req_at
 }
 
 void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size_bytes, NvU32 mode) {
-    if (size_bytes == 0) {
+    if (size_bytes == 0 || !nvrmCanSleep()) {
+        return nullptr;
+    }
+    if (start == 0 && mode != NV_MEMORY_CACHED) {
         return nullptr;
     }
     IOLock *mapLock = NVRMOpenRegistry::getKernelMapLock();
@@ -804,24 +829,23 @@ void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size_bytes, NvU32 mode)
         return nullptr;
     }
 
-    IOOptionBits mapOpts = kIOMapInhibitCache;
+    // kIOMapAnywhere is required when passing atAddress=0 to createMappingInTask().
+    IOOptionBits mapOpts = kIOMapAnywhere | kIOMapInhibitCache;
     switch (mode) {
-        case NV_MEMORY_WRITECOMBINED:
-            mapOpts = kIOMapWriteCombineCache;
-            break;
-        case NV_MEMORY_CACHED:
-            mapOpts = kIOMapCopybackCache;
-            break;
-        case NV_MEMORY_UNCACHED:
-        default:
-            mapOpts = kIOMapInhibitCache;
-            break;
+    case NV_MEMORY_WRITECOMBINED:
+        mapOpts = kIOMapAnywhere | (rm_disable_iomap_wc() ? kIOMapInhibitCache : kIOMapWriteCombineCache);
+        break;
+    case NV_MEMORY_CACHED:
+        mapOpts = kIOMapAnywhere | kIOMapCopybackCache;
+        break;
+    case NV_MEMORY_UNCACHED:
+    default:
+        mapOpts = kIOMapAnywhere | kIOMapInhibitCache;
+        break;
     }
 
     IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-        static_cast<IOPhysicalAddress>(start),
-        static_cast<IOByteCount>(size_bytes),
-        kIODirectionInOut);
+        static_cast<IOPhysicalAddress>(start), static_cast<IOByteCount>(size_bytes), kIODirectionInOut);
     if (desc == nullptr) {
         return nullptr;
     }
@@ -839,14 +863,14 @@ void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size_bytes, NvU32 mode)
         return nullptr;
     }
 
-    rec->memDesc     = desc;
-    rec->memMap      = map;
+    rec->memDesc = desc;
+    rec->memMap = map;
     rec->virtualAddr = reinterpret_cast<void *>(map->getVirtualAddress());
-    rec->physAddr    = start;
-    rec->length      = size_bytes;
+    rec->physAddr = start;
+    rec->length = size_bytes;
 
     IOLockLock(mapLock);
-    rec->next      = gKernelMapHead;
+    rec->next = gKernelMapHead;
     gKernelMapHead = rec;
     IOLockUnlock(mapLock);
 
@@ -866,7 +890,7 @@ void NV_API_CALL os_unmap_kernel_space(void *addr, NvU64 size_bytes) {
     while (*pp != nullptr) {
         if ((*pp)->virtualAddr == addr) {
             found = *pp;
-            *pp   = found->next;
+            *pp = found->next;
             break;
         }
         pp = &(*pp)->next;
@@ -894,18 +918,34 @@ NV_STATUS NV_API_CALL os_flush_user_cache(void) {
     return NV_OK;
 }
 
-void NV_API_CALL os_flush_cpu_write_combine_buffer(void) {
-    __asm__ __volatile__("sfence" ::: "memory");
+void NV_API_CALL os_flush_cpu_write_combine_buffer(void) { __asm__ __volatile__("sfence" ::: "memory"); }
+
+NvU8 NV_API_CALL os_io_read_byte(NvU32 address) {
+    (void)address;
+    return 0xFF;
+}
+NvU16 NV_API_CALL os_io_read_word(NvU32 address) {
+    (void)address;
+    return 0xFFFF;
+}
+NvU32 NV_API_CALL os_io_read_dword(NvU32 address) {
+    (void)address;
+    return 0xFFFFFFFFU;
+}
+void NV_API_CALL os_io_write_byte(NvU32 address, NvU8 value) {
+    (void)address;
+    (void)value;
+}
+void NV_API_CALL os_io_write_word(NvU32 address, NvU16 value) {
+    (void)address;
+    (void)value;
+}
+void NV_API_CALL os_io_write_dword(NvU32 address, NvU32 value) {
+    (void)address;
+    (void)value;
 }
 
-NvU8  NV_API_CALL os_io_read_byte(NvU32 address)  { (void)address; return 0xFF; }
-NvU16 NV_API_CALL os_io_read_word(NvU32 address)  { (void)address; return 0xFFFF; }
-NvU32 NV_API_CALL os_io_read_dword(NvU32 address) { (void)address; return 0xFFFFFFFFU; }
-void  NV_API_CALL os_io_write_byte(NvU32 address, NvU8 value)   { (void)address; (void)value; }
-void  NV_API_CALL os_io_write_word(NvU32 address, NvU16 value)  { (void)address; (void)value; }
-void  NV_API_CALL os_io_write_dword(NvU32 address, NvU32 value) { (void)address; (void)value; }
-
-static char gOsBuildVersion[64] = {};
+static char gOsBuildVersion[64] {};
 
 NV_STATUS NV_API_CALL os_get_version_info(os_version_info *pOsVersionInfo) {
     if (pOsVersionInfo == nullptr) {
@@ -917,10 +957,10 @@ NV_STATUS NV_API_CALL os_get_version_info(os_version_info *pOsVersionInfo) {
             strlcpy(gOsBuildVersion, "Darwin", sizeof(gOsBuildVersion));
         }
     }
-    pOsVersionInfo->os_major_version       = static_cast<NvU32>(version_major);
-    pOsVersionInfo->os_minor_version       = static_cast<NvU32>(version_minor);
-    pOsVersionInfo->os_build_number        = 0;
-    pOsVersionInfo->os_build_version_str   = gOsBuildVersion;
+    pOsVersionInfo->os_major_version = static_cast<NvU32>(version_major);
+    pOsVersionInfo->os_minor_version = static_cast<NvU32>(version_minor);
+    pOsVersionInfo->os_build_number = 0;
+    pOsVersionInfo->os_build_version_str = gOsBuildVersion;
     pOsVersionInfo->os_build_date_plus_str = "macOS";
     return NV_OK;
 }
@@ -933,75 +973,210 @@ NV_STATUS NV_API_CALL os_get_is_openrm(NvBool *bIsOpenRm) {
     return NV_OK;
 }
 
-NvU64     NV_API_CALL os_get_max_user_va(void) { return 0x00007FFFFFFFFFFFULL; }
-NV_STATUS NV_API_CALL os_registry_init(void) { return NV_OK; }
-void      NV_API_CALL os_disable_console_access(void) {}
-void      NV_API_CALL os_enable_console_access(void) {}
-NvBool    NV_API_CALL os_is_bif_reset_supported(void *handle) { (void)handle; return NV_FALSE; }
-NvBool    NV_API_CALL os_is_efi_enabled(void) { return NV_TRUE; }
-NvBool    NV_API_CALL os_is_xen_dom0(void) { return NV_FALSE; }
-NvBool    NV_API_CALL os_is_vgx_hyper(void) { return NV_FALSE; }
-NV_STATUS NV_API_CALL os_inject_vgx_msi(NvU16 domain, NvU64 addr, NvU32 data) { (void)domain; (void)addr; (void)data; return NV_ERR_NOT_SUPPORTED; }
-NvBool    NV_API_CALL os_is_grid_supported(void) { return NV_FALSE; }
-NvU32     NV_API_CALL os_get_grid_csp_support(void) { return 0; }
-NvBool    NV_API_CALL os_is_nvswitch_present(void) { return NV_FALSE; }
-NvBool    NV_API_CALL os_supports_kernel_suspend_notifiers(void) { return NV_FALSE; }
-NvBool    NV_API_CALL os_is_init_ns(void) { return NV_TRUE; }
+NvU64 NV_API_CALL os_get_max_user_va(void) { return 0x00007FFFFFFFFFFFULL; }
+NV_STATUS NV_API_CALL os_registry_init(void) {
+    for (uint32_t i = 0; nv_parms[i].name != nullptr; ++i) {
+        if (nv_parms[i].data != nullptr) {
+            (void)rm_write_registry_dword(nullptr, nullptr, nv_parms[i].name, *nv_parms[i].data);
+        }
+    }
+    return NV_OK;
+}
+void NV_API_CALL os_disable_console_access(void) {}
+void NV_API_CALL os_enable_console_access(void) {}
+NvBool NV_API_CALL os_is_bif_reset_supported(void *handle) {
+    (void)handle;
+    return NV_FALSE;
+}
+NvBool NV_API_CALL os_is_efi_enabled(void) { return NV_TRUE; }
+NvBool NV_API_CALL os_is_xen_dom0(void) { return NV_FALSE; }
+NvBool NV_API_CALL os_is_vgx_hyper(void) { return NV_FALSE; }
+NV_STATUS NV_API_CALL os_inject_vgx_msi(NvU16 domain, NvU64 addr, NvU32 data) {
+    (void)domain;
+    (void)addr;
+    (void)data;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NvBool NV_API_CALL os_is_grid_supported(void) { return NV_FALSE; }
+NvU32 NV_API_CALL os_get_grid_csp_support(void) { return 0; }
+NvBool NV_API_CALL os_is_nvswitch_present(void) { return NV_FALSE; }
+NvBool NV_API_CALL os_supports_kernel_suspend_notifiers(void) { return NV_FALSE; }
+NvBool NV_API_CALL os_is_init_ns(void) { return NV_TRUE; }
 
 NV_STATUS NV_API_CALL os_lock_user_pages(void *addr, NvU64 pageCount, void **pPrivate, NvU32 flags) {
-    (void)addr; (void)pageCount; (void)pPrivate; (void)flags;
+    (void)addr;
+    (void)pageCount;
+    (void)pPrivate;
+    (void)flags;
     return NV_ERR_NOT_SUPPORTED;
 }
 NV_STATUS NV_API_CALL os_lookup_user_io_memory(void *addr, NvU64 pageCount, NvU64 **physAddrs) {
-    (void)addr; (void)pageCount; (void)physAddrs;
+    (void)addr;
+    (void)pageCount;
+    (void)physAddrs;
     return NV_ERR_NOT_SUPPORTED;
 }
 NV_STATUS NV_API_CALL os_unlock_user_pages(NvU64 pageCount, void *pPrivate, NvU32 flags) {
-    (void)pageCount; (void)pPrivate; (void)flags;
+    (void)pageCount;
+    (void)pPrivate;
+    (void)flags;
     return NV_ERR_NOT_SUPPORTED;
 }
 NV_STATUS NV_API_CALL os_match_mmap_offset(void *pAllocPrivate, NvU64 offset, NvU64 *pPageIndex) {
-    (void)pAllocPrivate; (void)offset; (void)pPageIndex;
+    (void)pAllocPrivate;
+    (void)offset;
+    (void)pPageIndex;
     return NV_ERR_OBJECT_NOT_FOUND;
 }
 
-NV_STATUS NV_API_CALL os_get_smbios_header(NvU64 *pSmbsAddr) { (void)pSmbsAddr; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_get_acpi_rsdp_from_uefi(NvU32 *pRsdpAddr) { (void)pRsdpAddr; return NV_ERR_NOT_SUPPORTED; }
-void      NV_API_CALL os_add_record_for_crashLog(void *pbuffer, NvU32 size) { (void)pbuffer; (void)size; }
-void      NV_API_CALL os_delete_record_for_crashLog(void *pbuffer) { (void)pbuffer; }
-NV_STATUS NV_API_CALL os_call_vgpu_vfio(void *pvgpu_vfio_info, NvU32 cmd_type) { (void)pvgpu_vfio_info; (void)cmd_type; return NV_ERR_NOT_SUPPORTED; }
+NV_STATUS NV_API_CALL os_get_smbios_header(NvU64 *pSmbsAddr) {
+    (void)pSmbsAddr;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_get_acpi_rsdp_from_uefi(NvU32 *pRsdpAddr) {
+    (void)pRsdpAddr;
+    return NV_ERR_NOT_SUPPORTED;
+}
+void NV_API_CALL os_add_record_for_crashLog(void *pbuffer, NvU32 size) {
+    (void)pbuffer;
+    (void)size;
+}
+void NV_API_CALL os_delete_record_for_crashLog(void *pbuffer) { (void)pbuffer; }
+NV_STATUS NV_API_CALL os_call_vgpu_vfio(void *pvgpu_vfio_info, NvU32 cmd_type) {
+    (void)pvgpu_vfio_info;
+    (void)cmd_type;
+    return NV_ERR_NOT_SUPPORTED;
+}
 NV_STATUS NV_API_CALL os_device_vm_present(void) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_numa_memblock_size(NvU64 *memblock_size) { (void)memblock_size; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_alloc_pages_node(NvS32 nid, NvU32 size, NvU32 flag, NvU64 *pAddress) { (void)nid; (void)size; (void)flag; (void)pAddress; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_get_page(NvU64 address) { (void)address; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_put_page(NvU64 address) { (void)address; return NV_ERR_NOT_SUPPORTED; }
-NvU32     NV_API_CALL os_get_page_refcount(NvU64 address) { (void)address; return 0; }
-NvU32     NV_API_CALL os_count_tail_pages(NvU64 address) { (void)address; return 0; }
-void      NV_API_CALL os_free_pages_phys(NvU64 address, NvU32 size) { (void)address; (void)size; }
-NV_STATUS NV_API_CALL os_allocate_temporary_file(void **ppFile, NvU64 size) { (void)ppFile; (void)size; return NV_ERR_NOT_SUPPORTED; }
-void      NV_API_CALL os_close_file(void *pFile) { (void)pFile; }
-NV_STATUS NV_API_CALL os_write_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) { (void)pFile; (void)pBuffer; (void)size; (void)offset; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_read_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) { (void)pFile; (void)pBuffer; (void)size; (void)offset; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_open_readonly_file(const char *filename, void **ppFile) { (void)filename; (void)ppFile; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_open_and_read_file(const char *filename, NvU8 *buf, NvU64 count) { (void)filename; (void)buf; (void)count; return NV_ERR_NOT_SUPPORTED; }
+NV_STATUS NV_API_CALL os_numa_memblock_size(NvU64 *memblock_size) {
+    (void)memblock_size;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_alloc_pages_node(NvS32 nid, NvU32 size, NvU32 flag, NvU64 *pAddress) {
+    (void)nid;
+    (void)size;
+    (void)flag;
+    (void)pAddress;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_get_page(NvU64 address) {
+    (void)address;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_put_page(NvU64 address) {
+    (void)address;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NvU32 NV_API_CALL os_get_page_refcount(NvU64 address) {
+    (void)address;
+    return 0;
+}
+NvU32 NV_API_CALL os_count_tail_pages(NvU64 address) {
+    (void)address;
+    return 0;
+}
+void NV_API_CALL os_free_pages_phys(NvU64 address, NvU32 size) {
+    (void)address;
+    (void)size;
+}
+NV_STATUS NV_API_CALL os_allocate_temporary_file(void **ppFile, NvU64 size) {
+    (void)ppFile;
+    (void)size;
+    return NV_ERR_NOT_SUPPORTED;
+}
+void NV_API_CALL os_close_file(void *pFile) { (void)pFile; }
+NV_STATUS NV_API_CALL os_write_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) {
+    (void)pFile;
+    (void)pBuffer;
+    (void)size;
+    (void)offset;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_read_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) {
+    (void)pFile;
+    (void)pBuffer;
+    (void)size;
+    (void)offset;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_open_readonly_file(const char *filename, void **ppFile) {
+    (void)filename;
+    (void)ppFile;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_open_and_read_file(const char *filename, NvU8 *buf, NvU64 count) {
+    (void)filename;
+    (void)buf;
+    (void)count;
+    return NV_ERR_NOT_SUPPORTED;
+}
 
-nv_cap_t *NV_API_CALL os_nv_cap_init(const char *path) { (void)path; return nullptr; }
-nv_cap_t *NV_API_CALL os_nv_cap_create_dir_entry(nv_cap_t *parent, const char *name, int mode) { (void)parent; (void)name; (void)mode; return nullptr; }
-nv_cap_t *NV_API_CALL os_nv_cap_create_file_entry(nv_cap_t *parent, const char *name, int mode) { (void)parent; (void)name; (void)mode; return nullptr; }
-void      NV_API_CALL os_nv_cap_destroy_entry(nv_cap_t *cap) { (void)cap; }
-int       NV_API_CALL os_nv_cap_validate_and_dup_fd(const nv_cap_t *cap, int fd) { (void)cap; (void)fd; return -1; }
-void      NV_API_CALL os_nv_cap_close_fd(int fd) { (void)fd; }
-NvS32     NV_API_CALL os_imex_channel_get(NvU64 id) { (void)id; return -1; }
-NvS32     NV_API_CALL os_imex_channel_count(void) { return 0; }
-NV_STATUS NV_API_CALL os_tegra_igpu_perf_boost(void *nv, NvBool enable, NvU32 duration, int boost) { (void)nv; (void)enable; (void)duration; (void)boost; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_get_tegra_platform(NvU32 *mode) { (void)mode; return NV_ERR_NOT_SUPPORTED; }
-NvU64     NV_API_CALL os_get_reclaimable_memory_usage(void) { return 0; }
-NV_STATUS NV_API_CALL os_get_numa_node_memory_usage(NvS32 nodeId, NvU64 *freeMem, NvU64 *totalMem) { (void)nodeId; (void)freeMem; (void)totalMem; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_numa_add_gpu_memory(void *handle, NvU64 offset, NvU64 size, NvU32 *nodeId) { (void)handle; (void)offset; (void)size; (void)nodeId; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_numa_remove_gpu_memory(void *handle, NvU64 offset, NvU64 size, NvU32 nodeId) { (void)handle; (void)offset; (void)size; (void)nodeId; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_offline_page_at_address(NvU64 address) { (void)address; return NV_ERR_NOT_SUPPORTED; }
-void     *NV_API_CALL os_get_pid_info(void) { return nullptr; }
-void      NV_API_CALL os_put_pid_info(void *pid_info) { (void)pid_info; }
+nv_cap_t *NV_API_CALL os_nv_cap_init(const char *path) {
+    (void)path;
+    return nullptr;
+}
+nv_cap_t *NV_API_CALL os_nv_cap_create_dir_entry(nv_cap_t *parent, const char *name, int mode) {
+    (void)parent;
+    (void)name;
+    (void)mode;
+    return nullptr;
+}
+nv_cap_t *NV_API_CALL os_nv_cap_create_file_entry(nv_cap_t *parent, const char *name, int mode) {
+    (void)parent;
+    (void)name;
+    (void)mode;
+    return nullptr;
+}
+void NV_API_CALL os_nv_cap_destroy_entry(nv_cap_t *cap) { (void)cap; }
+int NV_API_CALL os_nv_cap_validate_and_dup_fd(const nv_cap_t *cap, int fd) {
+    (void)cap;
+    (void)fd;
+    return -1;
+}
+void NV_API_CALL os_nv_cap_close_fd(int fd) { (void)fd; }
+NvS32 NV_API_CALL os_imex_channel_get(NvU64 id) {
+    (void)id;
+    return -1;
+}
+NvS32 NV_API_CALL os_imex_channel_count(void) { return 0; }
+NV_STATUS NV_API_CALL os_tegra_igpu_perf_boost(void *nv, NvBool enable, NvU32 duration, int boost) {
+    (void)nv;
+    (void)enable;
+    (void)duration;
+    (void)boost;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_get_tegra_platform(NvU32 *mode) {
+    (void)mode;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NvU64 NV_API_CALL os_get_reclaimable_memory_usage(void) { return 0; }
+NV_STATUS NV_API_CALL os_get_numa_node_memory_usage(NvS32 nodeId, NvU64 *freeMem, NvU64 *totalMem) {
+    (void)nodeId;
+    (void)freeMem;
+    (void)totalMem;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_numa_add_gpu_memory(void *handle, NvU64 offset, NvU64 size, NvU32 *nodeId) {
+    (void)handle;
+    (void)offset;
+    (void)size;
+    (void)nodeId;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_numa_remove_gpu_memory(void *handle, NvU64 offset, NvU64 size, NvU32 nodeId) {
+    (void)handle;
+    (void)offset;
+    (void)size;
+    (void)nodeId;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_offline_page_at_address(NvU64 address) {
+    (void)address;
+    return NV_ERR_NOT_SUPPORTED;
+}
+void *NV_API_CALL os_get_pid_info(void) { return nullptr; }
+void NV_API_CALL os_put_pid_info(void *pid_info) { (void)pid_info; }
 NV_STATUS NV_API_CALL os_find_ns_pid(void *pid_info, NvU32 *ns_pid) {
     (void)pid_info;
     if (ns_pid != nullptr) {
@@ -1009,26 +1184,84 @@ NV_STATUS NV_API_CALL os_find_ns_pid(void *pid_info, NvU32 *ns_pid) {
     }
     return NV_OK;
 }
-NV_STATUS NV_API_CALL os_iommu_sva_bind(void *arg, void **handle, NvU32 *pasid) { (void)arg; (void)handle; (void)pasid; return NV_ERR_NOT_SUPPORTED; }
-void      NV_API_CALL os_iommu_sva_unbind(void *handle) { (void)handle; }
-NV_STATUS NV_API_CALL os_read_device_certificate(void *nv_state, NvU8 *pBuffer, NvU32 *pBufferSize) { (void)nv_state; (void)pBuffer; (void)pBufferSize; return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_read_device_cert_digests(void *nv_state, const NvU8 *pCertChain, NvU32 certChainSize, NvU8 *pTsmDigest, NvU8 *pLocalDigest, NvU32 *pDigestSize) {
-    (void)nv_state; (void)pCertChain; (void)certChainSize; (void)pTsmDigest; (void)pLocalDigest; (void)pDigestSize;
+NV_STATUS NV_API_CALL os_iommu_sva_bind(void *arg, void **handle, NvU32 *pasid) {
+    (void)arg;
+    (void)handle;
+    (void)pasid;
     return NV_ERR_NOT_SUPPORTED;
 }
-void     *NV_API_CALL os_cgroup_for_pid(int pid, void *pidInfo, int impl) { (void)pid; (void)pidInfo; (void)impl; return nullptr; }
+void NV_API_CALL os_iommu_sva_unbind(void *handle) { (void)handle; }
+NV_STATUS NV_API_CALL os_read_device_certificate(void *nv_state, NvU8 *pBuffer, NvU32 *pBufferSize) {
+    (void)nv_state;
+    (void)pBuffer;
+    (void)pBufferSize;
+    return NV_ERR_NOT_SUPPORTED;
+}
+NV_STATUS NV_API_CALL os_read_device_cert_digests(void *nv_state,
+                                                  const NvU8 *pCertChain,
+                                                  NvU32 certChainSize,
+                                                  NvU8 *pTsmDigest,
+                                                  NvU8 *pLocalDigest,
+                                                  NvU32 *pDigestSize) {
+    (void)nv_state;
+    (void)pCertChain;
+    (void)certChainSize;
+    (void)pTsmDigest;
+    (void)pLocalDigest;
+    (void)pDigestSize;
+    return NV_ERR_NOT_SUPPORTED;
+}
+void *NV_API_CALL os_cgroup_for_pid(int pid, void *pidInfo, int impl) {
+    (void)pid;
+    (void)pidInfo;
+    (void)impl;
+    return nullptr;
+}
 
 int NV_API_CALL nv_dev_vprintf(struct nv_state_t *nv, NV_LOG_LEVEL level, const char *fmt, va_list ap) {
+    if (fmt == nullptr) {
+        return 0;
+    }
+    if (level < NV_LOG_LEVEL_WARNING && !NVRMOpenRegistry::gDebugLogging) {
+        return 0;
+    }
     char msg[512];
-    int written = vsnprintf(msg, sizeof(msg), fmt ? fmt : "", ap);
+    int written = vsnprintf(msg, sizeof(msg), fmt, ap);
     if (nv != nullptr) {
         IOLog("NVRMOpen[%04x:%02x:%02x.%u] (lvl=%u): %s",
-              nv->pci_info.domain, nv->pci_info.bus, nv->pci_info.slot, nv->pci_info.function,
-              static_cast<unsigned>(level), msg);
+              nv->pci_info.domain,
+              nv->pci_info.bus,
+              nv->pci_info.slot,
+              nv->pci_info.function,
+              static_cast<unsigned>(level),
+              msg);
     } else {
         IOLog("NVRMOpen (lvl=%u): %s", static_cast<unsigned>(level), msg);
     }
     return written;
 }
+}
 
+bool NVRMOpenRegistry::lookupKernelMappingPhys(const void *virtualAddr, uint64_t *outPhysAddr, uint64_t *outLength) {
+    if (virtualAddr == nullptr || outPhysAddr == nullptr) {
+        return false;
+    }
+    IOLock *mapLock = NVRMOpenRegistry::getKernelMapLock();
+    if (mapLock == nullptr) {
+        return false;
+    }
+    bool found = false;
+    IOLockLock(mapLock);
+    for (NVRMKernelMapping *cur = gKernelMapHead; cur != nullptr; cur = cur->next) {
+        if (cur->virtualAddr == virtualAddr) {
+            *outPhysAddr = cur->physAddr;
+            if (outLength != nullptr) {
+                *outLength = cur->length;
+            }
+            found = true;
+            break;
+        }
+    }
+    IOLockUnlock(mapLock);
+    return found;
 }

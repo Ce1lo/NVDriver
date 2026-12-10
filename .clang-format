@@ -1,0 +1,15 @@
+---
+BasedOnStyle: LLVM
+IndentWidth: 4
+AccessModifierOffset: -4
+ObjCBlockIndentWidth: 4
+ColumnLimit: 120
+BinPackArguments: false
+BinPackParameters: OnePerLine
+BreakBinaryOperations: RespectPrecedence
+FixNamespaceComments: false
+PackConstructorInitializers: NextLine
+PenaltyReturnTypeOnItsOwnLine: 200
+SortIncludes: Never
+SpaceBeforeCpp11BracedList: true
+...

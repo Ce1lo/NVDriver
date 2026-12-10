@@ -12,9 +12,7 @@
 
 namespace nvair {
 
-namespace {
-
-constexpr uint32_t kBitcodeWrapperMagic = 0x0B17C0DEu;
+static constexpr uint32_t kBitcodeWrapperMagic = 0x0B17C0DEu;
 
 enum BlockId : uint32_t {
     BLK_BLOCKINFO = 0,
@@ -140,7 +138,7 @@ struct BitReader {
     }
 };
 
-uint64_t decode_svbr(uint64_t v) {
+static uint64_t decode_svbr(uint64_t v) {
     if ((v & 1ULL) == 0) {
         return v >> 1;
     }
@@ -150,13 +148,12 @@ uint64_t decode_svbr(uint64_t v) {
     return static_cast<uint64_t>(-static_cast<int64_t>(v >> 1));
 }
 
-char decode_char6(uint64_t v) {
-    static const char kTable[65] =
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+static char decode_char6(uint64_t v) {
+    static const char kTable[65] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
     return kTable[v & 63u];
 }
 
-std::string ops_to_string(const std::vector<uint64_t> &ops, size_t start = 0) {
+static std::string ops_to_string(const std::vector<uint64_t> &ops, size_t start = 0) {
     std::string s;
     if (start < ops.size()) {
         s.reserve(ops.size() - start);
@@ -176,8 +173,7 @@ struct BitcodeParser {
     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs;
     uint32_t next_func_def_idx = 0;
 
-    BitcodeParser(const uint8_t *d, size_t s, AirModule &m, std::string &e)
-        : br{d, s, 32}, mod(m), err(e) {}
+    BitcodeParser(const uint8_t *d, size_t s, AirModule &m, std::string &e) : br {d, s, 32}, mod(m), err(e) {}
 
     bool read_abbrev_def(AbbrevDef &def) {
         uint64_t num_ops = 0;
@@ -237,13 +233,12 @@ struct BitcodeParser {
         }
     }
 
-    bool read_record(
-        uint32_t abbrev_id,
-        const std::vector<AbbrevDef> &abbrevs,
-        uint32_t &out_code,
-        std::vector<uint64_t> &out_ops,
-        const uint8_t *&out_blob,
-        size_t &out_blob_len) {
+    bool read_record(uint32_t abbrev_id,
+                     const std::vector<AbbrevDef> &abbrevs,
+                     uint32_t &out_code,
+                     std::vector<uint64_t> &out_ops,
+                     const uint8_t *&out_blob,
+                     size_t &out_blob_len) {
         out_ops.clear();
         out_blob = nullptr;
         out_blob_len = 0;
@@ -828,8 +823,7 @@ struct BitcodeParser {
             case 1: { // METADATA_STRING_OLD
                 AirMetadata md;
                 md.kind = MdKind::String;
-                md.str = blob ? std::string(reinterpret_cast<const char *>(blob), blob_len)
-                              : ops_to_string(ops);
+                md.str = blob ? std::string(reinterpret_cast<const char *>(blob), blob_len) : ops_to_string(ops);
                 mod.metadata.push_back(std::move(md));
                 break;
             }
@@ -898,7 +892,7 @@ struct BitcodeParser {
                     err = "METADATA_STRINGS offset exceeds blob size";
                     return false;
                 }
-                BitReader lbr{blob, str_data_off, 0};
+                BitReader lbr {blob, str_data_off, 0};
                 size_t cur_str_off = str_data_off;
                 for (uint64_t s = 0; s < num_strings; ++s) {
                     uint64_t slen = 0;
@@ -912,8 +906,7 @@ struct BitcodeParser {
                     }
                     AirMetadata md;
                     md.kind = MdKind::String;
-                    md.str.assign(reinterpret_cast<const char *>(blob + cur_str_off),
-                                  static_cast<size_t>(slen));
+                    md.str.assign(reinterpret_cast<const char *>(blob + cur_str_off), static_cast<size_t>(slen));
                     mod.metadata.push_back(std::move(md));
                     cur_str_off += static_cast<size_t>(slen);
                 }
@@ -996,7 +989,8 @@ struct BitcodeParser {
         return pv->addrspace;
     }
 
-    uint32_t infer_gep_result_type(uint32_t base_elem_ty, uint32_t addrspace,
+    uint32_t infer_gep_result_type(uint32_t base_elem_ty,
+                                   uint32_t addrspace,
                                    const std::vector<uint32_t> &idx_vals,
                                    const AirFunction &fn) {
         if (base_elem_ty >= mod.types.size()) {
@@ -1031,8 +1025,7 @@ struct BitcodeParser {
     }
 
     bool parse_function_block(uint32_t aw, size_t blk_end) {
-        while (next_func_def_idx < mod.functions.size() &&
-               mod.functions[next_func_def_idx].is_declaration) {
+        while (next_func_def_idx < mod.functions.size() && mod.functions[next_func_def_idx].is_declaration) {
             ++next_func_def_idx;
         }
         if (next_func_def_idx >= mod.functions.size()) {
@@ -1050,9 +1043,8 @@ struct BitcodeParser {
                 av.kind = ValueKind::Argument;
                 av.type_id = ft.fields[a];
                 av.arg_index = a;
-                if (av.type_id < mod.types.size() &&
-                    (mod.types[av.type_id].kind == TypeKind::Pointer ||
-                     mod.types[av.type_id].kind == TypeKind::OpaquePointer)) {
+                if (av.type_id < mod.types.size() && (mod.types[av.type_id].kind == TypeKind::Pointer ||
+                                                      mod.types[av.type_id].kind == TypeKind::OpaquePointer)) {
                     av.addrspace = mod.types[av.type_id].addrspace;
                 }
                 const uint32_t vid = fn.module_val_base + static_cast<uint32_t>(fn.local_values.size());
@@ -1076,10 +1068,8 @@ struct BitcodeParser {
 
         // LLVM bitcode encodes operand IDs relative to next_val_id. If the decoded ID
         // is >= next_val_id (forward ref), an explicit type ID follows in the record.
-        auto decode_val_type_pair = [&](const std::vector<uint64_t> &ops,
-                                        size_t &op_idx,
-                                        uint32_t &out_vid,
-                                        uint32_t &out_ty) -> bool {
+        auto decode_val_type_pair =
+            [&](const std::vector<uint64_t> &ops, size_t &op_idx, uint32_t &out_vid, uint32_t &out_ty) -> bool {
             if (op_idx >= ops.size()) {
                 return false;
             }
@@ -1100,9 +1090,7 @@ struct BitcodeParser {
             return true;
         };
 
-        auto decode_val_id = [&](const std::vector<uint64_t> &ops,
-                                 size_t &op_idx,
-                                 uint32_t &out_vid) -> bool {
+        auto decode_val_id = [&](const std::vector<uint64_t> &ops, size_t &op_idx, uint32_t &out_vid) -> bool {
             if (op_idx >= ops.size()) {
                 return false;
             }
@@ -1138,9 +1126,8 @@ struct BitcodeParser {
                 v->kind = ValueKind::Instruction;
                 v->type_id = inst.type_id;
                 v->inst_index = inst_idx;
-                if (inst.type_id < mod.types.size() &&
-                    (mod.types[inst.type_id].kind == TypeKind::Pointer ||
-                     mod.types[inst.type_id].kind == TypeKind::OpaquePointer)) {
+                if (inst.type_id < mod.types.size() && (mod.types[inst.type_id].kind == TypeKind::Pointer ||
+                                                        mod.types[inst.type_id].kind == TypeKind::OpaquePointer)) {
                     v->addrspace = mod.types[inst.type_id].addrspace;
                 }
             }
@@ -1211,39 +1198,66 @@ struct BitcodeParser {
             }
             case 2: { // INST_BINOP
                 uint32_t lhs = 0, rhs = 0, ty = kInvalidId;
-                if (!decode_val_type_pair(ops, oi, lhs, ty) ||
-                    !decode_val_id(ops, oi, rhs) || oi >= ops.size()) {
+                if (!decode_val_type_pair(ops, oi, lhs, ty) || !decode_val_id(ops, oi, rhs) || oi >= ops.size()) {
                     err = "malformed INST_BINOP";
                     return false;
                 }
                 const uint32_t raw_op = static_cast<uint32_t>(ops[oi++]);
-                const bool is_fp = (ty < mod.types.size()) &&
-                    (mod.types[ty].kind == TypeKind::Float ||
-                     mod.types[ty].kind == TypeKind::Half ||
-                     mod.types[ty].kind == TypeKind::Double ||
-                     mod.types[ty].kind == TypeKind::BFloat ||
-                     (mod.types[ty].kind == TypeKind::Vector &&
-                      mod.types[ty].elem_type < mod.types.size() &&
-                      (mod.types[mod.types[ty].elem_type].kind == TypeKind::Float ||
-                       mod.types[mod.types[ty].elem_type].kind == TypeKind::Half ||
-                       mod.types[mod.types[ty].elem_type].kind == TypeKind::Double)));
+                const bool is_fp =
+                    (ty < mod.types.size()) && (mod.types[ty].kind == TypeKind::Float ||
+                                                mod.types[ty].kind == TypeKind::Half ||
+                                                mod.types[ty].kind == TypeKind::Double ||
+                                                mod.types[ty].kind == TypeKind::BFloat ||
+                                                (mod.types[ty].kind == TypeKind::Vector &&
+                                                 mod.types[ty].elem_type < mod.types.size() &&
+                                                 (mod.types[mod.types[ty].elem_type].kind == TypeKind::Float ||
+                                                  mod.types[mod.types[ty].elem_type].kind == TypeKind::Half ||
+                                                  mod.types[mod.types[ty].elem_type].kind == TypeKind::Double)));
 
                 BinOpKind bop = BinOpKind::Add;
                 switch (raw_op) {
-                case 0: bop = is_fp ? BinOpKind::FAdd : BinOpKind::Add; break;
-                case 1: bop = is_fp ? BinOpKind::FSub : BinOpKind::Sub; break;
-                case 2: bop = is_fp ? BinOpKind::FMul : BinOpKind::Mul; break;
-                case 3: bop = BinOpKind::UDiv; break;
-                case 4: bop = is_fp ? BinOpKind::FDiv : BinOpKind::SDiv; break;
-                case 5: bop = BinOpKind::URem; break;
-                case 6: bop = is_fp ? BinOpKind::FRem : BinOpKind::SRem; break;
-                case 7: bop = BinOpKind::Shl; break;
-                case 8: bop = BinOpKind::LShr; break;
-                case 9: bop = BinOpKind::AShr; break;
-                case 10: bop = BinOpKind::And; break;
-                case 11: bop = BinOpKind::Or; break;
-                case 12: bop = BinOpKind::Xor; break;
-                default: bop = BinOpKind::Add; break;
+                case 0:
+                    bop = is_fp ? BinOpKind::FAdd : BinOpKind::Add;
+                    break;
+                case 1:
+                    bop = is_fp ? BinOpKind::FSub : BinOpKind::Sub;
+                    break;
+                case 2:
+                    bop = is_fp ? BinOpKind::FMul : BinOpKind::Mul;
+                    break;
+                case 3:
+                    bop = BinOpKind::UDiv;
+                    break;
+                case 4:
+                    bop = is_fp ? BinOpKind::FDiv : BinOpKind::SDiv;
+                    break;
+                case 5:
+                    bop = BinOpKind::URem;
+                    break;
+                case 6:
+                    bop = is_fp ? BinOpKind::FRem : BinOpKind::SRem;
+                    break;
+                case 7:
+                    bop = BinOpKind::Shl;
+                    break;
+                case 8:
+                    bop = BinOpKind::LShr;
+                    break;
+                case 9:
+                    bop = BinOpKind::AShr;
+                    break;
+                case 10:
+                    bop = BinOpKind::And;
+                    break;
+                case 11:
+                    bop = BinOpKind::Or;
+                    break;
+                case 12:
+                    bop = BinOpKind::Xor;
+                    break;
+                default:
+                    bop = BinOpKind::Add;
+                    break;
                 }
                 AirInst inst;
                 inst.op = InstOp::BinOp;
@@ -1252,7 +1266,7 @@ struct BitcodeParser {
                 if (oi < ops.size()) {
                     inst.fast_math = static_cast<uint32_t>(ops[oi]);
                 }
-                inst.operands = {lhs, rhs};
+                inst.operands.assign({lhs, rhs});
                 emit_inst(std::move(inst), true, false);
                 break;
             }
@@ -1269,7 +1283,7 @@ struct BitcodeParser {
                 if (oi < ops.size()) {
                     inst.fast_math = static_cast<uint32_t>(ops[oi]);
                 }
-                inst.operands = {src};
+                inst.operands.assign({src});
                 emit_inst(std::move(inst), true, false);
                 break;
             }
@@ -1283,7 +1297,7 @@ struct BitcodeParser {
                 inst.op = InstOp::Cast;
                 inst.type_id = static_cast<uint32_t>(ops[oi++]);
                 inst.subop = static_cast<uint32_t>(ops[oi++]);
-                inst.operands = {src};
+                inst.operands.assign({src});
                 emit_inst(std::move(inst), true, false);
                 break;
             }
@@ -1332,8 +1346,7 @@ struct BitcodeParser {
             case 29: // INST_VSELECT
             {
                 uint32_t tval = 0, fval = 0, cond = 0, ty = kInvalidId, cond_ty = kInvalidId;
-                if (!decode_val_type_pair(ops, oi, tval, ty) ||
-                    !decode_val_id(ops, oi, fval)) {
+                if (!decode_val_type_pair(ops, oi, tval, ty) || !decode_val_id(ops, oi, fval)) {
                     err = "malformed INST_SELECT";
                     return false;
                 }
@@ -1349,21 +1362,20 @@ struct BitcodeParser {
                 AirInst inst;
                 inst.op = InstOp::Select;
                 inst.type_id = ty;
-                inst.operands = {cond, tval, fval};
+                inst.operands.assign({cond, tval, fval});
                 emit_inst(std::move(inst), true, false);
                 break;
             }
             case 6: { // INST_EXTRACTELT
                 uint32_t vec = 0, vec_ty = kInvalidId, idx = 0, idx_ty = kInvalidId;
-                if (!decode_val_type_pair(ops, oi, vec, vec_ty) ||
-                    !decode_val_type_pair(ops, oi, idx, idx_ty)) {
+                if (!decode_val_type_pair(ops, oi, vec, vec_ty) || !decode_val_type_pair(ops, oi, idx, idx_ty)) {
                     err = "malformed INST_EXTRACTELT";
                     return false;
                 }
                 AirInst inst;
                 inst.op = InstOp::ExtractElt;
                 inst.type_id = (vec_ty < mod.types.size()) ? mod.types[vec_ty].elem_type : kInvalidId;
-                inst.operands = {vec, idx};
+                inst.operands.assign({vec, idx});
                 emit_inst(std::move(inst), true, false);
                 break;
             }
@@ -1378,7 +1390,7 @@ struct BitcodeParser {
                 AirInst inst;
                 inst.op = InstOp::InsertElt;
                 inst.type_id = vec_ty;
-                inst.operands = {vec, elt, idx};
+                inst.operands.assign({vec, elt, idx});
                 emit_inst(std::move(inst), true, false);
                 break;
             }
@@ -1392,7 +1404,7 @@ struct BitcodeParser {
                 }
                 AirInst inst;
                 inst.op = InstOp::ShuffleVec;
-                inst.operands = {v1, v2, mask};
+                inst.operands.assign({v1, v2, mask});
                 uint32_t elem_ty = (v1_ty < mod.types.size()) ? mod.types[v1_ty].elem_type : kInvalidId;
                 uint64_t out_n = (mask_ty < mod.types.size()) ? mod.types[mask_ty].num_elems : 1;
                 // Find or synthesize output vector type <out_n x elem_ty>.
@@ -1421,8 +1433,7 @@ struct BitcodeParser {
             case 28: // INST_CMP2
             {
                 uint32_t lhs = 0, rhs = 0, ty = kInvalidId;
-                if (!decode_val_type_pair(ops, oi, lhs, ty) ||
-                    !decode_val_id(ops, oi, rhs) || oi >= ops.size()) {
+                if (!decode_val_type_pair(ops, oi, lhs, ty) || !decode_val_id(ops, oi, rhs) || oi >= ops.size()) {
                     err = "malformed INST_CMP";
                     return false;
                 }
@@ -1434,7 +1445,7 @@ struct BitcodeParser {
                 if (oi < ops.size()) {
                     inst.fast_math = static_cast<uint32_t>(ops[oi]);
                 }
-                inst.operands = {lhs, rhs};
+                inst.operands.assign({lhs, rhs});
                 // Result is i1 or <N x i1>.
                 uint32_t i1_ty = kInvalidId;
                 for (uint32_t ti = 0; ti < mod.types.size(); ++ti) {
@@ -1560,8 +1571,7 @@ struct BitcodeParser {
                 const uint64_t align_flags = ops[3];
                 const bool explicit_ty = (align_flags & (1ULL << 6)) != 0;
                 uint32_t elem_ty = raw_ty;
-                if (!explicit_ty && raw_ty < mod.types.size() &&
-                    mod.types[raw_ty].kind == TypeKind::Pointer) {
+                if (!explicit_ty && raw_ty < mod.types.size() && mod.types[raw_ty].kind == TypeKind::Pointer) {
                     elem_ty = mod.types[raw_ty].elem_type;
                 }
                 inst.explicit_type_id = elem_ty;
@@ -1569,7 +1579,7 @@ struct BitcodeParser {
                 // ops[2] is absolute value ID of array size in ALLOCA.
                 inst.operands.push_back(static_cast<uint32_t>(ops[2]));
                 const uint32_t align_enc = static_cast<uint32_t>(align_flags & 0x1Fu);
-                inst.align = align_enc > 0 ? (1u << (align_enc - 1)) : 0u;
+                inst.align = (align_enc > 0 && align_enc <= 31u) ? (1u << (align_enc - 1u)) : 0u;
                 emit_inst(std::move(inst), true, false);
                 break;
             }
@@ -1583,7 +1593,7 @@ struct BitcodeParser {
                 }
                 AirInst inst;
                 inst.op = InstOp::Load;
-                inst.operands = {ptr};
+                inst.operands.assign({ptr});
                 const size_t rem = ops.size() - oi;
                 const size_t expected_no_ty = (code == 40) ? 4u : 2u;
                 if (rem > expected_no_ty) {
@@ -1593,7 +1603,7 @@ struct BitcodeParser {
                 }
                 if (oi < ops.size()) {
                     const uint32_t a = static_cast<uint32_t>(ops[oi++]);
-                    inst.align = a > 0 ? (1u << (a - 1)) : 0u;
+                    inst.align = (a > 0 && a <= 31u) ? (1u << (a - 1u)) : 0u;
                 }
                 if (oi < ops.size()) {
                     inst.is_volatile = (ops[oi++] != 0);
@@ -1626,13 +1636,16 @@ struct BitcodeParser {
                 }
                 AirInst inst;
                 inst.op = InstOp::Store;
-                inst.operands = {ptr, val};
+                inst.operands.assign({ptr, val});
                 if (oi < ops.size()) {
                     const uint32_t a = static_cast<uint32_t>(ops[oi++]);
-                    inst.align = a > 0 ? (1u << (a - 1)) : 0u;
+                    inst.align = (a > 0 && a <= 31u) ? (1u << (a - 1u)) : 0u;
                 }
                 if (oi < ops.size()) {
                     inst.is_volatile = (ops[oi++] != 0);
+                }
+                if ((code == 41 || code == 45) && oi < ops.size()) {
+                    inst.atomic_ordering = static_cast<uint32_t>(ops[oi++]);
                 }
                 emit_inst(std::move(inst), false, false);
                 break;
@@ -1645,7 +1658,7 @@ struct BitcodeParser {
                 }
                 AirInst inst;
                 inst.op = InstOp::ExtractVal;
-                inst.operands = {agg};
+                inst.operands.assign({agg});
                 uint32_t cur = agg_ty;
                 while (oi < ops.size()) {
                     const uint32_t idx = static_cast<uint32_t>(ops[oi++]);
@@ -1665,15 +1678,14 @@ struct BitcodeParser {
             }
             case 27: { // INST_INSERTVAL
                 uint32_t agg = 0, agg_ty = kInvalidId, val = 0, val_ty = kInvalidId;
-                if (!decode_val_type_pair(ops, oi, agg, agg_ty) ||
-                    !decode_val_type_pair(ops, oi, val, val_ty)) {
+                if (!decode_val_type_pair(ops, oi, agg, agg_ty) || !decode_val_type_pair(ops, oi, val, val_ty)) {
                     err = "malformed INST_INSERTVAL";
                     return false;
                 }
                 AirInst inst;
                 inst.op = InstOp::InsertVal;
                 inst.type_id = agg_ty;
-                inst.operands = {agg, val};
+                inst.operands.assign({agg, val});
                 while (oi < ops.size()) {
                     inst.indices.push_back(static_cast<uint32_t>(ops[oi++]));
                 }
@@ -1685,7 +1697,8 @@ struct BitcodeParser {
                     err = "malformed INST_CALL";
                     return false;
                 }
-                oi = 1; // skip param_attr
+                const uint32_t call_param_attr = static_cast<uint32_t>(ops[0]);
+                oi = 1;
                 const uint64_t cc_flags = ops[oi++];
                 uint32_t fmf = 0;
                 if ((cc_flags & (1ULL << 17)) != 0 && oi < ops.size()) {
@@ -1702,11 +1715,9 @@ struct BitcodeParser {
                 }
                 if (fn_ty == kInvalidId) {
                     const AirValue *cv = get_value(mod, &fn, callee);
-                    if (cv && cv->kind == ValueKind::Function &&
-                        cv->func_index < mod.functions.size()) {
+                    if (cv && cv->kind == ValueKind::Function && cv->func_index < mod.functions.size()) {
                         fn_ty = mod.functions[cv->func_index].func_type_id;
-                    } else if (callee_ty < mod.types.size() &&
-                               mod.types[callee_ty].kind == TypeKind::Pointer) {
+                    } else if (callee_ty < mod.types.size() && mod.types[callee_ty].kind == TypeKind::Pointer) {
                         fn_ty = mod.types[callee_ty].elem_type;
                     } else {
                         fn_ty = callee_ty;
@@ -1715,6 +1726,7 @@ struct BitcodeParser {
                 AirInst inst;
                 inst.op = InstOp::Call;
                 inst.explicit_type_id = fn_ty;
+                inst.param_attr_id = call_param_attr;
                 inst.fast_math = fmf;
                 inst.operands.push_back(callee);
                 size_t param_idx = 0;
@@ -1725,7 +1737,8 @@ struct BitcodeParser {
                     uint32_t arg_v = 0;
                     uint32_t arg_t = kInvalidId;
                     const bool is_vararg_extra = ft && ft->is_vararg && param_idx >= ft->fields.size();
-                    const bool is_md_param = ft && param_idx < ft->fields.size() &&
+                    const bool is_md_param = ft &&
+                                             param_idx < ft->fields.size() &&
                                              ft->fields[param_idx] < mod.types.size() &&
                                              mod.types[ft->fields[param_idx]].kind == TypeKind::Metadata;
                     if (is_md_param) {
@@ -1747,8 +1760,7 @@ struct BitcodeParser {
                 }
                 const uint32_t ret_ty = ft ? ft->ret_type : kInvalidId;
                 inst.type_id = ret_ty;
-                const bool has_res = (ret_ty < mod.types.size()) &&
-                                     (mod.types[ret_ty].kind != TypeKind::Void);
+                const bool has_res = (ret_ty < mod.types.size()) && (mod.types[ret_ty].kind != TypeKind::Void);
                 emit_inst(std::move(inst), has_res, false);
                 break;
             }
@@ -1781,7 +1793,7 @@ struct BitcodeParser {
                 AirInst inst;
                 inst.op = InstOp::AtomicRmw;
                 inst.type_id = val_ty;
-                inst.operands = {ptr, val};
+                inst.operands.assign({ptr, val});
                 if (oi < ops.size()) {
                     inst.subop = static_cast<uint32_t>(ops[oi++]);
                 }
@@ -1802,8 +1814,7 @@ struct BitcodeParser {
                     return false;
                 }
                 if (code == 46) {
-                    if (!decode_val_type_pair(ops, oi, cmp, cmp_ty) ||
-                        !decode_val_id(ops, oi, newv)) {
+                    if (!decode_val_type_pair(ops, oi, cmp, cmp_ty) || !decode_val_id(ops, oi, newv)) {
                         return false;
                     }
                 } else {
@@ -1814,7 +1825,13 @@ struct BitcodeParser {
                 }
                 AirInst inst;
                 inst.op = InstOp::CmpXchg;
-                inst.operands = {ptr, cmp, newv};
+                inst.operands.assign({ptr, cmp, newv});
+                if (oi < ops.size()) {
+                    inst.is_volatile = (ops[oi++] != 0);
+                }
+                if (oi < ops.size()) {
+                    inst.atomic_ordering = static_cast<uint32_t>(ops[oi++]);
+                }
                 // Returns { T, i1 }.
                 uint32_t i1_ty = kInvalidId;
                 for (uint32_t ti = 0; ti < mod.types.size(); ++ti) {
@@ -1832,7 +1849,7 @@ struct BitcodeParser {
                 }
                 AirType st;
                 st.kind = TypeKind::Struct;
-                st.fields = {cmp_ty, i1_ty};
+                st.fields.assign({cmp_ty, i1_ty});
                 mod.types.push_back(st);
                 inst.type_id = static_cast<uint32_t>(mod.types.size() - 1);
                 emit_inst(std::move(inst), true, false);
@@ -1846,7 +1863,7 @@ struct BitcodeParser {
                 AirInst inst;
                 inst.op = InstOp::Freeze;
                 inst.type_id = ty;
-                inst.operands = {src};
+                inst.operands.assign({src});
                 emit_inst(std::move(inst), true, false);
                 break;
             }
@@ -1894,6 +1911,219 @@ struct BitcodeParser {
         return true;
     }
 
+    bool parse_paramattr_group_block(uint32_t aw, size_t blk_end) {
+        std::vector<AbbrevDef> abbrevs = blockinfo_abbrevs[BLK_PARAMATTR_GROUP];
+        std::vector<uint64_t> ops;
+        while (br.bit_pos < blk_end) {
+            uint64_t id = 0;
+            if (!br.read_bits(aw, id)) {
+                return false;
+            }
+            if (id == ABBREV_END_BLOCK) {
+                return br.align32();
+            }
+            if (id == ABBREV_DEFINE_ABBREV) {
+                AbbrevDef def;
+                if (!read_abbrev_def(def)) {
+                    return false;
+                }
+                abbrevs.push_back(std::move(def));
+                continue;
+            }
+            if (id == ABBREV_ENTER_SUBBLOCK) {
+                uint32_t bid = 0, sub_aw = 0, words = 0;
+                if (!enter_subblock(bid, sub_aw, words) || !br.skip_words(words)) {
+                    return false;
+                }
+                continue;
+            }
+            uint32_t code = 0;
+            const uint8_t *blob = nullptr;
+            size_t blob_len = 0;
+            if (!read_record(static_cast<uint32_t>(id), abbrevs, code, ops, blob, blob_len)) {
+                return false;
+            }
+            if (code != 3 || ops.size() < 2) {
+                continue;
+            }
+            AirParamAttrGroup grp;
+            grp.group_id = static_cast<uint32_t>(ops[0]);
+            grp.param_index = static_cast<uint32_t>(ops[1]);
+            size_t i = 2;
+            while (i < ops.size()) {
+                const uint64_t tag = ops[i++];
+                if (tag == 0) {
+                    if (i >= ops.size()) {
+                        break;
+                    }
+                    const uint64_t kind = ops[i++];
+                    if (kind == 9) {
+                        grp.attr.is_noalias = true;
+                    } else if (kind == 10) {
+                        grp.attr.is_nocapture = true;
+                    } else if (kind == 20) {
+                        grp.attr.is_readnone = true;
+                        grp.attr.is_readonly = true;
+                    } else if (kind == 21) {
+                        grp.attr.is_readonly = true;
+                    } else if (kind == 52) {
+                        grp.attr.is_writeonly = true;
+                    }
+                } else if (tag == 1) {
+                    if (i + 1 >= ops.size()) {
+                        break;
+                    }
+                    const uint64_t kind = ops[i++];
+                    const uint64_t val = ops[i++];
+                    if (kind == 1) {
+                        if (val > 0ULL && (val & (val - 1ULL)) == 0ULL) {
+                            grp.attr.align = static_cast<uint32_t>(std::min<uint64_t>(val, 64ULL));
+                        }
+                    } else if (kind == 41) {
+                        grp.attr.deref_bytes = val;
+                    } else if (kind == 86) {
+                        // LLVM ATTR_KIND_MEMORY: 2-bit ModRef (bit 0 = Read, bit 1 = Write) per location.
+                        if (val == 0ULL) {
+                            grp.attr.is_readnone = true;
+                            grp.attr.is_readonly = true;
+                        } else if ((val & 0xAAAAAAAAAAAAAAAAULL) == 0ULL) {
+                            grp.attr.is_readonly = true;
+                        } else if ((val & 0x5555555555555555ULL) == 0ULL) {
+                            grp.attr.is_writeonly = true;
+                        }
+                    }
+                } else if (tag == 3) {
+                    while (i < ops.size() && ops[i] != 0) {
+                        ++i;
+                    }
+                    if (i < ops.size()) {
+                        ++i;
+                    }
+                } else if (tag == 4) {
+                    while (i < ops.size() && ops[i] != 0) {
+                        ++i;
+                    }
+                    if (i < ops.size()) {
+                        ++i;
+                    }
+                    while (i < ops.size() && ops[i] != 0) {
+                        ++i;
+                    }
+                    if (i < ops.size()) {
+                        ++i;
+                    }
+                } else if (tag == 5) {
+                    if (i >= ops.size()) {
+                        break;
+                    }
+                    ++i;
+                } else if (tag == 6) {
+                    if (i + 1 >= ops.size()) {
+                        break;
+                    }
+                    i += 2;
+                } else if (tag == 7) {
+                    if (i + 1 >= ops.size()) {
+                        break;
+                    }
+                    ++i;
+                    const uint64_t bitwidth = ops[i++];
+                    const uint64_t words = (bitwidth + 63ULL) / 64ULL;
+                    if (words > 16ULL || i + 2ULL * words > ops.size()) {
+                        break;
+                    }
+                    i += static_cast<size_t>(2ULL * words);
+                } else if (tag == 8) {
+                    if (i + 2 >= ops.size()) {
+                        break;
+                    }
+                    ++i;
+                    const uint64_t num_ranges = ops[i++];
+                    const uint64_t bitwidth = ops[i++];
+                    const uint64_t words = (bitwidth + 63ULL) / 64ULL;
+                    if (num_ranges > 64ULL || words > 16ULL || i + 2ULL * num_ranges * words > ops.size()) {
+                        break;
+                    }
+                    i += static_cast<size_t>(2ULL * num_ranges * words);
+                } else {
+                    break;
+                }
+            }
+            mod.param_attr_groups[grp.group_id] = grp;
+        }
+        return true;
+    }
+
+    bool parse_paramattr_block(uint32_t aw, size_t blk_end) {
+        std::vector<AbbrevDef> abbrevs = blockinfo_abbrevs[BLK_PARAMATTR];
+        std::vector<uint64_t> ops;
+        uint32_t synth_grp_id = 0x80000000u;
+        while (br.bit_pos < blk_end) {
+            uint64_t id = 0;
+            if (!br.read_bits(aw, id)) {
+                return false;
+            }
+            if (id == ABBREV_END_BLOCK) {
+                return br.align32();
+            }
+            if (id == ABBREV_DEFINE_ABBREV) {
+                AbbrevDef def;
+                if (!read_abbrev_def(def)) {
+                    return false;
+                }
+                abbrevs.push_back(std::move(def));
+                continue;
+            }
+            if (id == ABBREV_ENTER_SUBBLOCK) {
+                uint32_t bid = 0, sub_aw = 0, words = 0;
+                if (!enter_subblock(bid, sub_aw, words) || !br.skip_words(words)) {
+                    return false;
+                }
+                continue;
+            }
+            uint32_t code = 0;
+            const uint8_t *blob = nullptr;
+            size_t blob_len = 0;
+            if (!read_record(static_cast<uint32_t>(id), abbrevs, code, ops, blob, blob_len)) {
+                return false;
+            }
+            if (code == 2) {
+                std::vector<uint32_t> grp_ids;
+                grp_ids.reserve(ops.size());
+                for (uint64_t v : ops) {
+                    grp_ids.push_back(static_cast<uint32_t>(v));
+                }
+                mod.param_attr_lists.push_back(std::move(grp_ids));
+            } else if (code == 1) {
+                std::vector<uint32_t> grp_ids;
+                for (size_t i = 0; i + 1 < ops.size(); i += 2) {
+                    AirParamAttrGroup grp;
+                    grp.group_id = synth_grp_id++;
+                    grp.param_index = static_cast<uint32_t>(ops[i]);
+                    const uint64_t bits = ops[i + 1];
+                    if ((bits & (1ULL << 6)) != 0) {
+                        grp.attr.is_noalias = true;
+                    }
+                    if ((bits & (1ULL << 10)) != 0) {
+                        grp.attr.is_readnone = true;
+                        grp.attr.is_readonly = true;
+                    }
+                    if ((bits & (1ULL << 11)) != 0) {
+                        grp.attr.is_readonly = true;
+                    }
+                    const uint32_t aexp = static_cast<uint32_t>((bits >> 16) & 0x1Fu);
+                    if (aexp > 0u && aexp <= 7u) {
+                        grp.attr.align = 1u << (aexp - 1u);
+                    }
+                    mod.param_attr_groups[grp.group_id] = grp;
+                    grp_ids.push_back(grp.group_id);
+                }
+                mod.param_attr_lists.push_back(std::move(grp_ids));
+            }
+        }
+        return true;
+    }
+
     bool parse_module_block(uint32_t aw, size_t blk_end) {
         std::vector<AbbrevDef> abbrevs = blockinfo_abbrevs[BLK_MODULE];
         std::vector<uint64_t> ops;
@@ -1927,6 +2157,10 @@ struct BitcodeParser {
                 bool ok = true;
                 if (bid == BLK_BLOCKINFO) {
                     ok = parse_blockinfo(sub_aw, sub_end);
+                } else if (bid == BLK_PARAMATTR_GROUP) {
+                    ok = parse_paramattr_group_block(sub_aw, sub_end);
+                } else if (bid == BLK_PARAMATTR) {
+                    ok = parse_paramattr_block(sub_aw, sub_end);
                 } else if (bid == BLK_TYPE_NEW) {
                     ok = parse_type_block(sub_aw, sub_end);
                 } else if (bid == BLK_CONSTANTS) {
@@ -1988,14 +2222,23 @@ struct BitcodeParser {
                         gv.type_id = ensure_pointer_type(raw_ty, gv.addrspace);
                     } else {
                         gv.type_id = raw_ty;
-                        if (raw_ty < mod.types.size() &&
-                            mod.types[raw_ty].kind == TypeKind::Pointer) {
+                        if (raw_ty < mod.types.size() && mod.types[raw_ty].kind == TypeKind::Pointer) {
                             gv.global_elem_type = mod.types[raw_ty].elem_type;
                             gv.addrspace = mod.types[raw_ty].addrspace;
                         }
                     }
-                    if (oi < ops.size() && ops[oi] != 0) {
-                        gv.global_init_val = static_cast<uint32_t>(ops[oi] - 1);
+                    if (oi < ops.size()) {
+                        if (ops[oi] != 0) {
+                            gv.global_init_val = static_cast<uint32_t>(ops[oi] - 1);
+                        }
+                        ++oi;
+                    }
+                    if (oi < ops.size()) {
+                        ++oi; // linkage
+                    }
+                    if (oi < ops.size()) {
+                        const uint32_t a = static_cast<uint32_t>(ops[oi++]);
+                        gv.align = (a > 0 && a <= 31u) ? (1u << (a - 1u)) : 0u;
                     }
                 }
                 mod.values.push_back(std::move(gv));
@@ -2015,7 +2258,11 @@ struct BitcodeParser {
                 if (oi < ops.size()) {
                     ++oi; // calling convention
                 }
-                const bool is_proto = (oi < ops.size()) ? (ops[oi] != 0) : true;
+                const bool is_proto = (oi < ops.size()) ? (ops[oi++] != 0) : true;
+                if (oi < ops.size()) {
+                    ++oi; // linkage
+                }
+                const uint32_t param_attr_id = (oi < ops.size()) ? static_cast<uint32_t>(ops[oi++]) : 0u;
 
                 uint32_t fn_ty = raw_ty;
                 uint32_t ptr_ty = raw_ty;
@@ -2033,6 +2280,7 @@ struct BitcodeParser {
                 AirFunction f;
                 f.val_id = val_id;
                 f.func_type_id = fn_ty;
+                f.param_attr_id = param_attr_id;
                 f.name = name;
                 f.is_declaration = is_proto;
                 mod.functions.push_back(std::move(f));
@@ -2102,8 +2350,6 @@ struct BitcodeParser {
     }
 };
 
-}
-
 const AirValue *get_value(const AirModule &mod, const AirFunction *fn, uint32_t id) {
     if (id < mod.values.size()) {
         return &mod.values[id];
@@ -2124,6 +2370,33 @@ uint32_t AirModule::find_function(const std::string &name) const {
         }
     }
     return kInvalidId;
+}
+
+AirParamAttr AirModule::get_param_attr(uint32_t param_attr_id, uint32_t param_index) const {
+    AirParamAttr out;
+    if (param_attr_id == 0u || param_attr_id > param_attr_lists.size()) {
+        return out;
+    }
+    const auto &grp_ids = param_attr_lists[param_attr_id - 1u];
+    for (uint32_t gid : grp_ids) {
+        auto it = param_attr_groups.find(gid);
+        if (it == param_attr_groups.end() || it->second.param_index != param_index) {
+            continue;
+        }
+        const AirParamAttr &a = it->second.attr;
+        if (a.align > out.align) {
+            out.align = a.align;
+        }
+        if (a.deref_bytes > out.deref_bytes) {
+            out.deref_bytes = a.deref_bytes;
+        }
+        out.is_readonly |= a.is_readonly;
+        out.is_readnone |= a.is_readnone;
+        out.is_writeonly |= a.is_writeonly;
+        out.is_noalias |= a.is_noalias;
+        out.is_nocapture |= a.is_nocapture;
+    }
+    return out;
 }
 
 uint64_t AirModule::type_align_bytes(uint32_t ty_id) const {
@@ -2148,15 +2421,27 @@ uint64_t AirModule::type_align_bytes(uint32_t ty_id) const {
     case TypeKind::OpaquePointer:
         return 8;
     case TypeKind::Integer:
-        if (t.bit_width <= 8) return 1;
-        if (t.bit_width <= 16) return 2;
-        if (t.bit_width <= 32) return 4;
-        return 8;
+        if (t.bit_width <= 8)
+            return 1;
+        if (t.bit_width <= 16)
+            return 2;
+        if (t.bit_width <= 32)
+            return 4;
+        if (t.bit_width <= 64)
+            return 8;
+        return 16;
     case TypeKind::Vector: {
         const uint64_t elem_sz = type_size_bytes(t.elem_type);
         const uint64_t n = (t.num_elems == 3) ? 4 : t.num_elems;
         const uint64_t sz = elem_sz * n;
-        return sz > 0 ? sz : 1;
+        if (sz == 0) {
+            return 1;
+        }
+        uint64_t p2 = 1;
+        while (p2 < sz && p2 < 64) {
+            p2 <<= 1;
+        }
+        return p2;
     }
     case TypeKind::Array:
         return type_align_bytes(t.elem_type);
@@ -2244,16 +2529,15 @@ uint64_t AirModule::struct_field_offset(uint32_t struct_ty, uint32_t field_idx) 
     return off;
 }
 
-NVAirStatus parse_llvm_bitcode(
-    const uint8_t *data,
-    size_t size,
-    AirModule &out_mod,
-    std::string &out_err) {
-    out_mod = AirModule{};
+NVAirStatus parse_llvm_bitcode(const uint8_t *data, size_t size, AirModule &out_mod, std::string &out_err) {
+    out_mod = AirModule {};
     if (!data || size < 4) {
         out_err = "bitcode buffer too small";
         return NVAIR_ERR_PARSE_BITCODE;
     }
+
+    out_mod.source_bitcode = data;
+    out_mod.source_bitcode_size = size;
 
     uint32_t magic = 0;
     std::memcpy(&magic, data, 4);

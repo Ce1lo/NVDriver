@@ -23,7 +23,6 @@
 	<key>GPUCompanionBundles</key>
 	<array>
 		<string>NVMTLDriver.bundle</string>
-		<string>NVVADriver.bundle</string>
 	</array>
 	<key>IOKitPersonalities</key>
 	<dict>
@@ -33,14 +32,6 @@
 			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 			<key>IOClass</key>
 			<string>NVAccelerator</string>
-			<key>IODVDBundleName</key>
-			<string>NVVADriver</string>
-			<key>IOGVACodec</key>
-			<string>NVDEC</string>
-			<key>IOGVAHEVCDecode</key>
-			<string>1</string>
-			<key>IOGVAHEVCEncode</key>
-			<string>1</string>
 			<key>IOMatchCategory</key>
 			<string>IOAccelerator</string>
 			<key>IOPCIClassMatch</key>
@@ -54,6 +45,8 @@
 				<key>LoadAccelerator</key>
 				<true/>
 			</dict>
+			<key>IOGLBundleName</key>
+			<string>AppleMetalOpenGLRenderer</string>
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
 			<key>MetalPluginClassName</key>

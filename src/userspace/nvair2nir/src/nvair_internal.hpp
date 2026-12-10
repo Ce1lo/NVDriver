@@ -74,6 +74,7 @@ struct AirValue {
     uint64_t int_val = 0;
     uint64_t float_bits = 0;
     uint32_t addrspace = 0;
+    uint32_t align = 0;
     uint32_t global_init_val = kInvalidId;
     uint32_t global_elem_type = kInvalidId;
     uint32_t func_index = kInvalidId;
@@ -179,6 +180,7 @@ struct AirInst {
     uint32_t explicit_type_id = kInvalidId;
     uint32_t subop = 0;
     uint32_t align = 0;
+    uint32_t param_attr_id = 0;
     uint32_t fast_math = 0;
     uint32_t atomic_ordering = 0;
     bool is_volatile = false;
@@ -204,6 +206,7 @@ struct AirBasicBlock {
 struct AirFunction {
     uint32_t val_id = kInvalidId;
     uint32_t func_type_id = kInvalidId;
+    uint32_t param_attr_id = 0;
     std::string name;
     bool is_declaration = true;
     uint32_t module_val_base = 0;
@@ -232,7 +235,25 @@ struct AirMetadata {
     std::vector<uint32_t> operands;
 };
 
+struct AirParamAttr {
+    uint32_t align = 0;
+    uint64_t deref_bytes = 0;
+    bool is_readonly = false;
+    bool is_readnone = false;
+    bool is_writeonly = false;
+    bool is_noalias = false;
+    bool is_nocapture = false;
+};
+
+struct AirParamAttrGroup {
+    uint32_t group_id = 0;
+    uint32_t param_index = 0;
+    AirParamAttr attr;
+};
+
 struct AirModule {
+    const uint8_t *source_bitcode = nullptr;
+    size_t source_bitcode_size = 0;
     std::string target_triple;
     std::string data_layout;
     std::string source_filename;
@@ -242,8 +263,12 @@ struct AirModule {
     std::vector<AirMetadata> metadata;
     std::unordered_map<std::string, std::vector<uint32_t>> named_metadata;
     std::unordered_map<uint32_t, uint32_t> func_const_globals;
+    std::unordered_map<uint32_t, std::string> func_const_names;
+    std::unordered_map<uint32_t, AirParamAttrGroup> param_attr_groups;
+    std::vector<std::vector<uint32_t>> param_attr_lists;
 
     uint32_t find_function(const std::string &name) const;
+    AirParamAttr get_param_attr(uint32_t param_attr_id, uint32_t param_index) const;
     uint64_t type_size_bytes(uint32_t ty_id) const;
     uint64_t type_align_bytes(uint32_t ty_id) const;
     uint64_t struct_field_offset(uint32_t struct_ty, uint32_t field_idx) const;
@@ -283,6 +308,8 @@ enum class ArgSemantic : uint8_t {
     ViewportIndex,
     BufferSize,
     ObjectPayload,
+    Mesh,
+    MeshGridProperties,
     Unused,
 };
 
@@ -294,9 +321,23 @@ enum class OutSemantic : uint8_t {
     Depth,
     SampleMask,
     ClipDistance,
+    CullDistance,
     Layer,
     ViewportIndex,
+    CullPrimitive,
     UserOutput,
+};
+
+enum class InterpLoc : uint8_t {
+    Center = 0,
+    Centroid = 1,
+    Sample = 2,
+};
+
+enum class DepthQual : uint8_t {
+    Any = 0,
+    Greater = 1,
+    Less = 2,
 };
 
 struct AirArgDesc {
@@ -304,12 +345,21 @@ struct AirArgDesc {
     ArgSemantic semantic = ArgSemantic::Unknown;
     NVAirAccess access = NVAIR_ACCESS_READ;
     NVAirInterpMode interp = NVAIR_INTERP_SMOOTH;
+    InterpLoc interp_loc = InterpLoc::Center;
     uint32_t location_index = 0;
+    uint32_t location_global_val = kInvalidId;
     uint32_t array_size = 1;
     uint32_t address_space = 0;
     uint32_t elem_size = 0;
     uint32_t buffer_size = 0;
     uint32_t user_loc = 0;
+    uint32_t gl_binding = 0;
+    bool has_gl_binding = false;
+    bool has_explicit_location = false;
+    bool is_gl_default_uniform = false;
+    bool is_gl_uniform = false;
+    bool is_gl_tf_buffer = false;
+    bool is_interp_func = false;
     bool unused = false;
     std::string name;
     std::string attr_name;
@@ -320,7 +370,12 @@ struct AirOutDesc {
     uint32_t field_index = 0;
     OutSemantic semantic = OutSemantic::Unknown;
     uint32_t index = 0;
+    uint32_t blend_index = 0;
     uint32_t user_loc = 0;
+    uint32_t array_size = 1;
+    bool has_explicit_location = false;
+    bool has_explicit_array_size = false;
+    DepthQual depth_qual = DepthQual::Any;
     std::string name;
     std::string attr_name;
     std::string type_name;
@@ -330,9 +385,9 @@ struct AirEntryPoint {
     NVAirStage stage = NVAIR_STAGE_UNKNOWN;
     uint32_t func_index = kInvalidId;
     std::string name;
-    uint16_t air_version[3] = {0, 0, 0};
-    uint16_t metal_version[3] = {0, 0, 0};
-    uint16_t workgroup_size[3] = {1, 1, 1};
+    uint16_t air_version[3] {0, 0, 0};
+    uint16_t metal_version[3] {0, 0, 0};
+    uint16_t workgroup_size[3] {1, 1, 1};
     bool has_fixed_workgroup_size = false;
     uint16_t max_vertices = 0;
     uint16_t max_primitives = 0;
@@ -340,6 +395,8 @@ struct AirEntryPoint {
     bool early_fragment_tests = false;
     std::vector<AirArgDesc> args;
     std::vector<AirOutDesc> outputs;
+    std::vector<AirOutDesc> mesh_vertex_outs;
+    std::vector<AirOutDesc> mesh_prim_outs;
 };
 
 struct MetallibSlice {
@@ -348,22 +405,22 @@ struct MetallibSlice {
     size_t bitcode_size = 0;
 };
 
-NVAirStatus parse_metallib_container(
-    const uint8_t *data,
-    size_t size,
-    std::vector<MetallibSlice> &out_slices,
-    std::string &out_err);
+NVAirStatus parse_metallib_container(const uint8_t *data,
+                                     size_t size,
+                                     std::vector<MetallibSlice> &out_slices,
+                                     std::string &out_err);
 
-NVAirStatus parse_llvm_bitcode(
-    const uint8_t *data,
-    size_t size,
-    AirModule &out_mod,
-    std::string &out_err);
+NVAirStatus parse_llvm_bitcode(const uint8_t *data, size_t size, AirModule &out_mod, std::string &out_err);
 
-NVAirStatus decode_air_entry_points(
-    const AirModule &mod,
-    std::vector<AirEntryPoint> &out_entries,
-    std::string &out_err);
+NVAirStatus decode_air_entry_points(const AirModule &mod,
+                                    std::vector<AirEntryPoint> &out_entries,
+                                    std::string &out_err);
+
+NVAirStatus reflect_air_arg_buffer(const AirModule &mod,
+                                   const char *entry_name,
+                                   uint32_t buffer_index,
+                                   std::vector<NVAirArgBufferLayout> &out_layouts,
+                                   std::vector<NVAirArgBufferSlot> &out_slots);
 
 struct CacheRecord {
     uint8_t sm = 0;
@@ -376,33 +433,49 @@ struct CacheRecord {
     uint32_t slm_size = 0;
     uint32_t crs_size = 0;
     uint32_t smem_size = 0;
-    uint16_t local_size[3] = {0, 0, 0};
+    uint16_t smem_scratch_per_thread = 0;
+    uint16_t local_size[3] {0, 0, 0};
     bool writes_depth = false;
+    bool z_min_bounded = false;
+    bool z_max_bounded = false;
     bool early_fragment_tests = false;
+    bool uses_sample_shading = false;
     bool writes_layer = false;
     bool writes_point_size = false;
-    uint32_t sph[32] = {};
-    NVAirReflection reflection = {};
+    uint8_t clip_enable = 0;
+    uint8_t cull_enable = 0;
+    uint32_t sph[32] {};
+    uint32_t gs_sph[32] {};
+    bool has_gs_sph = false;
+    uint8_t mesh_topology = 0;
+    uint16_t mesh_max_vertices = 0;
+    uint16_t mesh_max_primitives = 0;
+    uint32_t task_payload_smem_size = 0;
+    NVAirReflection reflection {};
     std::vector<uint8_t> code;
+    std::vector<uint8_t> rodata;
     std::string asm_str;
 };
 
-void compute_compile_cache_key(
-    uint8_t sm,
-    const uint8_t *bitcode,
-    size_t bitcode_size,
-    const NVAirCompileOptions *opts,
-    uint8_t out_key[32]);
+void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec);
 
-bool cache_load_record(
-    const char *cache_dir,
-    const uint8_t key[32],
-    CacheRecord &out_rec);
+void apply_cache_record(const CacheRecord &rec, NVAirShaderResult &out_res);
 
-bool cache_store_record(
-    const char *cache_dir,
-    const uint8_t key[32],
-    const CacheRecord &rec);
+void compute_compile_cache_key(uint8_t sm,
+                               uint16_t chipset,
+                               const uint8_t *bitcode,
+                               size_t bitcode_size,
+                               const NVAirCompileOptions *opts,
+                               uint8_t out_key[32]);
+
+bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec);
+
+bool cache_store_record(const char *cache_dir, const uint8_t key[32], const CacheRecord &rec);
+
+bool cache_serialize_record(const uint8_t key[32], const CacheRecord &rec, std::vector<uint8_t> &out_blob);
+
+bool cache_deserialize_record(
+    const void *data, size_t size, const uint8_t *expected_key, CacheRecord &out_rec, uint8_t out_key[32]);
 
 }
 

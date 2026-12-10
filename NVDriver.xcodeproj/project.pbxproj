@@ -32,6 +32,14 @@
 /* End PBXAggregateTarget section */
 
 /* Begin PBXBuildFile section */
+		CC357F4730CA63D4000E8F56 /* air_cfg_structurize.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC357F3F30CA63D4000E8F56 /* air_cfg_structurize.cpp */; };
+		CC357F4830CA63D4000E8F56 /* air_lower_compute.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC357F4030CA63D4000E8F56 /* air_lower_compute.cpp */; };
+		CC357F4930CA63D4000E8F56 /* air_lower_graphics.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC357F4130CA63D4000E8F56 /* air_lower_graphics.cpp */; };
+		CC357F4A30CA63D4000E8F56 /* air_lower_texture.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC357F4230CA63D4000E8F56 /* air_lower_texture.cpp */; };
+		CC357F4B30CA63D4000E8F56 /* air_provenance.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC357F4330CA63D4000E8F56 /* air_provenance.cpp */; };
+		CC357F4C30CA63D4000E8F56 /* nvair_builtins.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC357F4430CA63D4000E8F56 /* nvair_builtins.cpp */; };
+		CC357F4D30CA63D4000E8F56 /* nvair_nir_opts.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC357F4530CA63D4000E8F56 /* nvair_nir_opts.cpp */; };
+		CC357F4E30CA63D4000E8F56 /* nvair_preflight.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC357F4630CA63D4000E8F56 /* nvair_preflight.cpp */; };
 		CC4FCF4430C650E7001B81FB /* nvrm_rmapi_client.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC4FCF4330C650E7001B81FB /* nvrm_rmapi_client.cpp */; };
 		CC6641F730C67DF00031E87D /* nvair2nir.h in Headers */ = {isa = PBXBuildFile; fileRef = CC6641F030C67DF00031E87D /* nvair2nir.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		CC6641F830C67DF00031E87D /* air_metallib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CC6641F130C67DF00031E87D /* air_metallib.cpp */; };
@@ -102,6 +110,15 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		CC357F3E30CA63D4000E8F56 /* air_to_nir_internal.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = air_to_nir_internal.hpp; sourceTree = "<group>"; };
+		CC357F3F30CA63D4000E8F56 /* air_cfg_structurize.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = air_cfg_structurize.cpp; sourceTree = "<group>"; };
+		CC357F4030CA63D4000E8F56 /* air_lower_compute.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = air_lower_compute.cpp; sourceTree = "<group>"; };
+		CC357F4130CA63D4000E8F56 /* air_lower_graphics.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = air_lower_graphics.cpp; sourceTree = "<group>"; };
+		CC357F4230CA63D4000E8F56 /* air_lower_texture.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = air_lower_texture.cpp; sourceTree = "<group>"; };
+		CC357F4330CA63D4000E8F56 /* air_provenance.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = air_provenance.cpp; sourceTree = "<group>"; };
+		CC357F4430CA63D4000E8F56 /* nvair_builtins.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvair_builtins.cpp; sourceTree = "<group>"; };
+		CC357F4530CA63D4000E8F56 /* nvair_nir_opts.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvair_nir_opts.cpp; sourceTree = "<group>"; };
+		CC357F4630CA63D4000E8F56 /* nvair_preflight.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvair_preflight.cpp; sourceTree = "<group>"; };
 		CC4FCF4330C650E7001B81FB /* nvrm_rmapi_client.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = nvrm_rmapi_client.cpp; sourceTree = "<group>"; };
 		CC6641EC30C67DF00031E87D /* libnvair2nak.dylib */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.dylib"; includeInIndex = 0; path = libnvair2nak.dylib; sourceTree = BUILT_PRODUCTS_DIR; };
 		CC6641ED30C67DF00031E87D /* build_mesa_nak.py */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.script.python; path = build_mesa_nak.py; sourceTree = "<group>"; };
@@ -223,11 +240,20 @@
 			children = (
 				CC6641EE30C67DF00031E87D /* nvair_internal.hpp */,
 				CC6641EF30C67DF00031E87D /* air_nir_bridge.hpp */,
+				CC357F3E30CA63D4000E8F56 /* air_to_nir_internal.hpp */,
 				CC6641F130C67DF00031E87D /* air_metallib.cpp */,
 				CC6641F230C67DF00031E87D /* air_bitcode.cpp */,
 				CC6641F330C67DF00031E87D /* air_metadata.cpp */,
 				CC6641F430C67DF00031E87D /* air_to_nir.cpp */,
+				CC357F3F30CA63D4000E8F56 /* air_cfg_structurize.cpp */,
+				CC357F4330CA63D4000E8F56 /* air_provenance.cpp */,
+				CC357F4130CA63D4000E8F56 /* air_lower_graphics.cpp */,
+				CC357F4230CA63D4000E8F56 /* air_lower_texture.cpp */,
+				CC357F4030CA63D4000E8F56 /* air_lower_compute.cpp */,
 				CC6641F530C67DF00031E87D /* nvair_nak_pipeline.cpp */,
+				CC357F4530CA63D4000E8F56 /* nvair_nir_opts.cpp */,
+				CC357F4430CA63D4000E8F56 /* nvair_builtins.cpp */,
+				CC357F4630CA63D4000E8F56 /* nvair_preflight.cpp */,
 				CC6641F630C67DF00031E87D /* nvair_cache.cpp */,
 			);
 			path = src;
@@ -697,6 +723,7 @@
 			files = (
 			);
 			inputPaths = (
+				"$(PROJECT_DIR)/tools/build_ogkm_core.py",
 				"$(OGKM_ROOT)/version.mk",
 				"$(OGKM_ROOT)/src/nvidia/srcs.mk",
 				"$(OGKM_ROOT)/src/nvidia-modeset/srcs.mk",
@@ -767,7 +794,15 @@
 				CC6641F930C67DF00031E87D /* air_bitcode.cpp in Sources */,
 				CC6641FA30C67DF00031E87D /* air_metadata.cpp in Sources */,
 				CC6641FB30C67DF00031E87D /* air_to_nir.cpp in Sources */,
+				CC357F4730CA63D4000E8F56 /* air_cfg_structurize.cpp in Sources */,
+				CC357F4B30CA63D4000E8F56 /* air_provenance.cpp in Sources */,
+				CC357F4930CA63D4000E8F56 /* air_lower_graphics.cpp in Sources */,
+				CC357F4A30CA63D4000E8F56 /* air_lower_texture.cpp in Sources */,
+				CC357F4830CA63D4000E8F56 /* air_lower_compute.cpp in Sources */,
 				CC6641FC30C67DF00031E87D /* nvair_nak_pipeline.cpp in Sources */,
+				CC357F4D30CA63D4000E8F56 /* nvair_nir_opts.cpp in Sources */,
+				CC357F4C30CA63D4000E8F56 /* nvair_builtins.cpp in Sources */,
+				CC357F4E30CA63D4000E8F56 /* nvair_preflight.cpp in Sources */,
 				CC6641FD30C67DF00031E87D /* nvair_cache.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -914,6 +949,7 @@
 				MARKETING_VERSION = "$(MODULE_VERSION)";
 				MODULE_VERSION = 1.0.0;
 				OTHER_CPLUSPLUSFLAGS = (
+					"-march=haswell",
 					"-Wno-gnu-anonymous-struct",
 					"-Wno-nested-anon-types",
 					"-isystem",
@@ -1016,6 +1052,7 @@
 				MARKETING_VERSION = "$(MODULE_VERSION)";
 				MODULE_VERSION = 1.0.0;
 				OTHER_CPLUSPLUSFLAGS = (
+					"-march=haswell",
 					"-Wno-gnu-anonymous-struct",
 					"-Wno-nested-anon-types",
 					"-isystem",
@@ -1125,6 +1162,7 @@
 				MARKETING_VERSION = "$(MODULE_VERSION)";
 				MODULE_VERSION = 1.0.0;
 				OTHER_CFLAGS = (
+					"-march=haswell",
 					"-Wno-gnu-zero-variadic-macro-arguments",
 					"-isystem",
 					"$(MESA_NAK_LIB_DIR)/gen",
@@ -1194,6 +1232,8 @@
 					"-Wl,-U,_OBJC_METACLASS_$__MTLComputePipelineState",
 					"-Wl,-U,_OBJC_CLASS_$__MTLHeap",
 					"-Wl,-U,_OBJC_METACLASS_$__MTLHeap",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelHeap",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelHeap",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.lzhoang2801.NVMTLDriver;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -1261,6 +1301,7 @@
 				MARKETING_VERSION = "$(MODULE_VERSION)";
 				MODULE_VERSION = 1.0.0;
 				OTHER_CFLAGS = (
+					"-march=haswell",
 					"-Wno-gnu-zero-variadic-macro-arguments",
 					"-isystem",
 					"$(MESA_NAK_LIB_DIR)/gen",
@@ -1330,6 +1371,8 @@
 					"-Wl,-U,_OBJC_METACLASS_$__MTLComputePipelineState",
 					"-Wl,-U,_OBJC_CLASS_$__MTLHeap",
 					"-Wl,-U,_OBJC_METACLASS_$__MTLHeap",
+					"-Wl,-U,_OBJC_CLASS_$_MTLIOAccelHeap",
+					"-Wl,-U,_OBJC_METACLASS_$_MTLIOAccelHeap",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.lzhoang2801.NVMTLDriver;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -1483,6 +1526,7 @@
 					"NV_KERNEL_INTERFACE_LAYER=1",
 					"$(inherited)",
 				);
+				GCC_SYMBOLS_PRIVATE_EXTERN = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/include",
 					"$(OGKM_ROOT)/kernel-open/common/inc",
@@ -1494,6 +1538,7 @@
 					"$(OGKM_ROOT)/src/nvidia/inc",
 					"$(OGKM_ROOT)/src/nvidia/inc/os",
 					"$(OGKM_ROOT)/src/nvidia/arch/nvalloc/unix/include",
+					"$(OGKM_ROOT)/src/common/unix/common/inc",
 					"$(OGKM_ROOT)/src/nvidia-modeset/interface",
 					"$(OGKM_ROOT)/src/nvidia-modeset/kapi/interface",
 				);
@@ -1510,6 +1555,12 @@
 				OTHER_CFLAGS = (
 					"-include",
 					"$(OGKM_ROOT)/src/common/sdk/nvidia/inc/cpuopsys.h",
+					"-msoft-float",
+					"-mno-mmx",
+					"-mno-sse",
+					"-mno-sse2",
+					"-mno-3dnow",
+					"-mno-avx",
 					"-fno-non-call-exceptions",
 					"-fno-builtin",
 					"-fno-asynchronous-unwind-tables",
@@ -1550,6 +1601,7 @@
 					"NV_UNIX=1",
 					"NV_KERNEL_INTERFACE_LAYER=1",
 				);
+				GCC_SYMBOLS_PRIVATE_EXTERN = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/include",
 					"$(OGKM_ROOT)/kernel-open/common/inc",
@@ -1561,6 +1613,7 @@
 					"$(OGKM_ROOT)/src/nvidia/inc",
 					"$(OGKM_ROOT)/src/nvidia/inc/os",
 					"$(OGKM_ROOT)/src/nvidia/arch/nvalloc/unix/include",
+					"$(OGKM_ROOT)/src/common/unix/common/inc",
 					"$(OGKM_ROOT)/src/nvidia-modeset/interface",
 					"$(OGKM_ROOT)/src/nvidia-modeset/kapi/interface",
 				);
@@ -1578,6 +1631,12 @@
 				OTHER_CFLAGS = (
 					"-include",
 					"$(OGKM_ROOT)/src/common/sdk/nvidia/inc/cpuopsys.h",
+					"-msoft-float",
+					"-mno-mmx",
+					"-mno-sse",
+					"-mno-sse2",
+					"-mno-3dnow",
+					"-mno-avx",
 					"-fno-non-call-exceptions",
 					"-fno-builtin",
 					"-fno-asynchronous-unwind-tables",
@@ -1617,6 +1676,7 @@
 					"PRODUCT_NAME=$(PRODUCT_NAME)",
 					"$(inherited)",
 				);
+				GCC_SYMBOLS_PRIVATE_EXTERN = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(PROJECT_DIR)/src/kernel-darwin/nvgeforce/include",
 					"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/include",
@@ -1631,6 +1691,12 @@
 				MODULE_NAME = com.lzhoang2801.NVGeForce;
 				MODULE_VERSION = 1.0.0;
 				OTHER_CFLAGS = (
+					"-msoft-float",
+					"-mno-mmx",
+					"-mno-sse",
+					"-mno-sse2",
+					"-mno-3dnow",
+					"-mno-avx",
 					"-fno-non-call-exceptions",
 					"-fno-builtin",
 					"-fno-asynchronous-unwind-tables",
@@ -1664,6 +1730,7 @@
 					"MODULE_VERSION=$(MODULE_VERSION)",
 					"PRODUCT_NAME=$(PRODUCT_NAME)",
 				);
+				GCC_SYMBOLS_PRIVATE_EXTERN = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(PROJECT_DIR)/src/kernel-darwin/nvgeforce/include",
 					"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/include",
@@ -1679,6 +1746,12 @@
 				MODULE_NAME = com.lzhoang2801.NVGeForce;
 				MODULE_VERSION = 1.0.0;
 				OTHER_CFLAGS = (
+					"-msoft-float",
+					"-mno-mmx",
+					"-mno-sse",
+					"-mno-sse2",
+					"-mno-3dnow",
+					"-mno-avx",
 					"-fno-non-call-exceptions",
 					"-fno-builtin",
 					"-fno-asynchronous-unwind-tables",

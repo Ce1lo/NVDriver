@@ -19,20 +19,27 @@
 class NVDisplayFramebuffer;
 
 class NVRMOpen : public IOService {
-    OSDeclareDefaultStructors(NVRMOpen)
+    OSDeclareDefaultStructors(NVRMOpen);
     typedef IOService super;
 
 private:
-    NVRMOpenAdapter      *_adapter      = nullptr;
-    IOPCIDevice          *_pciDevice    = nullptr;
-    NVDisplayFramebuffer *_framebuffers[NVKMS_KAPI_MAX_HEADS] = {};
-    uint32_t              _fbCount      = 0;
-    bool                  _rmGlobalRef  = false;
-    bool                  _nvkmsRef     = false;
+    NVRMOpenAdapter *_adapter = nullptr;
+    IOPCIDevice *_pciDevice = nullptr;
+    NVDisplayFramebuffer *_framebuffers[NVKMS_KAPI_MAX_HEADS] {};
+    uint32_t _fbCount = 0;
+    IONotifier *_powerSourceMatchNotifier = nullptr;
+    IONotifier *_powerSourceInterestNotifier = nullptr;
+    IOService *_powerSourceService = nullptr;
+    bool _rmGlobalRef = false;
+    bool _nvkmsRef = false;
+    bool _pmInitialized = false;
 
     void teardown();
-    bool mapPciBars();
-    void unmapPciBars();
+    void setupPowerSourceMonitoring();
+    void teardownPowerSourceMonitoring();
+    void refreshPowerSourceFromService(IOService *service, bool notifyRm);
+    bool probePciBars(uint32_t *outPmcBoot0, uint32_t *outPmcBoot42);
+    void clearPciBars();
     bool setupInterrupts();
     void teardownInterrupts();
     bool bringupGspRm();
@@ -45,13 +52,16 @@ private:
     static void interruptHandler(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void rcTimerHandler(OSObject *owner, IOTimerEventSource *sender);
     static void nvkmsEventCallback(const struct NvKmsKapiEvent *event);
+    static bool powerSourcePublished(void *target, void *refCon, IOService *newService, IONotifier *notifier);
+    static IOReturn powerSourceInterest(
+        void *target, void *refCon, UInt32 messageType, IOService *provider, void *messageArgument, vm_size_t argSize);
 
 public:
     virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
-    virtual bool       start(IOService *provider) APPLE_KEXT_OVERRIDE;
-    virtual void       stop(IOService *provider) APPLE_KEXT_OVERRIDE;
-    virtual void       free() APPLE_KEXT_OVERRIDE;
-    virtual IOReturn   setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+    virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+    virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+    virtual void free() APPLE_KEXT_OVERRIDE;
+    virtual IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 };
 
 #endif
