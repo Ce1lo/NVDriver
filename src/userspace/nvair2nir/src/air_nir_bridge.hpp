@@ -21,6 +21,8 @@ struct NVAirCompiler {
 
 namespace nvair {
 
+bool uses_air_texture_operations(const AirModule &module);
+
 struct ResultHolder {
     NVAirShaderResult pub;
     std::vector<uint8_t> code;
@@ -79,7 +81,9 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
                                      const struct nv_device_info &dev,
                                      const NVAirReflection &refl,
                                      const NVAirCompileOptions *opts,
-                                     uint16_t *out_scratch_per_thread);
+                                     uint16_t *out_scratch_per_thread,
+                                     bool split_stack,
+                                     uint32_t *stack_accesses);
 void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);
 bool nir_has_loops(const nir_shader *nir);
 void split_64bit_phis_to_u32(nir_shader *nir);

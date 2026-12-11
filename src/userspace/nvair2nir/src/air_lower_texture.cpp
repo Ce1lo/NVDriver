@@ -90,6 +90,16 @@ bool parse_air_texture_call(const std::string &cname, AirTexCallInfo &out) {
     return true;
 }
 
+bool uses_air_texture_operations(const AirModule &module) {
+    AirTexCallInfo info;
+    for (const auto &fn : module.functions) {
+        if (parse_air_texture_call(fn.name, info)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::string &cname, const AirTexCallInfo &tc) {
     const bool is_sample_cmp = (tc.op == AirTexCallOp::SampleCompare);
     const bool is_gather_cmp = (tc.op == AirTexCallOp::GatherCompare || tc.op == AirTexCallOp::GatherCompareOffsets);
@@ -109,8 +119,11 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
     const bool is_array = tc.is_array;
     const bool is_ms = tc.is_ms;
 
+    nir_def *texture_handle = inst.operands.size() >= 2
+                                  ? resize_vec(&b, coerce_bits(&b, get_val(inst.operands[1]), 32, false), 1)
+                                  : nir_imm_int(&b, 0);
+    nir_def *tex_h = nir_iand_imm(&b, texture_handle, NV_TEXTURE_HANDLE_TIC_MASK);
     if (is_write && inst.operands.size() >= 4) {
-        nir_def *tex_h = coerce_bits(&b, get_val(inst.operands[1]), 32, false);
         nir_def *coord = coerce_bits(&b, get_val(inst.operands[2]), 32, false);
         uint32_t val_vid = inst.operands[3];
         nir_def *val = get_val(val_vid);
@@ -146,6 +159,18 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
             lod = coerce_bits(&b, get_val(inst.operands[lod_op]), 32, false);
         }
         nir_def *val4 = resize_vec(&b, val, 4);
+        if (val_fp) {
+            // Packed BGR uses the RGB storage conversion; its sampled TIC swizzle applies only to fetches.
+            nir_def *swap_rb = nir_ine_imm(&b, nir_iand_imm(&b, texture_handle, NV_TEXTURE_HANDLE_SWAP_STORE_RB), 0);
+            val4 = nir_bcsel(&b,
+                             swap_rb,
+                             nir_vec4(&b,
+                                      nir_channel(&b, val4, 2),
+                                      nir_channel(&b, val4, 1),
+                                      nir_channel(&b, val4, 0),
+                                      nir_channel(&b, val4, 3)),
+                             val4);
+        }
         nir_intrinsic_instr *st = nir_intrinsic_instr_create(b.shader, nir_intrinsic_bindless_image_store);
         st->num_components = 4;
         st->src[0] = nir_src_for_ssa(tex_h);
@@ -163,7 +188,6 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
     }
 
     if (is_get_dim && inst.operands.size() >= 2) {
-        nir_def *tex_h = coerce_bits(&b, get_val(inst.operands[1]), 32, false);
         const bool is_levels = cname.find("num_mip_levels") != std::string::npos;
         const bool is_samples = cname.find("num_samples") != std::string::npos;
         nir_tex_instr *txq = nir_tex_instr_create(nir, is_levels || is_samples ? 1 : 2);
@@ -205,7 +229,6 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
         else if (dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE)
             lod_coord_comps = 3u;
 
-        nir_def *tex_h = resize_vec(&b, coerce_bits(&b, get_val(inst.operands[1]), 32, false), 1);
         nir_def *samp_h = resize_vec(&b, coerce_bits(&b, get_val(inst.operands[2]), 32, false), 1);
         nir_def *coord = get_val(inst.operands[3]);
         if (coord->bit_size != 32u) {
@@ -253,9 +276,6 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
     const unsigned dst_bits = scalar_bit_size(mod, texel_ty);
     const bool dst_fp = is_float_type(mod, texel_ty);
 
-    nir_def *tex_h = (inst.operands.size() >= 2)
-                         ? resize_vec(&b, coerce_bits(&b, get_val(inst.operands[1]), 32, false), 1)
-                         : nir_imm_int(&b, 0);
     nir_def *samp_h = nullptr;
     nir_def *coord = nullptr;
     nir_def *slice = nullptr;

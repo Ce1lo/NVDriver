@@ -10,6 +10,9 @@
 
 #include <cstring>
 
+extern "C" Boolean IOSurfaceIsDisplayable(IOSurfaceRef surface) __attribute__((weak_import));
+extern "C" size_t IOSurfaceGetOffsetOfPlane(IOSurfaceRef surface, size_t plane) __attribute__((weak_import));
+
 static uint32_t resourceCacheMode(MTLResourceOptions options) {
     MTLCPUCacheMode mode = static_cast<MTLCPUCacheMode>(options & MTLResourceCPUCacheModeMask);
     // IOAccelNewResourceArgs::cache_mode uses IOKit map cache bits [11:8] (kIOMapWriteCombineCache = 0x400).
@@ -400,17 +403,25 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
 
     MTLStorageMode sm =
         static_cast<MTLStorageMode>((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+    if (sm == MTLStorageModeMemoryless) {
+        return nil;
+    }
     BOOL isPrivate = (sm == MTLStorageModePrivate);
     BOOL isManaged = (sm == MTLStorageModeManaged);
     BOOL useVidMem = (isPrivate || isManaged);
 
     const NSUInteger alignedLen = static_cast<NSUInteger>(pageAlign4K(static_cast<uint64_t>(length)));
-    IOAccelNewResourceArgs args {};
-    args.data.type = useVidMem ? 0x40u : 0x00u;
-    args.data.cache_mode = resourceCacheMode(options);
-    args.data.version_tag = 1u;
-    args.data.virtual_size = alignedLen;
-    args.data.resident_size = alignedLen;
+    NVAccelNewResourceArgs args {};
+    const BOOL anonymousPrivate = isPrivate && !bytes && !noCopy;
+    if (anonymousPrivate) {
+        args.nvMagic = kNVResArgsMagic;
+        args.nvFlags = kNVResFlagAnonymousBuffer;
+    }
+    args.base.data.type = useVidMem ? 0x40u : 0x00u;
+    args.base.data.cache_mode = resourceCacheMode(options);
+    args.base.data.version_tag = 1u;
+    args.base.data.virtual_size = alignedLen;
+    args.base.data.resident_size = alignedLen;
 
     void *ptrArg = noCopy ? const_cast<void *>(bytes) : nullptr;
     self = [super initWithDevice:device
@@ -418,9 +429,8 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
                           length:length
                          options:options
                       sysMemSize:alignedLen
-                      vidMemSize:(useVidMem ? alignedLen : 0u)args:&args
-                        argsSize:sizeof(args)
-                     deallocator:deallocator];
+                      vidMemSize:(useVidMem ? alignedLen : 0u)args:&args.base
+                        argsSize:(anonymousPrivate ? sizeof(args) : sizeof(args.base))deallocator:deallocator];
     if (!self) {
         return nil;
     }
@@ -440,7 +450,13 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
         }
     }
     if (_isDualBackedManaged && bytes != nullptr) {
-        [self markDirtyRange:NSMakeRange(0u, length)];
+        if (!noCopy && alignedLen > length) {
+            // Kernel-allocated sysmem is zero-padded to alignedLen; mark the full page-aligned range
+            // so zeroVidMemory() skips a redundant VRAM zero-fill before pageon().
+            [device notifyDirtyBufferRangeForResource:self offset:0ull length:static_cast<uint64_t>(alignedLen)];
+        } else {
+            [self markDirtyRange:NSMakeRange(0u, length)];
+        }
     }
     return self;
 }
@@ -518,6 +534,96 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
 
 @end
 
+static bool matchesSurfaceFormat(OSType fourCC, MTLPixelFormat format) {
+    switch (fourCC) {
+    case 'BGRA':
+        return format == MTLPixelFormatBGRA8Unorm;
+    case 'RGBA':
+        return format == MTLPixelFormatRGBA8Unorm;
+    case 'RGhA':
+        return format == MTLPixelFormatRGBA16Float;
+    case 'RGfA':
+        return format == MTLPixelFormatRGBA32Float;
+    case '2C08':
+        return format == MTLPixelFormatRG8Unorm;
+    case 'L016':
+        return format == MTLPixelFormatR16Unorm;
+    case 'L008':
+        return format == MTLPixelFormatR8Unorm;
+    default:
+        return false;
+    }
+}
+
+static bool supportsLockedSurfaceAccess(
+    IOSurfaceRef surface, NSUInteger plane, MTLTextureDescriptor *desc, size_t rowPitch, size_t elementBytes) {
+    if (plane != 0 ||
+        IOSurfaceGetPlaneCount(surface) != 0 ||
+        !IOSurfaceIsDisplayable ||
+        IOSurfaceIsDisplayable(surface) ||
+        !IOSurfaceGetOffsetOfPlane ||
+        IOSurfaceGetOffsetOfPlane(surface, plane) != 0) {
+        return false;
+    }
+    return desc.storageMode == MTLStorageModeManaged &&
+           desc.textureType == MTLTextureType2D &&
+           matchesSurfaceFormat(IOSurfaceGetPixelFormat(surface), desc.pixelFormat) &&
+           desc.mipmapLevelCount == 1 &&
+           desc.arrayLength == 1 &&
+           desc.sampleCount == 1 &&
+           desc.depth == 1 &&
+           elementBytes != 0 &&
+           IOSurfaceGetBytesPerElement(surface) == elementBytes &&
+           IOSurfaceGetElementWidth(surface) == 1 &&
+           IOSurfaceGetElementHeight(surface) == 1 &&
+           desc.width == IOSurfaceGetWidth(surface) &&
+           desc.height == IOSurfaceGetHeight(surface) &&
+           rowPitch != 0 &&
+           desc.width <= rowPitch / elementBytes &&
+           desc.height <= IOSurfaceGetAllocSize(surface) / rowPitch;
+}
+
+static bool validLockedSurfaceRegion(const NVMTLTextureLayout &layout,
+                                     MTLRegion region,
+                                     NSUInteger level,
+                                     NSUInteger slice,
+                                     NSUInteger bytesPerRow,
+                                     size_t elementBytes) {
+    if (!elementBytes ||
+        level != 0 ||
+        slice != 0 ||
+        region.origin.z != 0 ||
+        region.size.depth != 1 ||
+        region.size.width == 0 ||
+        region.size.height == 0 ||
+        region.origin.x >= layout.width ||
+        region.size.width > layout.width - region.origin.x ||
+        region.origin.y >= layout.height ||
+        region.size.height > layout.height - region.origin.y) {
+        return false;
+    }
+    if (region.size.width > SIZE_MAX / elementBytes) {
+        return false;
+    }
+    const size_t rowBytes = region.size.width * elementBytes;
+    const size_t pitch = bytesPerRow ? bytesPerRow : rowBytes;
+    return region.size.height == 1 || (pitch >= rowBytes && region.size.height - 1 <= (SIZE_MAX - rowBytes) / pitch);
+}
+
+#ifdef DEBUG
+static std::atomic<bool> countLockedSurfaceAccess {false};
+static std::atomic<uint64_t> lockedSurfaceReads {0};
+static std::atomic<uint64_t> lockedSurfaceWrites {0};
+static std::atomic<uint64_t> stagedSurfaceAccesses {0};
+
+static void countSurfaceAccess(bool staged, bool write) {
+    if (countLockedSurfaceAccess.load(std::memory_order_relaxed)) {
+        auto &counter = staged ? stagedSurfaceAccesses : (write ? lockedSurfaceWrites : lockedSurfaceReads);
+        counter.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+#endif
+
 @implementation NVMTLTexture {
     __weak NVMTLDevice *_nvDevice;
     NVMTLTextureLayout _layout;
@@ -529,6 +635,7 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
     void *_cpuBase;
     IOSurfaceRef _surfaceRef;
     uint32_t _surfaceBpp;
+    bool _usesLockedSurfaceAccess;
     NVMTLBuffer *_backingBuffer;
     NSUInteger _backingBufferOffset;
     NVMTLTexture *_parentTex;
@@ -547,6 +654,20 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
     MTLTextureSwizzleChannels _ticSwizzle;
 }
 
+#ifdef DEBUG
++ (void)setLockedSurfaceAccessCountingEnabled:(BOOL)enabled {
+    countLockedSurfaceAccess.store(enabled, std::memory_order_relaxed);
+}
+
++ (uint64_t)stagedSurfaceAccessCount {
+    return stagedSurfaceAccesses.load(std::memory_order_relaxed);
+}
+
++ (uint64_t)lockedSurfaceAccessCountForWrite:(BOOL)write {
+    return (write ? lockedSurfaceWrites : lockedSurfaceReads).load(std::memory_order_relaxed);
+}
+#endif
+
 - (const NVMTLTextureLayout *)hwLayout {
     return &_layout;
 }
@@ -556,11 +677,15 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
 - (BOOL)usesLinearShadow {
     return _usesLinearShadow;
 }
-- (uint32_t)ticSlot {
-    return _ticSlot;
+- (uint32_t)textureHandleForSlot:(uint32_t)slot {
+    return slot && _ticPixelFormat == MTLPixelFormatBGR10A2Unorm ? slot | NV_TEXTURE_HANDLE_SWAP_STORE_RB : slot;
 }
-- (uint32_t)storageTicSlot {
-    return _storageTicSlot ? _storageTicSlot : _ticSlot;
+
+- (uint32_t)shaderTextureHandle {
+    return [self textureHandleForSlot:_ticSlot];
+}
+- (uint32_t)storageTextureHandle {
+    return [self textureHandleForSlot:_storageTicSlot ? _storageTicSlot : _ticSlot];
 }
 - (uint32_t)ticBaseLevel {
     return _ticBaseLevel;
@@ -883,19 +1008,22 @@ static BOOL canUseCompressedVramTexture(NVMTLDevice *device,
     return YES;
 }
 
-static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor, NVMTLDevice *device) {
-    SEL sel = sel_registerName("validateWithDevice:");
-    if (descriptor && device && [descriptor respondsToSelector:sel]) {
-        // Populates MTLTextureDescriptorPrivate.resolvedUsage consumed by MTLIOAccelTexture.
-        reinterpret_cast<BOOL (*)(id, SEL, id)>(objc_msgSend)(descriptor, sel, device);
+static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor, NVMTLDevice *device) {
+    if (!descriptor || !device || descriptor.storageMode == MTLStorageModeMemoryless) {
+        return NO;
     }
+    SEL sel = sel_registerName("validateWithDevice:");
+    return ![descriptor respondsToSelector:sel] ||
+           reinterpret_cast<BOOL (*)(id, SEL, id)>(objc_msgSend)(descriptor, sel, device);
 }
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor {
     if (!device || !descriptor) {
         return nil;
     }
-    validateTextureDescriptorForDevice(descriptor, device);
+    if (!validateTextureDescriptorForDevice(descriptor, device)) {
+        return nil;
+    }
 
     NVMTLTextureDesc td {};
     td.mtl_pixel_format = static_cast<uint64_t>(descriptor.pixelFormat);
@@ -1111,7 +1239,6 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (!heap || !resource || !device || !descriptor) {
         return nil;
     }
-    validateTextureDescriptorForDevice(descriptor, device);
 
     NVMTLTextureDesc td {};
     td.mtl_pixel_format = static_cast<uint64_t>(descriptor.pixelFormat);
@@ -1171,11 +1298,18 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (!device || !descriptor || !iosurface) {
         return nil;
     }
-    validateTextureDescriptorForDevice(descriptor, device);
+    if (!validateTextureDescriptorForDevice(descriptor, device)) {
+        return nil;
+    }
 
-    size_t rowBytes = IOSurfaceGetBytesPerRowOfPlane(iosurface, plane);
-    if (rowBytes == 0u) {
-        rowBytes = IOSurfaceGetBytesPerRow(iosurface);
+    const size_t planes = IOSurfaceGetPlaneCount(iosurface);
+    if (planes ? plane >= planes : plane != 0u) {
+        return nil;
+    }
+    const size_t rowBytes =
+        planes ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane) : IOSurfaceGetBytesPerRow(iosurface);
+    if (!rowBytes || rowBytes > UINT32_MAX) {
+        return nil;
     }
 
     NVMTLTextureDesc td {};
@@ -1265,6 +1399,8 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                 nvmtl_texture_level_bw_gob_kind(&blLayout, 0u) == infoBwGobKind &&
                 pageAlign4K(blLayout.size_bytes) <= info.sizeBytes) {
                 _layout = blLayout;
+                _usesLockedSurfaceAccess = rowBytes == info.reserved[4] &&
+                                           supportsLockedSurfaceAccess(iosurface, plane, descriptor, rowBytes, infoBpp);
                 _isVramBacked = YES;
                 _isCompressedVram = ((info.flags & kNVResInfoFlagCompressed) != 0u);
             } else {
@@ -1295,7 +1431,9 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (!buffer || !device || !descriptor) {
         return nil;
     }
-    validateTextureDescriptorForDevice(descriptor, device);
+    if (!validateTextureDescriptorForDevice(descriptor, device)) {
+        return nil;
+    }
 
     NVMTLTextureLayout layout {};
     const BOOL isTexBuf =
@@ -1458,19 +1596,22 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         return;
     }
     if (_surfaceRef) {
-        if (_isVramBacked && _nvDevice) {
-            [_nvDevice syncVramIOSurfaceTexture:self toSysmem:YES];
+        if (_usesLockedSurfaceAccess &&
+            !validLockedSurfaceRegion(_layout, region, level, slice, bytesPerRow, _surfaceBpp)) {
+            return;
+        }
+        const bool needsStaging = !_usesLockedSurfaceAccess && _isVramBacked && _nvDevice;
+        if (needsStaging && ![_nvDevice syncVramIOSurfaceTexture:self toSysmem:YES]) {
+            return;
         }
         const NSUInteger plane = [self iosurfacePlane];
-        IOSurfaceLock(_surfaceRef, 0, nullptr);
-        void *base = IOSurfaceGetBaseAddressOfPlane(_surfaceRef, plane);
-        if (!base) {
-            base = IOSurfaceGetBaseAddress(_surfaceRef);
+        if (IOSurfaceLock(_surfaceRef, 0, nullptr) != kIOReturnSuccess) {
+            return;
         }
-        size_t dstPitch = IOSurfaceGetBytesPerRowOfPlane(_surfaceRef, plane);
-        if (dstPitch == 0u) {
-            dstPitch = IOSurfaceGetBytesPerRow(_surfaceRef);
-        }
+        void *base = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBaseAddressOfPlane(_surfaceRef, plane)
+                                                         : IOSurfaceGetBaseAddress(_surfaceRef);
+        const size_t dstPitch = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBytesPerRowOfPlane(_surfaceRef, plane)
+                                                                    : IOSurfaceGetBytesPerRow(_surfaceRef);
         if (base) {
             if (_surfaceBpp > 0u && dstPitch > 0u) {
                 const size_t copyRowBytes = static_cast<size_t>(region.size.width) * _surfaceBpp;
@@ -1498,9 +1639,15 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                          bytesPerImage);
             }
         }
-        IOSurfaceUnlock(_surfaceRef, 0, nullptr);
-        if (_isVramBacked && _nvDevice) {
-            [_nvDevice syncVramIOSurfaceTexture:self toSysmem:NO];
+        if (IOSurfaceUnlock(_surfaceRef, 0, nullptr) == kIOReturnSuccess && base) {
+            if (needsStaging && ![_nvDevice syncVramIOSurfaceTexture:self toSysmem:NO]) {
+                return;
+            }
+#ifdef DEBUG
+            if ((_usesLockedSurfaceAccess || needsStaging) && dstPitch) {
+                countSurfaceAccess(needsStaging, true);
+            }
+#endif
         }
         return;
     }
@@ -1628,19 +1775,22 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         return;
     }
     if (_surfaceRef) {
-        if (_isVramBacked && _nvDevice) {
-            [_nvDevice syncVramIOSurfaceTexture:self toSysmem:YES];
+        if (_usesLockedSurfaceAccess &&
+            !validLockedSurfaceRegion(_layout, region, level, slice, bytesPerRow, _surfaceBpp)) {
+            return;
+        }
+        const bool needsStaging = !_usesLockedSurfaceAccess && _isVramBacked && _nvDevice;
+        if (needsStaging && ![_nvDevice syncVramIOSurfaceTexture:self toSysmem:YES]) {
+            return;
         }
         const NSUInteger plane = [self iosurfacePlane];
-        IOSurfaceLock(_surfaceRef, kIOSurfaceLockReadOnly, nullptr);
-        const void *base = IOSurfaceGetBaseAddressOfPlane(_surfaceRef, plane);
-        if (!base) {
-            base = IOSurfaceGetBaseAddress(_surfaceRef);
+        if (IOSurfaceLock(_surfaceRef, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+            return;
         }
-        size_t srcPitch = IOSurfaceGetBytesPerRowOfPlane(_surfaceRef, plane);
-        if (srcPitch == 0u) {
-            srcPitch = IOSurfaceGetBytesPerRow(_surfaceRef);
-        }
+        const void *base = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBaseAddressOfPlane(_surfaceRef, plane)
+                                                               : IOSurfaceGetBaseAddress(_surfaceRef);
+        const size_t srcPitch = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBytesPerRowOfPlane(_surfaceRef, plane)
+                                                                    : IOSurfaceGetBytesPerRow(_surfaceRef);
         if (base) {
             if (_surfaceBpp > 0u && srcPitch > 0u) {
                 const size_t copyRowBytes = static_cast<size_t>(region.size.width) * _surfaceBpp;
@@ -1668,7 +1818,12 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                            bytesPerImage);
             }
         }
-        IOSurfaceUnlock(_surfaceRef, kIOSurfaceLockReadOnly, nullptr);
+        [[maybe_unused]] const auto status = IOSurfaceUnlock(_surfaceRef, kIOSurfaceLockReadOnly, nullptr);
+#ifdef DEBUG
+        if ((_usesLockedSurfaceAccess || needsStaging) && status == kIOReturnSuccess && base && srcPitch) {
+            countSurfaceAccess(needsStaging, false);
+        }
+#endif
         return;
     }
 
@@ -1818,7 +1973,7 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 }
 
 - (MTLResourceID)gpuResourceID {
-    MTLResourceID rid {static_cast<uint64_t>(_ticSlot)};
+    MTLResourceID rid {self.shaderTextureHandle};
     return rid;
 }
 
@@ -2010,7 +2165,7 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 }
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTLHeapDescriptor *)descriptor {
-    if (!device || !descriptor || descriptor.size == 0u) {
+    if (!device || !descriptor || descriptor.size == 0u || descriptor.storageMode == MTLStorageModeMemoryless) {
         return nil;
     }
 
@@ -2075,7 +2230,7 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 }
 
 - (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
-    if (length == 0u || !_nvDevice) {
+    if (length == 0u || !_nvDevice || (options & MTLResourceStorageModeMask) == MTLResourceStorageModeMemoryless) {
         return nil;
     }
     MTLResourceOptions effOpts = (options & ~MTLResourceStorageModeMask) |
@@ -2099,7 +2254,7 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 - (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
                                       options:(MTLResourceOptions)options
                                        offset:(NSUInteger)offset {
-    if (length == 0u || !_nvDevice) {
+    if (length == 0u || !_nvDevice || (options & MTLResourceStorageModeMask) == MTLResourceStorageModeMemoryless) {
         return nil;
     }
     MTLResourceOptions effOpts = (options & ~MTLResourceStorageModeMask) |
@@ -2120,13 +2275,16 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
-    if (!descriptor || !_nvDevice) {
+    if (!descriptor || !_nvDevice || descriptor.storageMode == MTLStorageModeMemoryless) {
         return nil;
     }
     MTLTextureDescriptor *effDesc = descriptor;
     if (descriptor.storageMode != [self storageMode]) {
         effDesc = [descriptor copy];
         effDesc.storageMode = [self storageMode];
+    }
+    if (!validateTextureDescriptorForDevice(effDesc, _nvDevice)) {
+        return nil;
     }
     MTLSizeAndAlign sa = [_nvDevice heapTextureSizeAndAlignWithDescriptor:effDesc];
     NSUInteger offset = 0u;
@@ -2148,13 +2306,16 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset {
-    if (!descriptor || !_nvDevice) {
+    if (!descriptor || !_nvDevice || descriptor.storageMode == MTLStorageModeMemoryless) {
         return nil;
     }
     MTLTextureDescriptor *effDesc = descriptor;
     if (descriptor.storageMode != [self storageMode]) {
         effDesc = [descriptor copy];
         effDesc.storageMode = [self storageMode];
+    }
+    if (!validateTextureDescriptorForDevice(effDesc, _nvDevice)) {
+        return nil;
     }
     MTLSizeAndAlign sa = [_nvDevice heapTextureSizeAndAlignWithDescriptor:effDesc];
     MTLIOAccelResource *subRes = [self newSubResourceAtOffset:offset
@@ -2315,7 +2476,7 @@ static void validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _committedAllocatedSize = total;
 }
 
-- (NSArray *)committedAllocationsSnapshot {
+- (NSArray *)committedAllocationsSnapshot NS_RETURNS_RETAINED {
     std::lock_guard<std::mutex> lock(_lock);
     return _committedArray ? _committedArray : @[];
 }
@@ -3431,7 +3592,7 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 - (void)setTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index {
     uint64_t handle = 0ull;
     if (texture && [texture isKindOfClass:[NVMTLTexture class]]) {
-        handle = static_cast<uint64_t>(static_cast<NVMTLTexture *>(texture).ticSlot);
+        handle = static_cast<uint64_t>(static_cast<NVMTLTexture *>(texture).shaderTextureHandle);
     } else if (texture && [texture respondsToSelector:@selector(gpuResourceID)]) {
         handle = [texture gpuResourceID]._impl;
     }

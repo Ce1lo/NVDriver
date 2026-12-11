@@ -243,7 +243,7 @@ void AirToNirConverter::populate_entry_args() {
                 arg_def = emit_ldc(&b, 1, 64, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 8);
             }
             ptr_addrspace[vid] = ad && ad->address_space ? ad->address_space : kAddrSpaceDevice;
-            if (ptr_addrspace[vid] == kAddrSpaceConstant) {
+            if (hw_cbuf_ptrs.count(vid)) {
                 ptr_known_align[vid] = 16u;
             }
             const AirParamAttr pa = mod.get_param_attr(fn.param_attr_id, i + 1u);
@@ -251,13 +251,13 @@ void AirToNirConverter::populate_entry_args() {
                 const uint32_t clamped = std::min<uint32_t>(pa.align, 16u);
                 ptr_known_align[vid] = std::max(ptr_known_align[vid], clamped);
             }
-            // Only constant-space buffers, zero-write kernels, or explicit noalias+unwritten
-            // parameters may legally use ACCESS_CAN_REORDER / LDG.CONSTANT; bare const device*
-            // can alias another writable device* binding in the same dispatch.
+            // Allow ACCESS_CAN_REORDER / LDG.CONSTANT only for constant-space buffers, zero-write kernels,
+            // explicit noalias+unwritten params, or unwritten params whose reads strictly precede all global writes.
             bool is_ro_seed = (ptr_addrspace[vid] == kAddrSpaceConstant) || zero_global_writes;
-            if (!is_ro_seed && pa.is_noalias) {
+            if (!is_ro_seed) {
                 std::unordered_set<uint64_t> active_pairs;
-                if (!fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0)) {
+                if (!fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0) &&
+                    (pa.is_noalias || fn_param_reads_precede_all_global_writes(fn, vid, entry_aspaces))) {
                     is_ro_seed = true;
                 }
             }
@@ -459,9 +459,15 @@ void AirToNirConverter::populate_entry_args() {
             break;
         }
         case ArgSemantic::PointCoord: {
-            nir_variable *v = nir_variable_create(nir, nir_var_shader_in, glsl_vec2_type(), "point_coord");
-            v->data.location = VARYING_SLOT_PNTC;
-            arg_def = resize_vec(&b, nir_load_var(&b, v), comps);
+            if (ep.stage == NVAIR_STAGE_FRAGMENT) {
+                nir_def *pc = nir_load_point_coord(&b);
+                if (bits == 16u) {
+                    pc = nir_f2f16(&b, pc);
+                }
+                arg_def = resize_vec(&b, pc, comps);
+            } else {
+                arg_def = make_zero_def(&b, mod, ty_id);
+            }
             break;
         }
         case ArgSemantic::Layer: {

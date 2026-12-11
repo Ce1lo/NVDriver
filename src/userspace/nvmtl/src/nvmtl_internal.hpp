@@ -60,6 +60,105 @@ struct NVMTLDescCopySpan {
     uint32_t size;
 };
 
+struct NVMTLVaRange {
+    uint64_t start;
+    uint64_t end;
+};
+
+struct NVMTLRangeSet {
+    static constexpr uint32_t kCapacity = 64u;
+    NVMTLVaRange ranges[kCapacity];
+    uint32_t count = 0u;
+
+    bool empty() const { return count == 0u; }
+    void clear() { count = 0u; }
+
+    bool appendUnique(const NVMTLVaRange *src, uint32_t n) {
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint64_t s = src[i].start;
+            const uint64_t e = src[i].end;
+            bool dup = false;
+            for (uint32_t j = 0u; j < count; ++j) {
+                if (ranges[j].start <= s && ranges[j].end >= e) {
+                    dup = true;
+                    break;
+                }
+                if (s <= ranges[j].start && e >= ranges[j].end) {
+                    ranges[j].start = s;
+                    ranges[j].end = e;
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            if (count >= kCapacity) {
+                count = 0u;
+                return false;
+            }
+            ranges[count++] = src[i];
+        }
+        return true;
+    }
+
+    bool overlapsSpan(const NVMTLVaRange *b, uint32_t nb) const {
+        if (count == 0u || nb == 0u || !b) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint64_t a0 = ranges[i].start;
+            const uint64_t a1 = ranges[i].end;
+            for (uint32_t j = 0u; j < nb; ++j) {
+                if (a0 < b[j].end && b[j].start < a1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool overlapsSet(const NVMTLRangeSet &other) const { return overlapsSpan(other.ranges, other.count); }
+};
+
+struct NVMTLComputeBindingSummary {
+    uint8_t bufAcc[NV_ROOT_CBUF_MAX_BUFFERS];
+    uint8_t texAcc[NV_ROOT_CBUF_MAX_TEXTURES];
+    uint32_t activeBufMask;
+    uint64_t activeTexMask[2];
+    uint32_t tgBindMask;
+    uint32_t numBindings;
+    bool hasIndirectArgBuf;
+};
+
+struct NVMTLComputeHazardState {
+    NVMTLRangeSet writtenBufRanges;
+    NVMTLRangeSet readBufRanges;
+    NVMTLRangeSet writtenTexRanges;
+    NVMTLRangeSet readTexRanges;
+    NVMTLRangeSet dirtyConstBufRanges;
+    bool hasDispatched = false;
+    bool anyUnknownWrite = false;
+    bool wroteAnyTex = false;
+    bool dirtyConstUnknown = false;
+
+    void resetAfterBarrier(bool invalidatedConst) {
+        writtenBufRanges.clear();
+        readBufRanges.clear();
+        writtenTexRanges.clear();
+        readTexRanges.clear();
+        hasDispatched = false;
+        anyUnknownWrite = false;
+        wroteAnyTex = false;
+        if (invalidatedConst) {
+            dirtyConstBufRanges.clear();
+            dirtyConstUnknown = false;
+        }
+    }
+
+    void resetAll() { resetAfterBarrier(true); }
+};
+
 struct NVMTLShaderCodeSlice {
     __unsafe_unretained NVMTLBuffer *backingBuffer;
     uint64_t gpuVa;
@@ -92,6 +191,7 @@ struct NVMTLSlmAllocation {
 
 @property(nonatomic, readonly) const NVMTLDeviceInfo *hwInfo;
 @property(nonatomic, readonly) NVAirCompiler *airCompiler;
+@property(nonatomic, readonly) uint32_t qmdSizeBytes;
 @property(nonatomic, readonly) const char *shaderCacheDir;
 @property(nonatomic, readonly) uint64_t ticPoolGpuVa;
 @property(nonatomic, readonly) uint32_t ticPoolCapacity;
@@ -156,11 +256,13 @@ struct NVMTLSlmAllocation {
 - (const NVAirShaderResult *_Nullable)builtinBufferFillResult;
 
 - (NVMTLGpuSlabAlloc)allocPersistentGpuBytes:(size_t)size align:(size_t)align;
-- (NSArray<NVMTLBuffer *> *)persistentTemplateSlabs;
-- (NSArray<NVMTLBuffer *> *)shaderSlabsSnapshot;
+- (NSArray<NVMTLBuffer *> *)persistentTemplateSlabs NS_RETURNS_RETAINED;
+- (NSArray<NVMTLBuffer *> *)shaderSlabsSnapshot NS_RETURNS_RETAINED;
 
-- (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes;
-- (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes outRecycled:(nullable BOOL *)outRecycled;
+- (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED;
+- (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes
+                                           outRecycled:(nullable BOOL *)outRecycled NS_RETURNS_RETAINED;
+- (void)recycleTransientSlab:(nullable NVMTLBuffer *)slab;
 - (void)recycleTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs;
 - (void)commandBufferDidCommit;
 - (void)commandBufferDidComplete;
@@ -354,8 +456,8 @@ struct NVMTLLinearShadowLayout {
 @property(nonatomic, readonly) const NVMTLTextureLayout *hwLayout;
 @property(nonatomic, readonly) const NVMTLLinearShadowLayout *linearShadowLayout;
 @property(nonatomic, readonly) BOOL usesLinearShadow;
-@property(nonatomic, readonly) uint32_t ticSlot;
-@property(nonatomic, readonly) uint32_t storageTicSlot;
+@property(nonatomic, readonly) uint32_t shaderTextureHandle;
+@property(nonatomic, readonly) uint32_t storageTextureHandle;
 @property(nonatomic, readonly) uint32_t ticBaseLevel;
 @property(nonatomic, readonly) uint32_t ticBaseSlice;
 @property(nonatomic, readonly) MTLTextureSwizzleChannels ticSwizzle;
@@ -476,7 +578,7 @@ struct NVMTLLinearShadowLayout {
 - (BOOL)containsAllocation:(id<MTLAllocation>)anAllocation API_AVAILABLE(macos(15.0));
 - (NSArray<id<MTLAllocation>> *)allAllocations API_AVAILABLE(macos(15.0));
 - (void)commit;
-- (NSArray *)committedAllocationsSnapshot;
+- (NSArray *)committedAllocationsSnapshot NS_RETURNS_RETAINED;
 @end
 
 static constexpr uint32_t kNVMTLFenceStageRenderVertex = (1u << 0);
@@ -789,10 +891,11 @@ struct NVMTLStageHwCbufs {
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
 
-- (const NVAirShaderResult *_Nullable)airResultForThreadsPerGroup:(NSUInteger)totalThreads
-                                                     outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
-                                                  outShaderBuffer:
-                                                      (NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer;
+- (const NVAirShaderResult *_Nullable)
+    airResultForThreadsPerGroup:(NSUInteger)totalThreads
+                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
+                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
+              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary;
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                                function:(id<MTLFunction>)function
@@ -832,6 +935,7 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 @property(nonatomic, readonly) BOOL hasUsedGraphicsEngine;
 @property(nonatomic, readonly) uint64_t syncedDescSeq;
 @property(nonatomic, readonly) BOOL channelInitialized;
+- (BOOL)activeChannelReadyForInlineBlitLocked;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device maxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
 - (nullable instancetype)initAsyncCopyQueueWithDevice:(NVMTLDevice *)device
                                 maxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
@@ -844,7 +948,7 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (void)removeResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
                       count:(NSUInteger)count API_AVAILABLE(macos(15.0));
 - (BOOL)hasResidencySets;
-- (NSArray<NVMTLResidencySet *> *)residencySetsSnapshot;
+- (NSArray<NVMTLResidencySet *> *)residencySetsSnapshot NS_RETURNS_RETAINED;
 - (NVMTLSlmAllocation)ensureSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytesPerWarp:(uint32_t)crsBytesPerWarp;
 - (nullable NVMTLBuffer *)activeSlmBuffer;
 - (nullable id<MTLCommandBuffer>)commandBuffer;
@@ -881,12 +985,16 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (void)markNeedsSysmemWrite;
 - (void)markUsedNonCopyEngine;
 - (void)markUsedGraphicsEngine;
+- (NVMTLComputeHazardState *)computeHazardState;
+- (void)resetComputeHazardState;
+- (void)addBlitBytes:(uint64_t)bytes;
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0));
 - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
                    count:(NSUInteger)count API_AVAILABLE(macos(15.0));
 - (void)adoptTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs;
 - (void)deferFreeTicSlot:(uint32_t)slot;
 - (void)deferFreeTscSlot:(uint32_t)slot;
+- (void)markComputePipelineError;
 - (void)markPushBufferError;
 - (void)flushPushBufferToGpfifoWithSync:(BOOL)sync;
 - (void)appendIndirectPushGpuVa:(uint64_t)gpuVa dwordCount:(uint32_t)dwords syncWait:(BOOL)syncWait;

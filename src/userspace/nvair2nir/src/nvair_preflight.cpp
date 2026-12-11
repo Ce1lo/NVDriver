@@ -188,10 +188,25 @@ static bool validate_alu_instr(const nir_alu_instr *alu, std::string &out_err) {
     if (!validate_def_shape(&alu->def, out_err)) {
         return false;
     }
-    const unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
+    const nir_op_info &op_info = nir_op_infos[alu->op];
+    if (nir_alu_type_get_base_type(op_info.output_type) == nir_type_float) {
+        const unsigned bits = alu->def.bit_size;
+        if (bits != 16u && bits != 32u && bits != 64u) {
+            out_err = "NAK pre-flight: unsupported float ALU destination bit size";
+            return false;
+        }
+    }
+    const unsigned nsrcs = op_info.num_inputs;
     for (unsigned i = 0u; i < nsrcs; ++i) {
         if (!validate_src_shape(alu->src[i].src, out_err)) {
             return false;
+        }
+        if (nir_alu_type_get_base_type(op_info.input_types[i]) == nir_type_float) {
+            const unsigned sbits = alu->src[i].src.ssa->bit_size;
+            if (sbits != 16u && sbits != 32u && sbits != 64u) {
+                out_err = "NAK pre-flight: unsupported float ALU source bit size";
+                return false;
+            }
         }
     }
     if (alu->op == nir_op_iadd || alu->op == nir_op_iadd3 || alu->op == nir_op_lea_nv) {

@@ -185,6 +185,39 @@ uint32_t AirToNirConverter::compute_int_align(uint32_t vid, int depth) const {
     return compute_int_align_rec(vid, depth, visited);
 }
 
+bool AirToNirConverter::int_derives_from_ptrtoint(uint32_t vid, int depth) const {
+    if (depth >= 8) {
+        return false;
+    }
+    auto it = def_inst_map.find(vid);
+    if (it == def_inst_map.end()) {
+        return false;
+    }
+    const AirInst &in = *it->second;
+    if (in.op == InstOp::Cast && !in.operands.empty()) {
+        const auto ck = static_cast<CastKind>(in.subop);
+        if (ck == CastKind::PtrToInt) {
+            return true;
+        }
+        if (ck == CastKind::ZExt || ck == CastKind::SExt || ck == CastKind::Trunc || ck == CastKind::BitCast) {
+            return int_derives_from_ptrtoint(in.operands[0], depth + 1);
+        }
+        return false;
+    }
+    if (in.op == InstOp::Freeze && !in.operands.empty()) {
+        return int_derives_from_ptrtoint(in.operands[0], depth + 1);
+    }
+    if (in.op == InstOp::BinOp && in.operands.size() >= 2) {
+        return int_derives_from_ptrtoint(in.operands[0], depth + 1) ||
+               int_derives_from_ptrtoint(in.operands[1], depth + 1);
+    }
+    if (in.op == InstOp::Select && in.operands.size() >= 3) {
+        return int_derives_from_ptrtoint(in.operands[1], depth + 1) ||
+               int_derives_from_ptrtoint(in.operands[2], depth + 1);
+    }
+    return false;
+}
+
 uint32_t AirToNirConverter::compute_gep_max_align(const AirInst &inst) const {
     if (inst.operands.empty()) {
         return 16u;
@@ -199,24 +232,45 @@ uint32_t AirToNirConverter::compute_gep_max_align(const AirInst &inst) const {
 
         if (i == 1) {
             const uint64_t stride = mod.type_size_bytes(cur_ty);
-            if (stride > 0 && idx_is_const && const_idx != 0) {
-                const uint64_t mag = static_cast<uint64_t>(const_idx < 0 ? -const_idx : const_idx);
-                max_al = align_for_byte_offset(max_al, mag * stride);
+            if (stride > 0) {
+                if (idx_is_const) {
+                    if (const_idx != 0) {
+                        const uint64_t mag = static_cast<uint64_t>(const_idx < 0 ? -const_idx : const_idx);
+                        max_al = align_for_byte_offset(max_al, mag * stride);
+                    }
+                } else {
+                    const uint32_t step_al =
+                        std::min<uint32_t>(16u, pow2_factor_u64(stride) * compute_int_align(idx_vid));
+                    max_al = std::min(max_al, step_al);
+                }
             }
         } else if (cur_ty < mod.types.size()) {
             const AirType &t = mod.types[cur_ty];
             if (t.kind == TypeKind::Struct) {
-                const uint32_t field = idx_is_const ? static_cast<uint32_t>(const_idx) : 0u;
-                const uint64_t foff = mod.struct_field_offset(cur_ty, field);
-                if (foff != 0ULL) {
-                    max_al = align_for_byte_offset(max_al, foff);
+                if (!idx_is_const) {
+                    max_al = 1u;
+                    cur_ty = kInvalidId;
+                } else {
+                    const uint32_t field = static_cast<uint32_t>(const_idx);
+                    const uint64_t foff = mod.struct_field_offset(cur_ty, field);
+                    if (foff != 0ULL) {
+                        max_al = align_for_byte_offset(max_al, foff);
+                    }
+                    cur_ty = (field < t.fields.size()) ? t.fields[field] : kInvalidId;
                 }
-                cur_ty = (field < t.fields.size()) ? t.fields[field] : kInvalidId;
             } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
                 const uint64_t stride = mod.type_size_bytes(t.elem_type);
-                if (stride > 0 && idx_is_const && const_idx != 0) {
-                    const uint64_t mag = static_cast<uint64_t>(const_idx < 0 ? -const_idx : const_idx);
-                    max_al = align_for_byte_offset(max_al, mag * stride);
+                if (stride > 0) {
+                    if (idx_is_const) {
+                        if (const_idx != 0) {
+                            const uint64_t mag = static_cast<uint64_t>(const_idx < 0 ? -const_idx : const_idx);
+                            max_al = align_for_byte_offset(max_al, mag * stride);
+                        }
+                    } else {
+                        const uint32_t step_al =
+                            std::min<uint32_t>(16u, pow2_factor_u64(stride) * compute_int_align(idx_vid));
+                        max_al = std::min(max_al, step_al);
+                    }
                 }
                 cur_ty = t.elem_type;
             }
@@ -471,6 +525,9 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
             if (inst.operands.empty() || !is_non_global(inst.operands[0])) {
                 return true;
             }
+        } else if (inst.op == InstOp::Fence ||
+                   (inst.op == InstOp::Load && (inst.atomic_ordering != 0u || inst.is_volatile))) {
+            return true;
         } else if (inst.op == InstOp::Cast && static_cast<CastKind>(inst.subop) == CastKind::IntToPtr) {
             return true;
         } else if (inst.op == InstOp::Call) {
@@ -489,17 +546,28 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
                 }
                 continue;
             }
+            if (cn.find("air.atomic.") == 0 || cn.find("air.mem_barrier") == 0) {
+                return true;
+            }
+            if (cn.find("air.threadgroup_barrier") == 0 ||
+                cn.find("air.wg.barrier") == 0 ||
+                cn.find("air.simdgroup_barrier") == 0 ||
+                cn.find("air.simdgroup.barrier") == 0) {
+                // Only barriers without mem_device (1) or mem_texture (4) leave global memory unsynchronized.
+                if (inst.operands.size() >= 2) {
+                    const AirValue *fv = get_value(mod, &cur_fn, inst.operands[1]);
+                    if (fv && fv->kind == ValueKind::ConstInt && (fv->int_val & 5ULL) == 0ULL) {
+                        continue;
+                    }
+                }
+                return true;
+            }
             if (cn.find("llvm.lifetime.") == 0 ||
                 cn.find("llvm.dbg.") == 0 ||
                 cn.find("llvm.invariant.") == 0 ||
                 cn == "llvm.assume" ||
                 cn.find("llvm.expect.") == 0 ||
-                cn.find("air.threadgroup_barrier") == 0 ||
-                cn.find("air.wg.barrier") == 0 ||
                 cn.find("air.discard_fragment") == 0) {
-                continue;
-            }
-            if (cn.find("air.write_texture_") == 0 && cn.find("texture_buffer") == std::string::npos) {
                 continue;
             }
             if (callee.is_declaration) {
@@ -697,6 +765,392 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
         }
     }
     return false;
+}
+
+bool AirToNirConverter::fn_param_reads_precede_all_global_writes(
+    const AirFunction &cur_fn, uint32_t root_vid, const std::unordered_map<uint32_t, uint32_t> &seed_aspaces) const {
+    std::unordered_set<uint32_t> root_vids;
+    root_vids.insert(root_vid);
+    std::unordered_set<uint32_t> active_fns;
+    for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
+        if (&mod.functions[fi] == &cur_fn) {
+            active_fns.insert(static_cast<uint32_t>(fi));
+            break;
+        }
+    }
+    return fn_params_reads_precede_all_global_writes(cur_fn, root_vids, seed_aspaces, active_fns, 0, nullptr, nullptr);
+}
+
+bool AirToNirConverter::fn_params_reads_precede_all_global_writes(
+    const AirFunction &cur_fn,
+    const std::unordered_set<uint32_t> &root_vids,
+    const std::unordered_map<uint32_t, uint32_t> &seed_aspaces,
+    std::unordered_set<uint32_t> &active_fns,
+    int depth,
+    bool *out_reads_any,
+    bool *out_writes_any) const {
+    if (out_reads_any) {
+        *out_reads_any = false;
+    }
+    if (out_writes_any) {
+        *out_writes_any = false;
+    }
+    if (cur_fn.blocks.empty() || depth > 8) {
+        return false;
+    }
+
+    std::unordered_map<uint32_t, uint32_t> aspace_map = seed_aspaces;
+    for (uint32_t vid : cur_fn.arg_vals) {
+        if (aspace_map.count(vid)) {
+            continue;
+        }
+        const AirValue *av = get_value(mod, &cur_fn, vid);
+        if (av && av->type_id < mod.types.size()) {
+            const AirType &t = mod.types[av->type_id];
+            if (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) {
+                aspace_map[vid] = t.addrspace;
+            }
+        }
+    }
+    for (const auto &inst : cur_fn.insts) {
+        if (inst.op == InstOp::Alloca) {
+            aspace_map[inst.result_val] = kAddrSpacePrivate;
+        }
+    }
+    auto lookup_aspace = [&](uint32_t vid) -> uint32_t {
+        auto it = aspace_map.find(vid);
+        if (it != aspace_map.end()) {
+            return it->second;
+        }
+        const AirValue *v = get_value(mod, &cur_fn, vid);
+        if (v) {
+            if (v->kind == ValueKind::GlobalVar) {
+                return v->addrspace;
+            }
+            if (v->type_id < mod.types.size()) {
+                const AirType &t = mod.types[v->type_id];
+                if (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) {
+                    return t.addrspace;
+                }
+            }
+        }
+        return kAddrSpaceDevice;
+    };
+    auto is_non_global = [&](uint32_t vid) -> bool {
+        const uint32_t sp = lookup_aspace(vid);
+        return sp == kAddrSpacePrivate || sp == kAddrSpaceThreadgroup || sp == kAddrSpaceObjectPayload;
+    };
+
+    for (int pass = 0; pass < 16; ++pass) {
+        bool changed = false;
+        for (const auto &inst : cur_fn.insts) {
+            if (inst.op == InstOp::Gep && !inst.operands.empty()) {
+                const uint32_t sp = lookup_aspace(inst.operands[0]);
+                auto it = aspace_map.find(inst.result_val);
+                if (it == aspace_map.end() || it->second != sp) {
+                    aspace_map[inst.result_val] = sp;
+                    changed = true;
+                }
+            } else if (inst.op == InstOp::Cast && !inst.operands.empty()) {
+                const auto ck = static_cast<CastKind>(inst.subop);
+                if (ck == CastKind::BitCast || ck == CastKind::AddrSpaceCast) {
+                    uint32_t sp = lookup_aspace(inst.operands[0]);
+                    if (ck == CastKind::AddrSpaceCast && inst.type_id < mod.types.size()) {
+                        const AirType &dt = mod.types[inst.type_id];
+                        if ((dt.kind == TypeKind::Pointer || dt.kind == TypeKind::OpaquePointer) &&
+                            dt.addrspace != 0u &&
+                            sp == 0u) {
+                            sp = dt.addrspace;
+                        }
+                    }
+                    auto it = aspace_map.find(inst.result_val);
+                    if (it == aspace_map.end() || it->second != sp) {
+                        aspace_map[inst.result_val] = sp;
+                        changed = true;
+                    }
+                }
+            } else if (inst.op == InstOp::Select && inst.operands.size() >= 3) {
+                const uint32_t s1 = lookup_aspace(inst.operands[1]);
+                const uint32_t s2 = lookup_aspace(inst.operands[2]);
+                const uint32_t sp = (s1 == s2) ? s1 : kAddrSpaceDevice;
+                auto it = aspace_map.find(inst.result_val);
+                if (it == aspace_map.end() || it->second != sp) {
+                    aspace_map[inst.result_val] = sp;
+                    changed = true;
+                }
+            } else if (inst.op == InstOp::Phi && !inst.operands.empty()) {
+                uint32_t sp = lookup_aspace(inst.operands[0]);
+                for (size_t i = 1; i < inst.operands.size(); ++i) {
+                    if (lookup_aspace(inst.operands[i]) != sp) {
+                        sp = kAddrSpaceDevice;
+                        break;
+                    }
+                }
+                auto it = aspace_map.find(inst.result_val);
+                if (it == aspace_map.end() || it->second != sp) {
+                    aspace_map[inst.result_val] = sp;
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+
+    std::unordered_set<uint32_t> tracked = root_vids;
+    for (int pass = 0; pass < 32; ++pass) {
+        bool changed = false;
+        for (const auto &inst : cur_fn.insts) {
+            if (tracked.count(inst.result_val)) {
+                continue;
+            }
+            if (inst.op == InstOp::Gep && !inst.operands.empty() && tracked.count(inst.operands[0])) {
+                tracked.insert(inst.result_val);
+                changed = true;
+            } else if (inst.op == InstOp::Cast && !inst.operands.empty()) {
+                const auto ck = static_cast<CastKind>(inst.subop);
+                if ((ck == CastKind::BitCast || ck == CastKind::AddrSpaceCast) && tracked.count(inst.operands[0])) {
+                    tracked.insert(inst.result_val);
+                    changed = true;
+                }
+            } else if (inst.op == InstOp::Select &&
+                       inst.operands.size() >= 3 &&
+                       (tracked.count(inst.operands[1]) || tracked.count(inst.operands[2]))) {
+                tracked.insert(inst.result_val);
+                changed = true;
+            } else if (inst.op == InstOp::Phi) {
+                for (uint32_t opv : inst.operands) {
+                    if (tracked.count(opv)) {
+                        tracked.insert(inst.result_val);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+
+    auto is_noop_intrinsic_name = [](const std::string &cn) -> bool {
+        return cn.find("llvm.lifetime.") == 0 ||
+               cn.find("llvm.dbg.") == 0 ||
+               cn.find("llvm.invariant.") == 0 ||
+               cn == "llvm.assume" ||
+               cn.find("llvm.expect.") == 0;
+    };
+
+    auto inst_may_write_global = [&](const AirInst &inst) -> bool {
+        if (inst.op == InstOp::Store || inst.op == InstOp::AtomicRmw || inst.op == InstOp::CmpXchg) {
+            return inst.operands.empty() || !is_non_global(inst.operands[0]);
+        }
+        if (inst.op == InstOp::Fence || (inst.op == InstOp::Load && (inst.atomic_ordering != 0u || inst.is_volatile))) {
+            return true;
+        }
+        if (inst.op == InstOp::Cast && static_cast<CastKind>(inst.subop) == CastKind::IntToPtr) {
+            return true;
+        }
+        if (inst.op == InstOp::Call) {
+            if (inst.operands.empty()) {
+                return true;
+            }
+            const AirValue *cv = get_value(mod, &cur_fn, inst.operands[0]);
+            if (!cv || cv->kind != ValueKind::Function || cv->func_index >= mod.functions.size()) {
+                return true;
+            }
+            const AirFunction &callee = mod.functions[cv->func_index];
+            const std::string &cn = callee.name;
+            if (cn.find("llvm.memcpy.") == 0 || cn.find("llvm.memmove.") == 0 || cn.find("llvm.memset.") == 0) {
+                return inst.operands.size() < 2 || !is_non_global(inst.operands[1]);
+            }
+            if (cn.find("air.atomic.") == 0 || cn.find("air.mem_barrier") == 0) {
+                return true;
+            }
+            if (cn.find("air.threadgroup_barrier") == 0 ||
+                cn.find("air.wg.barrier") == 0 ||
+                cn.find("air.simdgroup_barrier") == 0 ||
+                cn.find("air.simdgroup.barrier") == 0) {
+                // Only barriers without mem_device (1) or mem_texture (4) leave global memory unsynchronized.
+                if (inst.operands.size() >= 2) {
+                    const AirValue *fv = get_value(mod, &cur_fn, inst.operands[1]);
+                    if (fv && fv->kind == ValueKind::ConstInt && (fv->int_val & 5ULL) == 0ULL) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (is_noop_intrinsic_name(cn) || cn.find("air.discard_fragment") == 0) {
+                return false;
+            }
+            if (callee.is_declaration) {
+                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, 0xFFFFFFFFu);
+                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, 0xFFFFFFFFu);
+                if (fn_pa.is_readnone ||
+                    fn_pa.is_readonly ||
+                    cs_pa.is_readnone ||
+                    cs_pa.is_readonly ||
+                    is_known_readonly_decl_name(cn)) {
+                    return false;
+                }
+                return true;
+            }
+            std::unordered_set<uint32_t> write_active;
+            write_active.insert(cv->func_index);
+            std::unordered_map<uint32_t, uint32_t> sub_aspaces;
+            const size_t nargs = std::min(callee.arg_vals.size(), inst.operands.size() - 1u);
+            for (size_t k = 0; k < nargs; ++k) {
+                sub_aspaces[callee.arg_vals[k]] = lookup_aspace(inst.operands[1u + k]);
+            }
+            return fn_may_write_global_memory(callee, sub_aspaces, write_active, 1);
+        }
+        return false;
+    };
+
+    const size_t nb = cur_fn.blocks.size();
+    std::vector<uint8_t> bb_gen(nb, 0u);
+    std::vector<uint8_t> bb_reads_any(nb, 0u);
+    std::vector<uint8_t> bb_reads_after_write(nb, 0u);
+    for (size_t b = 0; b < nb; ++b) {
+        bool local_dirty = false;
+        for (uint32_t ii : cur_fn.blocks[b].insts) {
+            if (ii >= cur_fn.insts.size()) {
+                continue;
+            }
+            const AirInst &inst = cur_fn.insts[ii];
+            if (inst.op == InstOp::Call) {
+                bool passes_tracked = false;
+                for (size_t oi = 1; oi < inst.operands.size(); ++oi) {
+                    if (tracked.count(inst.operands[oi]) > 0u) {
+                        passes_tracked = true;
+                        break;
+                    }
+                }
+                if (passes_tracked) {
+                    const AirValue *cv = !inst.operands.empty() ? get_value(mod, &cur_fn, inst.operands[0]) : nullptr;
+                    if (!cv || cv->kind != ValueKind::Function || cv->func_index >= mod.functions.size()) {
+                        return false;
+                    }
+                    const AirFunction &callee = mod.functions[cv->func_index];
+                    if (is_noop_intrinsic_name(callee.name)) {
+                        continue;
+                    }
+                    if (!callee.is_declaration) {
+                        std::unordered_set<uint32_t> sub_roots;
+                        for (size_t oi = 1; oi < inst.operands.size(); ++oi) {
+                            if (tracked.count(inst.operands[oi]) == 0u) {
+                                continue;
+                            }
+                            const size_t k = oi - 1u;
+                            if (k >= callee.arg_vals.size()) {
+                                return false;
+                            }
+                            sub_roots.insert(callee.arg_vals[k]);
+                        }
+                        if (!active_fns.insert(cv->func_index).second) {
+                            return false;
+                        }
+                        std::unordered_map<uint32_t, uint32_t> sub_aspaces;
+                        const size_t nargs = std::min(callee.arg_vals.size(), inst.operands.size() - 1u);
+                        for (size_t k = 0; k < nargs; ++k) {
+                            sub_aspaces[callee.arg_vals[k]] = lookup_aspace(inst.operands[1u + k]);
+                        }
+                        bool sub_reads = false;
+                        bool sub_writes = false;
+                        const bool sub_ok = fn_params_reads_precede_all_global_writes(
+                            callee, sub_roots, sub_aspaces, active_fns, depth + 1, &sub_reads, &sub_writes);
+                        active_fns.erase(cv->func_index);
+                        if (!sub_ok) {
+                            return false;
+                        }
+                        if (sub_reads) {
+                            bb_reads_any[b] = 1u;
+                            if (local_dirty) {
+                                bb_reads_after_write[b] = 1u;
+                                return false;
+                            }
+                        }
+                        if (sub_writes) {
+                            local_dirty = true;
+                        }
+                        continue;
+                    }
+                    const bool w = inst_may_write_global(inst);
+                    bb_reads_any[b] = 1u;
+                    if (local_dirty || w) {
+                        bb_reads_after_write[b] = 1u;
+                        return false;
+                    }
+                    continue;
+                }
+                if (inst_may_write_global(inst)) {
+                    local_dirty = true;
+                }
+                continue;
+            }
+            const bool r = (inst.op == InstOp::Load && !inst.operands.empty() && tracked.count(inst.operands[0]) > 0u);
+            const bool w = inst_may_write_global(inst);
+            if (r) {
+                bb_reads_any[b] = 1u;
+                if (local_dirty || w) {
+                    bb_reads_after_write[b] = 1u;
+                    return false;
+                }
+            }
+            if (w) {
+                local_dirty = true;
+            }
+        }
+        bb_gen[b] = local_dirty ? 1u : 0u;
+    }
+
+    std::vector<uint8_t> in_dirty(nb, 0u);
+    std::vector<uint8_t> out_dirty(nb, 0u);
+    for (size_t iter = 0; iter < nb + 2u; ++iter) {
+        bool changed = false;
+        for (size_t b = 0; b < nb; ++b) {
+            if (in_dirty[b] && bb_reads_any[b]) {
+                return false;
+            }
+            const uint8_t od = (in_dirty[b] || bb_gen[b]) ? 1u : 0u;
+            if (od != out_dirty[b]) {
+                out_dirty[b] = od;
+                changed = true;
+            }
+            if (od) {
+                for (uint32_t succ : cur_fn.blocks[b].succs) {
+                    if (succ < nb && !in_dirty[succ]) {
+                        in_dirty[succ] = 1u;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+    bool any_read = false;
+    bool any_write = false;
+    for (size_t b = 0; b < nb; ++b) {
+        if ((in_dirty[b] && bb_reads_any[b]) || bb_reads_after_write[b]) {
+            return false;
+        }
+        if (bb_reads_any[b]) {
+            any_read = true;
+        }
+        if (bb_gen[b]) {
+            any_write = true;
+        }
+    }
+    if (out_reads_any) {
+        *out_reads_any = any_read;
+    }
+    if (out_writes_any) {
+        *out_writes_any = any_write;
+    }
+    return true;
 }
 
 void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
@@ -1465,6 +1919,13 @@ void AirToNirConverter::propagate_pointer_provenance() {
                         auto kait = ptr_known_align.find(inst.result_val);
                         if (kait == ptr_known_align.end() || ka < kait->second) {
                             ptr_known_align[inst.result_val] = ka;
+                            changed = true;
+                        }
+                    }
+                    if (ka > 0u && ka < 16u && int_derives_from_ptrtoint(inst.operands[0])) {
+                        auto mait = ptr_max_align.find(inst.result_val);
+                        if (mait == ptr_max_align.end() || ka < mait->second) {
+                            ptr_max_align[inst.result_val] = ka;
                             changed = true;
                         }
                     }

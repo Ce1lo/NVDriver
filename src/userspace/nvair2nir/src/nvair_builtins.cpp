@@ -138,7 +138,7 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
         uv_in->data.interpolation = INTERP_MODE_SMOOTH;
         nir_def *uv = nir_load_var(&b, uv_in);
 
-        nir_def *tex_h = ldc_root(1, 32, NV_ROOT_CBUF_TEXTURES_OFFSET);
+        nir_def *tex_h = nir_iand_imm(&b, ldc_root(1, 32, NV_ROOT_CBUF_TEXTURES_OFFSET), NV_TEXTURE_HANDLE_TIC_MASK);
         nir_def *samp_h = ldc_root(1, 32, NV_ROOT_CBUF_SAMPLERS_OFFSET);
         nir_def *coord = uv;
         if (kind == NVAIR_BUILTIN_MIPGEN_3D_FS) {
@@ -169,7 +169,7 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
         nir_def *fp = nir_load_var(&b, fpos);
         nir_def *icoord_raw = nir_f2i32(&b, nir_ffloor(&b, nir_trim_vector(&b, fp, 2)));
 
-        nir_def *tex_h = ldc_root(1, 32, NV_ROOT_CBUF_TEXTURES_OFFSET);
+        nir_def *tex_h = nir_iand_imm(&b, ldc_root(1, 32, NV_ROOT_CBUF_TEXTURES_OFFSET), NV_TEXTURE_HANDLE_TIC_MASK);
         nir_def *scount = nir_umax(&b, ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET), nir_imm_int(&b, 1));
         nir_def *y_inv_h = ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET + 8u);
         nir_def *cx = nir_channel(&b, icoord_raw, 0);
@@ -215,7 +215,7 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
         nir_def *fp = nir_load_var(&b, fpos);
         nir_def *icoord_raw = nir_f2i32(&b, nir_ffloor(&b, nir_trim_vector(&b, fp, 2)));
 
-        nir_def *tex_h = ldc_root(1, 32, NV_ROOT_CBUF_TEXTURES_OFFSET);
+        nir_def *tex_h = nir_iand_imm(&b, ldc_root(1, 32, NV_ROOT_CBUF_TEXTURES_OFFSET), NV_TEXTURE_HANDLE_TIC_MASK);
         nir_def *scount = nir_umax(&b, ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET), nir_imm_int(&b, 1));
         nir_def *filter = ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET + 4u);
         nir_def *y_inv_h = ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET + 8u);

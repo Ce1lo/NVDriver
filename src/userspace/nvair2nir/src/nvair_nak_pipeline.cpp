@@ -546,7 +546,12 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                  const CompilePolicy &pol,
                                  bool capture_nir,
                                  std::string *out_nir_dump,
-                                 uint16_t *out_smem_scratch) -> struct nak_shader_bin * {
+                                 uint16_t *out_smem_scratch,
+                                 uint32_t *stack_accesses = nullptr,
+                                 bool split_stack = false) -> struct nak_shader_bin * {
+        if (stack_accesses) {
+            *stack_accesses = 0u;
+        }
         if (out_smem_scratch) {
             *out_smem_scratch = 0u;
         }
@@ -647,8 +652,14 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 nir_opt_dce(cand);
             }
             if (cand->scratch_size > 0u) {
-                nvair_opt_lower_scratch_to_smem(cand, compiler->dev, refl, opts, out_smem_scratch);
+                nvair_opt_lower_scratch_to_smem(
+                    cand, compiler->dev, refl, opts, out_smem_scratch, split_stack, stack_accesses);
             }
+        }
+
+        if (split_stack && (!stack_accesses || *stack_accesses == 0u)) {
+            cand->options = orig_opts;
+            return nullptr;
         }
 
         if (compiler->dev.sm >= 75u) {
@@ -719,9 +730,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
     std::string nir_dump;
     uint16_t smem_scratch_per_thread = 0u;
+    uint32_t stack_accesses = 0u;
     const CompilePolicy primary_pol {true, 8u, true, 0u, false};
-    struct nak_shader_bin *bin =
-        compile_candidate(nir, primary_pol, (opts && opts->dump_nir), &nir_dump, &smem_scratch_per_thread);
+    struct nak_shader_bin *bin = compile_candidate(
+        nir, primary_pol, (opts && opts->dump_nir), &nir_dump, &smem_scratch_per_thread, &stack_accesses);
     ralloc_free(nir);
 
     // Multi-generation occupancy and L1I cost model: when register usage exceeds 64 GPRs
@@ -773,6 +785,53 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 smem_scratch_per_thread = alt_smem_scratch;
             } else {
                 nak_shader_bin_destroy(alt_bin);
+            }
+        }
+    }
+    if (bin &&
+        backup_nir &&
+        stack_accesses &&
+        smem_scratch_per_thread &&
+        bin->info.slm_size == 0u &&
+        compiler->dev.sm_smem_size_count > 0u) {
+        const uint32_t shared_bytes = 1024u * compiler->dev.sm_smem_sizes_kB[compiler->dev.sm_smem_size_count - 1u];
+        const bool variable = backup_nir->info.workgroup_size_variable;
+        auto resident_warps = [&](const nak_shader_bin *code, uint16_t frame) {
+            if (!variable) {
+                const auto &size = code->info.cs.local_size;
+                const uint32_t warps = (static_cast<uint32_t>(size[0]) * size[1] * size[2] + 31u) / 32u;
+                if (!warps) {
+                    return 0u;
+                }
+                const uint32_t bytes = (warps * 32u * frame + 255u) & ~255u;
+                return warps * std::min<uint32_t>({compiler->dev.max_blocks_per_mp,
+                                                   code->info.max_warps_per_sm / warps,
+                                                   shared_bytes / bytes});
+            }
+            return std::min<uint32_t>(code->info.max_warps_per_sm, shared_bytes / (32u * frame));
+        };
+        const uint32_t original_warps = resident_warps(bin, smem_scratch_per_thread);
+        if (original_warps < bin->info.max_warps_per_sm) {
+            uint32_t split_accesses = 0u;
+            uint16_t split_frame = 0u;
+            nak_shader_bin *alt =
+                compile_candidate(backup_nir, primary_pol, false, nullptr, &split_frame, &split_accesses, true);
+            if (alt &&
+                split_frame &&
+                alt->info.slm_size == 0u &&
+                alt->info.crs_size <= bin->info.crs_size &&
+                alt->code_size <= 32768u &&
+                resident_warps(alt, split_frame) > original_warps) {
+                std::swap(bin, alt);
+                smem_scratch_per_thread = split_frame;
+#ifdef DEBUG
+                if (opts && opts->dump_nir) {
+                    nir_dump += "\nprivate_stack_split_accesses=" + std::to_string(split_accesses) + "\n";
+                }
+#endif
+            }
+            if (alt) {
+                nak_shader_bin_destroy(alt);
             }
         }
     }
@@ -1010,12 +1069,13 @@ NVAirStatus nvair_compile_bitcode(NVAirCompiler *compiler,
         compiler, static_cast<const uint8_t *>(bitcode), bitcode_size, options, out_result);
 }
 
-NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
-                                    const void *payload,
-                                    size_t payload_size,
-                                    bool is_metallib,
-                                    const NVAirCompileOptions *options,
-                                    uint8_t out_key[32]) {
+static NVAirStatus compute_archive_key(NVAirCompiler *compiler,
+                                       const void *payload,
+                                       size_t payload_size,
+                                       bool is_metallib,
+                                       const NVAirCompileOptions *options,
+                                       uint8_t out_key[32],
+                                       bool legacy_archive) {
     if (!compiler || !payload || payload_size < 4 || !out_key) {
         return NVAIR_ERR_INVALID_ARG;
     }
@@ -1047,8 +1107,38 @@ NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
         bc = target->bitcode_ptr;
         bc_size = target->bitcode_size;
     }
-    nvair::compute_compile_cache_key(compiler->dev.sm, compiler->dev.chipset, bc, bc_size, options, out_key);
+    if (legacy_archive) {
+        if (options && options->num_linked_functions) {
+            return NVAIR_ERR_INVALID_ARG;
+        }
+        nvair::AirModule module;
+        std::string error;
+        if (nvair::parse_llvm_bitcode(bc, bc_size, module, error) != NVAIR_OK ||
+            nvair::uses_air_texture_operations(module)) {
+            return NVAIR_ERR_INVALID_ARG;
+        }
+    }
+    nvair::compute_compile_cache_key(
+        compiler->dev.sm, compiler->dev.chipset, bc, bc_size, options, out_key, legacy_archive);
     return NVAIR_OK;
+}
+
+NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
+                                    const void *payload,
+                                    size_t payload_size,
+                                    bool is_metallib,
+                                    const NVAirCompileOptions *options,
+                                    uint8_t out_key[32]) {
+    return compute_archive_key(compiler, payload, payload_size, is_metallib, options, out_key, false);
+}
+
+NVAirStatus nvair_compute_compatible_archive_key(NVAirCompiler *compiler,
+                                                 const void *payload,
+                                                 size_t payload_size,
+                                                 bool is_metallib,
+                                                 const NVAirCompileOptions *options,
+                                                 uint8_t out_key[32]) {
+    return compute_archive_key(compiler, payload, payload_size, is_metallib, options, out_key, true);
 }
 
 NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,

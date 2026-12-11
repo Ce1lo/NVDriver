@@ -466,7 +466,8 @@ void compute_compile_cache_key(uint8_t sm,
                                const uint8_t *bitcode,
                                size_t bitcode_size,
                                const NVAirCompileOptions *opts,
-                               uint8_t out_key[32]);
+                               uint8_t out_key[32],
+                               bool legacy_archive = false);
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec);
 

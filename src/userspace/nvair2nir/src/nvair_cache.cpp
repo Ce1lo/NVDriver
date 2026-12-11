@@ -30,7 +30,8 @@
 namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
-static constexpr uint32_t kCacheFormatVersion = 33u;
+static constexpr uint32_t kCacheFormatVersion = 37u;
+static constexpr uint32_t kDiskCacheVersion = 39u;
 
 struct Sha256Ctx {
     uint32_t state[8];
@@ -360,11 +361,12 @@ void compute_compile_cache_key(uint8_t sm,
                                const uint8_t *bitcode,
                                size_t bitcode_size,
                                const NVAirCompileOptions *opts,
-                               uint8_t out_key[32]) {
+                               uint8_t out_key[32],
+                               bool legacy_archive) {
     Sha256Ctx ctx;
     sha256_init(ctx);
-    const uint32_t ver = kCacheFormatVersion;
-    sha256_update(ctx, &ver, sizeof(ver));
+    const uint32_t revision = legacy_archive ? kCacheFormatVersion : 40u;
+    sha256_update(ctx, &revision, sizeof(revision));
     sha256_update(ctx, &sm, sizeof(sm));
     sha256_update(ctx, &chipset, sizeof(chipset));
     if (bitcode && bitcode_size > 0) {
@@ -458,7 +460,10 @@ bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord
     if (!in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) {
         return false;
     }
-    if (hdr.magic != kCacheMagic || hdr.version != kCacheFormatVersion) {
+    const bool legacy =
+        hdr.version == kCacheFormatVersion &&
+        (hdr.stage != NVAIR_STAGE_COMPUTE || hdr.smem_scratch_per_thread < 64u || hdr.smem_scratch_per_thread > 128u);
+    if (hdr.magic != kCacheMagic || (hdr.version != kDiskCacheVersion && !legacy)) {
         return false;
     }
     if (std::memcmp(hdr.key, key, 32) != 0) {
@@ -509,6 +514,8 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
 
     DiskHeader hdr {};
     pack_disk_header(key, rec, hdr);
+    // Explicit binary archives retain their format and lookup key across codegen revisions.
+    hdr.version = kDiskCacheVersion;
 
     {
         std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);

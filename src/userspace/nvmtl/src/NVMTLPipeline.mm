@@ -1036,12 +1036,25 @@ static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
     }
 
     if (hasKey && binaryArchives.count > 0u) {
-        for (id<MTLBinaryArchive> arch in binaryArchives) {
-            if ([arch isKindOfClass:[NVMTLBinaryArchive class]]) {
-                NVAirShaderResult *hit = [static_cast<NVMTLBinaryArchive *>(arch) copyResultForKey:cacheKey];
-                if (hit) {
-                    return hit;
+        auto findArchivedResult = [&](const uint8_t key[32]) -> NVAirShaderResult * {
+            for (id<MTLBinaryArchive> arch in binaryArchives) {
+                if ([arch isKindOfClass:[NVMTLBinaryArchive class]]) {
+                    if (auto *hit = [static_cast<NVMTLBinaryArchive *>(arch) copyResultForKey:key]) {
+                        return hit;
+                    }
                 }
+            }
+            return nullptr;
+        };
+        if (auto *hit = findArchivedResult(cacheKey)) {
+            return hit;
+        }
+        // Legacy shaders can use their original code only when they never consume a texture handle.
+        uint8_t legacyKey[32] {};
+        if (nvair_compute_compatible_archive_key(
+                device.airCompiler, payload.bytes, payload.length, isMetallib, &opts, legacyKey) == NVAIR_OK) {
+            if (auto *hit = findArchivedResult(legacyKey)) {
+                return hit;
             }
         }
     }
@@ -2506,6 +2519,54 @@ static NSUInteger computeMaxThreadsForResult(const NVAirShaderResult *res, NSUIn
     return maxThreads;
 }
 
+static uint8_t airAccessToBindingMask(NVAirAccess access, uint32_t addrSpace) {
+    if (addrSpace == 2u) {
+        return static_cast<uint8_t>(kNVMTLResAccessRead);
+    }
+    switch (access) {
+    case NVAIR_ACCESS_READ:
+    case NVAIR_ACCESS_SAMPLE:
+        return static_cast<uint8_t>(kNVMTLResAccessRead);
+    case NVAIR_ACCESS_WRITE:
+        return static_cast<uint8_t>(kNVMTLResAccessWrite);
+    case NVAIR_ACCESS_READ_WRITE:
+    default:
+        return static_cast<uint8_t>(kNVMTLResAccessReadWrite);
+    }
+}
+
+static void buildComputeBindingSummary(const NVAirShaderResult *res, NVMTLComputeBindingSummary *out) {
+    memset(out, 0, sizeof(*out));
+    if (!res) {
+        return;
+    }
+    const uint32_t numBindings = res->reflection.num_bindings;
+    out->numBindings = numBindings;
+    for (uint32_t bi = 0u; bi < numBindings; ++bi) {
+        const NVAirBinding &b = res->reflection.bindings[bi];
+        const uint8_t acc = airAccessToBindingMask(b.access, b.address_space);
+        const uint32_t count = b.array_size ? b.array_size : 1u;
+        if (b.kind == NVAIR_BINDING_BUFFER || b.kind == NVAIR_BINDING_INDIRECT_BUFFER) {
+            if (b.kind == NVAIR_BINDING_INDIRECT_BUFFER) {
+                out->hasIndirectArgBuf = true;
+            }
+            for (uint32_t k = 0u; k < count && b.slot + k < NV_ROOT_CBUF_MAX_BUFFERS; ++k) {
+                const uint32_t s = b.slot + k;
+                out->bufAcc[s] |= acc;
+                out->activeBufMask |= (1u << s);
+            }
+        } else if (b.kind == NVAIR_BINDING_TEXTURE) {
+            for (uint32_t k = 0u; k < count && b.slot + k < NV_ROOT_CBUF_MAX_TEXTURES; ++k) {
+                const uint32_t s = b.slot + k;
+                out->texAcc[s] |= acc;
+                out->activeTexMask[s >> 6] |= (1ull << (s & 63u));
+            }
+        } else if (b.kind == NVAIR_BINDING_THREADGROUP && b.slot < NV_ROOT_CBUF_MAX_TG_BUFFERS) {
+            out->tgBindMask |= (1u << b.slot);
+        }
+    }
+}
+
 @implementation NVMTLComputePipelineState {
     NVMTLDevice *_nvDevice;
     id<MTLFunction> _computeFunction;
@@ -2513,12 +2574,14 @@ static NSUInteger computeMaxThreadsForResult(const NVAirShaderResult *res, NSUIn
     NSArray<id<MTLDynamicLibrary>> *_preloadedLibraries;
     std::unordered_map<std::string, uint64_t> _linkedNameToId;
     NVAirShaderResult *_airResult;
+    NVMTLComputeBindingSummary _bindingSummary;
     NVMTLShaderCodeSlice _codeSlice;
     NVMTLBuffer *_shaderBuffer;
     uint32_t _inlineSamplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
     NSUInteger _maxTotalThreadsPerThreadgroup;
     std::mutex _fallbackLock;
     NVAirShaderResult *_fallback1024Result;
+    NVMTLComputeBindingSummary _fallback1024BindingSummary;
     NVMTLShaderCodeSlice _fallback1024Slice;
     NVMTLBuffer *_fallback1024Buffer;
     BOOL _fallback1024Attempted;
@@ -2584,7 +2647,7 @@ static NSUInteger computeMaxThreadsForResult(const NVAirShaderResult *res, NSUIn
             NVMTLGpuSlabAlloc tmpl = slice.valid
                                          ? [_nvDevice allocPersistentGpuBytes:NV_ICB_COMPUTE_TMPL_BYTES align:256u]
                                          : NVMTLGpuSlabAlloc {};
-            uint32_t qmdBytes = nvair_qmd_size(_nvDevice.airCompiler);
+            uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
             if (slice.valid &&
                 tmpl.valid &&
                 tmpl.cpuPtr &&
@@ -2639,15 +2702,18 @@ static NSUInteger computeMaxThreadsForResult(const NVAirShaderResult *res, NSUIn
     return _icbTemplateGpuVa;
 }
 
-- (const NVAirShaderResult *_Nullable)airResultForThreadsPerGroup:(NSUInteger)totalThreads
-                                                     outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
-                                                  outShaderBuffer:
-                                                      (NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer {
+- (const NVAirShaderResult *_Nullable)
+    airResultForThreadsPerGroup:(NSUInteger)totalThreads
+                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
+                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
+              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary {
     if (totalThreads <= _maxTotalThreadsPerThreadgroup || _maxTotalThreadsPerThreadgroup >= 1024u) {
         if (outSlice)
             *outSlice = _codeSlice;
         if (outBuffer)
             *outBuffer = _shaderBuffer;
+        if (outSummary)
+            *outSummary = &_bindingSummary;
         return _airResult;
     }
 
@@ -2670,6 +2736,7 @@ static NSUInteger computeMaxThreadsForResult(const NVAirShaderResult *res, NSUIn
             NVMTLShaderCodeSlice fbSlice = [_nvDevice uploadShaderResult:fb includeSph:NO];
             if (fbSlice.valid) {
                 _fallback1024Result = fb;
+                buildComputeBindingSummary(fb, &_fallback1024BindingSummary);
                 _fallback1024Slice = fbSlice;
                 _fallback1024Buffer = fbSlice.backingBuffer;
             } else {
@@ -2677,18 +2744,24 @@ static NSUInteger computeMaxThreadsForResult(const NVAirShaderResult *res, NSUIn
             }
         }
     }
-    if (_fallback1024Result && _fallback1024Slice.valid) {
+    if (_fallback1024Result &&
+        _fallback1024Slice.valid &&
+        totalThreads <= computeMaxThreadsForResult(_fallback1024Result, [_nvDevice maxThreadgroupMemoryLength])) {
         if (outSlice)
             *outSlice = _fallback1024Slice;
         if (outBuffer)
             *outBuffer = _fallback1024Buffer;
+        if (outSummary)
+            *outSummary = &_fallback1024BindingSummary;
         return _fallback1024Result;
     }
     if (outSlice)
-        *outSlice = _codeSlice;
+        *outSlice = NVMTLShaderCodeSlice {};
     if (outBuffer)
-        *outBuffer = _shaderBuffer;
-    return _airResult;
+        *outBuffer = nil;
+    if (outSummary)
+        *outSummary = nullptr;
+    return nullptr;
 }
 
 - (BOOL)finalizeComputeResultWithDevice:(NVMTLDevice *)device reqMaxThreads:(uint16_t)reqMaxThreads {
@@ -2698,6 +2771,7 @@ static NSUInteger computeMaxThreadsForResult(const NVAirShaderResult *res, NSUIn
         _airResult = nullptr;
         return NO;
     }
+    buildComputeBindingSummary(_airResult, &_bindingSummary);
     _shaderBuffer = _codeSlice.backingBuffer;
     _maxTotalThreadsPerThreadgroup = computeMaxThreadsForResult(_airResult, [device maxThreadgroupMemoryLength]);
     if (reqMaxThreads > 0u && _maxTotalThreadsPerThreadgroup > reqMaxThreads) {
@@ -2713,7 +2787,7 @@ static NSUInteger computeMaxThreadsForResult(const NVAirShaderResult *res, NSUIn
     }
 
     NVMTLGpuSlabAlloc tmpl = [device allocPersistentGpuBytes:NV_ICB_COMPUTE_TMPL_BYTES align:256u];
-    uint32_t qmdBytes = nvair_qmd_size(device.airCompiler);
+    uint32_t qmdBytes = device.qmdSizeBytes;
     if (tmpl.valid && tmpl.cpuPtr && tmpl.gpuVa != 0u && qmdBytes > 0u && qmdBytes <= NV_ICB_COMPUTE_TMPL_SMEM_OFF) {
         memset(tmpl.cpuPtr, 0, NV_ICB_COMPUTE_TMPL_BYTES);
         bool hasDynTgMem = false;
@@ -2928,7 +3002,7 @@ static NSUInteger computeMaxThreadsForResult(const NVAirShaderResult *res, NSUIn
 @end
 
 static constexpr uint32_t kNVBinaryArchiveMagic = 0x4142564Eu; // "NVBA"
-static constexpr uint32_t kNVBinaryArchiveVersion = 1u;
+static constexpr uint32_t kNVBinaryArchiveVersion = 2u;
 
 struct NVBinaryArchiveHeader {
     uint32_t magic;
@@ -2940,6 +3014,7 @@ struct NVBinaryArchiveHeader {
 
 struct NVBinaryArchiveEntry {
     uint8_t key[32];
+    bool supportsNamedLookup;
     std::string name;
     std::vector<uint8_t> blob;
 };
@@ -2990,7 +3065,7 @@ static std::string keyToHexString(const uint8_t key[32]) {
     memcpy(&hdr, ptr, sizeof(hdr));
     ptr += sizeof(hdr);
 
-    if (hdr.magic != kNVBinaryArchiveMagic || hdr.version != kNVBinaryArchiveVersion) {
+    if (hdr.magic != kNVBinaryArchiveMagic || (hdr.version != 1u && hdr.version != kNVBinaryArchiveVersion)) {
         if (error) {
             *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
                                          code:MTLBinaryArchiveErrorInvalidFile
@@ -3013,8 +3088,10 @@ static std::string keyToHexString(const uint8_t key[32]) {
     }
 
     std::unordered_map<std::string, NVBinaryArchiveEntry> loaded;
+    const bool hasEntryFlags = hdr.version >= 2u;
+    const size_t entryHeaderBytes = 32u + sizeof(uint32_t) * (hasEntryFlags ? 3u : 2u);
     for (uint32_t i = 0u; i < hdr.entryCount; ++i) {
-        if (static_cast<size_t>(end - ptr) < 32u + sizeof(uint32_t) * 2u) {
+        if (static_cast<size_t>(end - ptr) < entryHeaderBytes) {
             if (error) {
                 *error =
                     [NSError errorWithDomain:MTLBinaryArchiveDomain
@@ -3032,7 +3109,14 @@ static std::string keyToHexString(const uint8_t key[32]) {
         ptr += sizeof(nameLen);
         memcpy(&blobLen, ptr, sizeof(blobLen));
         ptr += sizeof(blobLen);
-        if (nameLen > 4096u ||
+        uint32_t flags = 0u;
+        if (hasEntryFlags) {
+            memcpy(&flags, ptr, sizeof(flags));
+            ptr += sizeof(flags);
+        }
+        e.supportsNamedLookup = flags == 1u;
+        if (flags > 1u ||
+            nameLen > 4096u ||
             blobLen == 0u ||
             static_cast<size_t>(end - ptr) < static_cast<size_t>(nameLen) + static_cast<size_t>(blobLen)) {
             if (error) {
@@ -3116,6 +3200,7 @@ static std::string keyToHexString(const uint8_t key[32]) {
         return NO;
     }
     NVBinaryArchiveEntry entry {};
+    entry.supportsNamedLookup = true;
     memcpy(entry.key, key, 32u);
     entry.name = name ? name.UTF8String : "";
     entry.blob.assign(blobPtr, blobPtr + blobSize);
@@ -3506,6 +3591,8 @@ static std::string keyToHexString(const uint8_t key[32]) {
             [out appendBytes:e.key length:32u];
             [out appendBytes:&nameLen length:sizeof(nameLen)];
             [out appendBytes:&blobLen length:sizeof(blobLen)];
+            const uint32_t flags = e.supportsNamedLookup ? 1u : 0u;
+            [out appendBytes:&flags length:sizeof(flags)];
             if (nameLen > 0u) {
                 [out appendBytes:e.name.data() length:nameLen];
             }
@@ -3622,7 +3709,8 @@ static std::string keyToHexString(const uint8_t key[32]) {
     {
         std::lock_guard<std::mutex> lock(_lock);
         for (const auto &kv : _entries) {
-            if (kv.second.name == target || kv.first == target) {
+            // A keyless lookup cannot validate legacy machine code against the original AIR.
+            if (kv.second.supportsNamedLookup && (kv.second.name == target || kv.first == target)) {
                 blob = kv.second.blob;
                 break;
             }

@@ -510,6 +510,7 @@ struct AirToNirConverter {
     uint32_t compute_min_shift_amount(uint32_t vid, int depth) const;
     uint32_t compute_int_align_rec(uint32_t vid, int depth, std::unordered_set<uint32_t> &visited) const;
     uint32_t compute_int_align(uint32_t vid, int depth = 0) const;
+    bool int_derives_from_ptrtoint(uint32_t vid, int depth = 0) const;
     uint32_t compute_gep_max_align(const AirInst &inst) const;
     uint32_t compute_gep_known_align(const AirInst &inst) const;
     uint32_t get_known_ptr_align(uint32_t vid, int depth = 0) const;
@@ -571,6 +572,16 @@ struct AirToNirConverter {
                                            uint32_t root_vid,
                                            std::unordered_set<uint64_t> &active_pairs,
                                            int depth) const;
+    bool fn_param_reads_precede_all_global_writes(const AirFunction &cur_fn,
+                                                  uint32_t root_vid,
+                                                  const std::unordered_map<uint32_t, uint32_t> &seed_aspaces) const;
+    bool fn_params_reads_precede_all_global_writes(const AirFunction &cur_fn,
+                                                   const std::unordered_set<uint32_t> &root_vids,
+                                                   const std::unordered_map<uint32_t, uint32_t> &seed_aspaces,
+                                                   std::unordered_set<uint32_t> &active_fns,
+                                                   int depth,
+                                                   bool *out_reads_any,
+                                                   bool *out_writes_any) const;
     struct HwCbufCand {
         uint32_t arg_vid = kInvalidId;
         uint32_t slot = 0;

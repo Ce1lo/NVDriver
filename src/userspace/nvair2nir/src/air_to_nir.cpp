@@ -1770,6 +1770,13 @@ nir_def *AirToNirConverter::lower_cast(CastKind ck, nir_def *src, uint32_t dst_t
     case CastKind::FPTrunc:
     case CastKind::FPExt: {
         nir_def *fsrc = src_bf16 ? bf16_to_f32(src) : src;
+        const auto valid_fp_bits = [](unsigned bits) { return bits == 16u || bits == 32u || bits == 64u; };
+        const unsigned target_bits = dst_bf16 ? 32u : dst_bits;
+        if (!valid_fp_bits(fsrc->bit_size) || !valid_fp_bits(target_bits)) {
+            err = "unsupported floating-point cast bit width";
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            return make_zero_def(&b, mod, dst_ty);
+        }
         if (dst_bf16) {
             nir_def *f32 = (fsrc->bit_size == 32u) ? fsrc : nir_f2f32(&b, fsrc);
             return f32_to_bf16(f32);
@@ -2236,6 +2243,12 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             const uint32_t ka = compute_int_align(src_vid);
             if (ka > 0u) {
                 ptr_known_align[inst.result_val] = ka;
+            }
+            if (ka > 0u && ka < 16u && int_derives_from_ptrtoint(src_vid)) {
+                auto mait = ptr_max_align.find(inst.result_val);
+                if (mait == ptr_max_align.end() || ka < mait->second) {
+                    ptr_max_align[inst.result_val] = ka;
+                }
             }
         } else if (scratch_ptr_mask.count(src_vid)) {
             mark_scratch_untracked();

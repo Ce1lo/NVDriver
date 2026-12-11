@@ -843,13 +843,66 @@ bool nvair_opt_promote_scratch(nir_shader *nir, nvair::ScratchLayoutInfo *layout
     return any;
 }
 
+static nir_def *operandWithImmediate(nir_def *def, nir_op op, uint32_t immediate) {
+    nir_alu_instr *alu = nir_def_as_alu_or_null(def);
+    if (!alu || alu->op != op || def->num_components != 1u || def->bit_size != 32u) {
+        return nullptr;
+    }
+    for (unsigned i = 0u; i < (op == nir_op_iadd ? 2u : 1u); ++i) {
+        const nir_src src = alu->src[1u - i].src;
+        const nir_src other = alu->src[i].src;
+        if (src.ssa->num_components == 1u &&
+            other.ssa->num_components == 1u &&
+            nir_src_is_const(src) &&
+            nir_src_as_uint(src) == immediate) {
+            return other.ssa;
+        }
+    }
+    return nullptr;
+}
+
+static bool usesPrivateWordStack(const std::vector<nir_intrinsic_instr *> &ops) {
+    nir_def *depth = nullptr;
+    bool pushed = false;
+    bool popped = false;
+    for (const auto *op : ops) {
+        const bool store = op->intrinsic == nir_intrinsic_store_scratch;
+        const nir_def *value = store ? op->src[0].ssa : &op->def;
+        if (value->bit_size != 32u ||
+            value->num_components != 1u ||
+            (store && nir_intrinsic_write_mask(op) != 1u) ||
+            (nir_intrinsic_has_access(op) && nir_intrinsic_access(op) != 0)) {
+            return false;
+        }
+        nir_def *offset = op->src[store ? 1 : 0].ssa;
+        if (nir_def *relative = operandWithImmediate(offset, nir_op_iadd, 0u)) {
+            offset = relative;
+        }
+        nir_def *index = operandWithImmediate(offset, nir_op_ishl, 2u);
+        if (!index) {
+            return false;
+        }
+        // All word stores use one loop cursor and all reads use its preceding slot.
+        nir_def *cursor = store ? index : operandWithImmediate(index, nir_op_iadd, UINT32_MAX);
+        if (!cursor || !nir_def_is_phi(cursor) || (depth && cursor != depth)) {
+            return false;
+        }
+        depth = cursor;
+        pushed |= store;
+        popped |= !store;
+    }
+    return pushed && popped && nir_get_loop_from_first_loop_block(nir_def_instr(depth)->block);
+}
+
 // Lower bounded dynamic per-thread scratch in compute shaders with zero shared memory usage
 // into bank-conflict-free stride-32 warp-interleaved SMEM; fail-closed to SLM otherwise.
 bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
                                      const struct nv_device_info &dev,
                                      const NVAirReflection &refl,
                                      const NVAirCompileOptions *opts,
-                                     uint16_t *out_smem_scratch_per_thread) {
+                                     uint16_t *out_smem_scratch_per_thread,
+                                     bool split_stack,
+                                     uint32_t *stack_accesses) {
     if (out_smem_scratch_per_thread) {
         *out_smem_scratch_per_thread = 0u;
     }
@@ -874,7 +927,7 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
         }
     }
 
-    const uint32_t frame_bytes = (nir->scratch_size + 3u) & ~3u;
+    uint32_t frame_bytes = (nir->scratch_size + 3u) & ~3u;
     const uint32_t max_tg_mem = std::min<uint32_t>(65280u, static_cast<uint32_t>(dev.max_smem_per_wg_kB) * 1024u);
     const uint32_t fixed_wg_threads = !nir->info.workgroup_size_variable
                                           ? (static_cast<uint32_t>(nir->info.workgroup_size[0]) *
@@ -930,6 +983,24 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
     }
     if (ops.empty()) {
         return false;
+    }
+
+    const uint32_t private_bytes = frame_bytes;
+    nir_variable *upper = nullptr;
+    if (impl->structured &&
+        stack_accesses &&
+        frame_bytes >= 64u &&
+        frame_bytes <= 128u &&
+        frame_bytes % 8u == 0u &&
+        usesPrivateWordStack(ops)) {
+        *stack_accesses = static_cast<uint32_t>(ops.size());
+    }
+    if (split_stack) {
+        if (!stack_accesses || !*stack_accesses) {
+            return false;
+        }
+        frame_bytes /= 2u;
+        upper = nir_local_variable_create(impl, glsl_array_type(glsl_uint_type(), frame_bytes / 4u, 0), nullptr);
     }
 
     nir_builder b = nir_builder_create(impl);
@@ -1000,6 +1071,32 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
         const uint32_t base_cval = base_is_const ? static_cast<uint32_t>(nir_src_as_uint(off_src)) : 0u;
         nir_def *raw_off = off_src.ssa;
         nir_def *base_off = (!base_is_const && raw_off->bit_size != 32u) ? nir_u2u32(&b, raw_off) : raw_off;
+        if (upper) {
+            nir_def *off = nir_umin(&b, base_off, nir_imm_int(&b, private_bytes - 4u));
+            nir_def *is_upper = nir_uge(&b, off, nir_imm_int(&b, frame_bytes));
+            nir_if *region = nir_push_if(&b, is_upper);
+            nir_def *reg_idx = nir_ushr_imm(&b, nir_iadd_imm(&b, off, -static_cast<int>(frame_bytes)), 2);
+            nir_def *reg_value = nullptr;
+            if (is_store) {
+                nir_store_array_var(&b, upper, reg_idx, intrin->src[0].ssa, 1u);
+            } else {
+                reg_value = nir_load_array_var(&b, upper, reg_idx);
+            }
+            nir_push_else(&b, region);
+            nir_def *addr = nir_iadd(&b, thread_base, nir_ishl_imm(&b, off, 5));
+            nir_def *shared_value = nullptr;
+            if (is_store) {
+                emit_store_shared_scalar(intrin->src[0].ssa, addr, 4u);
+            } else {
+                shared_value = emit_load_shared_scalar(32u, addr, 4u);
+            }
+            nir_pop_if(&b, region);
+            if (!is_store) {
+                nir_def_rewrite_uses(&intrin->def, nir_if_phi(&b, reg_value, shared_value));
+            }
+            nir_instr_remove(&intrin->instr);
+            continue;
+        }
         if (is_store) {
             nir_def *val = intrin->src[0].ssa;
             const unsigned bits = val->bit_size;
@@ -1048,6 +1145,16 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
         }
     }
 
+    if (upper) {
+        nir_progress(true, impl, nir_metadata_none);
+        struct set *upper_only = _mesa_pointer_set_create(nullptr);
+        _mesa_set_add(upper_only, upper);
+        nir_lower_indirect_var_derefs_to_if_else_trees(nir, upper_only);
+        _mesa_set_destroy(upper_only, nullptr);
+        nir_lower_vars_to_ssa(nir);
+        nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+        nir_opt_dce(nir);
+    }
     nir->scratch_size = 0u;
     if (!nir->info.workgroup_size_variable) {
         nir->info.shared_size = ((fixed_wg_threads + 31u) & ~31u) * frame_bytes;

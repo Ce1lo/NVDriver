@@ -28,6 +28,9 @@ extern "C" {
 #define NVAIR_API __attribute__((visibility("default")))
 #endif
 
+#define NV_TEXTURE_HANDLE_SWAP_STORE_RB (1u << 31)
+#define NV_TEXTURE_HANDLE_TIC_MASK 0x000fffffu
+
 #define NV_ROOT_CBUF_INDEX 0u
 #define NV_ROOT_CBUF_BUFFERS_OFFSET 0x000u
 #define NV_ROOT_CBUF_MAX_BUFFERS 31u
@@ -491,6 +494,12 @@ NVAIR_API NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
                                               bool is_metallib,
                                               const NVAirCompileOptions *options,
                                               uint8_t out_key[32]);
+NVAIR_API NVAirStatus nvair_compute_compatible_archive_key(NVAirCompiler *compiler,
+                                                           const void *payload,
+                                                           size_t payload_size,
+                                                           bool is_metallib,
+                                                           const NVAirCompileOptions *options,
+                                                           uint8_t out_key[32]);
 
 NVAIR_API NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
                                              const uint8_t key[32],
