@@ -231,7 +231,7 @@ void NVDisplayFramebuffer::populateModesFromNvkmsOrConsole() {
                                                   : NVKMS_KAPI_EDID_BUFFER_SIZE;
                                 memcpy(_edidData, dyn->edid.buffer, _edidLength);
                             }
-                            NVRM_LOG("head[%u]: display=0x%x edid=%uB vrr=%u max=%ux%u",
+                            NVRM_DBG("head[%u]: display=0x%x edid=%uB vrr=%u max=%ux%u",
                                      _headIndex,
                                      _displayHandle,
                                      _edidLength,

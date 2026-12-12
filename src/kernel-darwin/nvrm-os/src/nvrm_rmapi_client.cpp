@@ -77,6 +77,7 @@ static inline void RusdCopyFunction(void *pDst, const void *pSrc, NvLength size)
 }
 
 struct NVRMVASpaceHandle {
+    volatile SInt32 refCount;
     NvHandle hVASpace;
     NvHandle hVirtMem;
     uint64_t vaBase;
@@ -101,6 +102,7 @@ struct NVRMMemoryHandle {
 };
 
 struct NVRMChannelHandle {
+    NVRMVASpaceHandle *vaspace;
     NVRMOpenAdapter *adapter;
     NvHandle hTsg;
     NvHandle hChannel;
@@ -145,6 +147,7 @@ static NV_STATUS rmAllocObj(
     NvHandle hRoot, NvHandle hParent, NvHandle hObject, NvV32 hClass, void *params, NvU32 paramsSize) {
     nvidia_kernel_rmapi_ops_t ops {};
     ops.op = NV04_ALLOC;
+    ops.params.alloc.status = NV_ERR_GENERIC;
     ops.params.alloc.hRoot = hRoot;
     ops.params.alloc.hObjectParent = hParent;
     ops.params.alloc.hObjectNew = hObject;
@@ -159,6 +162,7 @@ static NV_STATUS rmAllocMem64(
     NvHandle hRoot, NvHandle hParent, NvHandle hMemory, NvV32 hClass, NvU32 flags, void **outAddr, NvU64 *inOutLimit) {
     nvidia_kernel_rmapi_ops_t ops {};
     ops.op = NV01_ALLOC_MEMORY;
+    ops.params.allocMemory64.status = NV_ERR_GENERIC;
     ops.params.allocMemory64.hRoot = hRoot;
     ops.params.allocMemory64.hObjectParent = hParent;
     ops.params.allocMemory64.hObjectNew = hMemory;
@@ -182,6 +186,7 @@ static NV_STATUS rmAllocCtxDma(
     NvHandle hClient, NvHandle hDma, NvV32 hClass, NvU32 flags, NvHandle hMemory, NvU64 offset, NvU64 limit) {
     nvidia_kernel_rmapi_ops_t ops {};
     ops.op = NV04_ALLOC_CONTEXT_DMA;
+    ops.params.allocContextDma2.status = NV_ERR_GENERIC;
     ops.params.allocContextDma2.hObjectParent = hClient;
     ops.params.allocContextDma2.hObjectNew = hDma;
     ops.params.allocContextDma2.hClass = hClass;
@@ -196,6 +201,7 @@ static NV_STATUS rmAllocCtxDma(
 static NV_STATUS rmControl(NvHandle hClient, NvHandle hObject, NvV32 cmd, void *params, NvU32 paramsSize) {
     nvidia_kernel_rmapi_ops_t ops {};
     ops.op = NV04_CONTROL;
+    ops.params.control.status = NV_ERR_GENERIC;
     ops.params.control.hClient = hClient;
     ops.params.control.hObject = hObject;
     ops.params.control.cmd = cmd;
@@ -206,11 +212,15 @@ static NV_STATUS rmControl(NvHandle hClient, NvHandle hObject, NvV32 cmd, void *
 }
 
 static NV_STATUS rmFreeObj(NvHandle hRoot, NvHandle hParent, NvHandle hObject) {
-    if (hRoot == 0 || hObject == 0) {
+    if (hObject == 0) {
         return NV_OK;
+    }
+    if (hRoot == 0) {
+        return NV_ERR_INVALID_ARGUMENT;
     }
     nvidia_kernel_rmapi_ops_t ops {};
     ops.op = NV01_FREE;
+    ops.params.free.status = NV_ERR_GENERIC;
     ops.params.free.hRoot = hRoot;
     ops.params.free.hObjectParent = hParent;
     ops.params.free.hObjectOld = hObject;
@@ -222,6 +232,7 @@ static NV_STATUS rmMapMem(
     NvHandle hClient, NvHandle hDevice, NvHandle hMemory, NvU64 offset, NvU64 length, void **outAddr, NvU32 flags) {
     nvidia_kernel_rmapi_ops_t ops {};
     ops.op = NV04_MAP_MEMORY;
+    ops.params.mapMemory.status = NV_ERR_GENERIC;
     ops.params.mapMemory.hClient = hClient;
     ops.params.mapMemory.hDevice = hDevice;
     ops.params.mapMemory.hMemory = hMemory;
@@ -259,6 +270,7 @@ static NV_STATUS rmMapMemDma(NvHandle hClient,
                              NvU64 *inOutDmaOffset) {
     nvidia_kernel_rmapi_ops_t ops {};
     ops.op = NV04_MAP_MEMORY_DMA;
+    ops.params.mapMemoryDma.status = NV_ERR_GENERIC;
     ops.params.mapMemoryDma.hClient = hClient;
     ops.params.mapMemoryDma.hDevice = hDevice;
     ops.params.mapMemoryDma.hDma = hDma;
@@ -274,10 +286,10 @@ static NV_STATUS rmMapMemDma(NvHandle hClient,
     return ops.params.mapMemoryDma.status;
 }
 
-static void rmUnmapMemDma(
+static NV_STATUS rmUnmapMemDma(
     NvHandle hClient, NvHandle hDevice, NvHandle hDma, NvHandle hMemory, NvU32 flags, NvU64 dmaOffset) {
     if (hClient == 0 || hDma == 0 || hMemory == 0 || dmaOffset == 0) {
-        return;
+        return NV_ERR_INVALID_ARGUMENT;
     }
     nvidia_kernel_rmapi_ops_t ops {};
     ops.op = NV04_UNMAP_MEMORY_DMA;
@@ -287,7 +299,9 @@ static void rmUnmapMemDma(
     ops.params.unmapMemoryDma.hMemory = hMemory;
     ops.params.unmapMemoryDma.flags = flags;
     ops.params.unmapMemoryDma.dmaOffset = dmaOffset;
+    ops.params.unmapMemoryDma.status = NV_ERR_GENERIC;
     rm_kernel_rmapi_op(nullptr, &ops);
+    return ops.params.unmapMemoryDma.status;
 }
 
 static constexpr uint64_t kLiveTelemetryCoalesceNs = 100ULL * 1000ULL * 1000ULL;
@@ -300,6 +314,27 @@ static uint64_t monotonicNowNs() {
     return ns;
 }
 
+#ifdef DEBUG
+bool rmGetBar1Usage(NVRMOpenAdapter *adapter, uint64_t *reserved, uint64_t *total, uint64_t *available) {
+    if (!adapter || !adapter->rmTelemetryLock || !reserved || !total || !available) {
+        return false;
+    }
+    NVScopedLock guard(adapter->rmTelemetryLock);
+    *reserved = __atomic_load_n(&adapter->bar1WcAllocatedBytes, __ATOMIC_ACQUIRE);
+    auto *rusd = static_cast<NV00DE_SHARED_DATA *>(__atomic_load_n(&adapter->rmRusdMap, __ATOMIC_ACQUIRE));
+    RUSD_BAR1_MEMORY_INFO stats {};
+    if (!rusd ||
+        !RUSD_READ_DATA(rusd, bar1MemoryInfo, &stats) ||
+        !stats.bar1Size ||
+        stats.bar1AvailSize > stats.bar1Size) {
+        return false;
+    }
+    *total = static_cast<uint64_t>(stats.bar1Size) << 10;
+    *available = static_cast<uint64_t>(stats.bar1AvailSize) << 10;
+    return true;
+}
+#endif
+
 static void readRusdNonPolling(NV00DE_SHARED_DATA *rusd, NVRMGpuTelemetry *outTelemetry) {
     if (rusd == nullptr || outTelemetry == nullptr) {
         return;
@@ -309,6 +344,62 @@ static void readRusdNonPolling(NV00DE_SHARED_DATA *rusd, NVRMGpuTelemetry *outTe
         outTelemetry->totalVramBytes = rusdPma.totalPmaMemory;
         outTelemetry->freeVramBytes = rusdPma.freePmaMemory;
         outTelemetry->validMask |= NVRM_TELEMETRY_VALID_VRAM;
+    }
+}
+
+static void readRusdClockPower(NV00DE_SHARED_DATA *rusd, NVRMGpuTelemetry *outTelemetry) {
+    if (rusd == nullptr || outTelemetry == nullptr) {
+        return;
+    }
+    if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_CLOCKS) == 0) {
+        RUSD_CLK_PUBLIC_DOMAIN_INFOS clkInfos {};
+        if (RUSD_READ_DATA(rusd, clkPublicDomainInfos, &clkInfos)) {
+            const RUSD_CLK_PUBLIC_DOMAIN_INFO &gfx = clkInfos.info[RUSD_CLK_PUBLIC_DOMAIN_GRAPHICS];
+            const RUSD_CLK_PUBLIC_DOMAIN_INFO &sm = clkInfos.info[RUSD_CLK_PUBLIC_DOMAIN_SM];
+            const RUSD_CLK_PUBLIC_DOMAIN_INFO &mem = clkInfos.info[RUSD_CLK_PUBLIC_DOMAIN_MEMORY];
+            uint32_t gpcKHz = (gfx.actualClkKHz != 0U) ? gfx.actualClkKHz : (gfx.targetClkMHz * 1000U);
+            if (gpcKHz == 0U) {
+                gpcKHz = (sm.actualClkKHz != 0U) ? sm.actualClkKHz : (sm.targetClkMHz * 1000U);
+            }
+            const uint32_t dramKHz = (mem.actualClkKHz != 0U) ? mem.actualClkKHz : (mem.targetClkMHz * 1000U);
+            if (gpcKHz != 0U) {
+                outTelemetry->gpcClkKHz = gpcKHz;
+                outTelemetry->validMask |= NVRM_TELEMETRY_VALID_CLOCKS;
+            }
+            if (dramKHz != 0U) {
+                outTelemetry->dramClkKHz = dramKHz;
+                outTelemetry->validMask |= NVRM_TELEMETRY_VALID_CLOCKS;
+            }
+        }
+    }
+    if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_POWER) == 0) {
+        uint32_t pwrMw = 0U;
+        RUSD_AVG_POWER_USAGE avgPwr {};
+        if (RUSD_READ_DATA(rusd, avgPowerUsage, &avgPwr) && avgPwr.info.averageGpuPower != 0U) {
+            pwrMw = avgPwr.info.averageGpuPower;
+        }
+        if (pwrMw == 0U) {
+            RUSD_INST_POWER_USAGE instPwr {};
+            if (RUSD_READ_DATA(rusd, instPowerUsage, &instPwr) && instPwr.info.instGpuPower != 0U) {
+                pwrMw = instPwr.info.instGpuPower;
+            }
+        }
+        if (pwrMw == 0U) {
+            RUSD_POWER_POLICY_STATUS polPwr {};
+            if (RUSD_READ_DATA(rusd, powerPolicyStatus, &polPwr) && polPwr.info.tgpmW != 0U) {
+                pwrMw = polPwr.info.tgpmW;
+            }
+        }
+        uint32_t limMw = 0U;
+        RUSD_POWER_LIMITS pwrLim {};
+        if (RUSD_READ_DATA(rusd, powerLimitGpu, &pwrLim)) {
+            limMw = (pwrLim.info.enforcedmW != 0U) ? pwrLim.info.enforcedmW : pwrLim.info.requestedmW;
+        }
+        if (pwrMw != 0U || limMw != 0U) {
+            outTelemetry->avgPowerMilliW = pwrMw;
+            outTelemetry->powerLimitMilliW = limMw;
+            outTelemetry->validMask |= NVRM_TELEMETRY_VALID_POWER;
+        }
     }
 }
 
@@ -357,7 +448,7 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
     const NvHandle hClient = adapter->rmClient;
     const NvHandle hSubDevice = adapter->rmSubDevice;
 
-    // Query live P-state, clocks, temperature, and utilization strictly on demand without toggling RUSD polling.
+    // Query live P-state, clocks, temperature, power, and utilization strictly on demand.
     {
         NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS ps {};
         if (rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE, &ps, sizeof(ps)) == NV_OK) {
@@ -451,6 +542,32 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
                 }
             }
             IOFree(util, sizeof(NV2080_CTRL_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2_PARAMS));
+        }
+    }
+
+    // Pulse RUSD strictly on demand for missing clock/power domains, then immediately clear back to 0 so idle stays
+    // poll-free.
+    if (adapter->rmRusd != 0 && rusd != nullptr && !adapter->rusdPollUnsupported) {
+        uint64_t wantMask = 0ULL;
+        if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_CLOCKS) == 0) {
+            wantMask |= NV00DE_RUSD_POLL_CLOCK;
+        }
+        if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_POWER) == 0) {
+            wantMask |= NV00DE_RUSD_POLL_POWER;
+        }
+        if (wantMask != 0ULL) {
+            NV00DE_CTRL_REQUEST_DATA_POLL_PARAMS pollOn {};
+            pollOn.polledDataMask = wantMask;
+            const NV_STATUS pollSt =
+                rmControl(hClient, adapter->rmRusd, NV00DE_CTRL_CMD_REQUEST_DATA_POLL, &pollOn, sizeof(pollOn));
+            if (pollSt == NV_ERR_NOT_SUPPORTED) {
+                adapter->rusdPollUnsupported = true;
+            } else if (pollSt == NV_OK) {
+                readRusdClockPower(rusd, outTelemetry);
+                NV00DE_CTRL_REQUEST_DATA_POLL_PARAMS pollOff {};
+                pollOff.polledDataMask = 0ULL;
+                (void)rmControl(hClient, adapter->rmRusd, NV00DE_CTRL_CMD_REQUEST_DATA_POLL, &pollOff, sizeof(pollOff));
+            }
         }
     }
 
@@ -575,6 +692,32 @@ NvHandle rmAllocHandle(NVRMOpenAdapter *adapter) {
     // Dynamic handles cycle over 0xCB000000..0xFEFFFFFF without colliding with permanent handles.
     static constexpr uint32_t kDynamicHandleSpan = 0x34000000U;
     return static_cast<NvHandle>(0xCB000000U + (val % kDynamicHandleSpan));
+}
+
+static uint64_t bar1WriteCombineBudget(uint64_t pciBytes, bool limitsKnown, uint64_t rmBytes, uint64_t heapBytes) {
+    if (pciBytes < (128ULL << 20)) {
+        return 0;
+    }
+    uint64_t budget = pciBytes >= (1ULL << 30)     ? pciBytes / 4
+                      : pciBytes >= (256ULL << 20) ? (48ULL << 20)
+                                                   : (16ULL << 20);
+    if (!limitsKnown) {
+        return budget < (512ULL << 20) ? budget : (512ULL << 20);
+    }
+    const uint64_t accessible = rmBytes < heapBytes ? rmBytes : heapBytes;
+    if (budget > accessible / 4) {
+        budget = accessible / 4;
+    }
+    return budget < (8ULL << 30) ? budget : (8ULL << 30);
+}
+
+static bool coversBar1Mapping(uint64_t base, uint64_t length, uint64_t address, uint64_t size) {
+    return base != 0 &&
+           length <= UINT64_MAX - base &&
+           address >= base &&
+           size != 0 &&
+           size <= length &&
+           address - base <= length - size;
 }
 
 bool rmClientInit(NVRMOpenAdapter *adapter) {
@@ -818,6 +961,9 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     }
 
     // Query actual VRAM size from GSP-RM rather than relying on BAR1 window size.
+    bool limitsKnown = false;
+    uint64_t rmBar1Bytes = 0;
+    uint64_t heapBytes = 0;
     auto *fbInfo =
         static_cast<NV2080_CTRL_FB_GET_INFO_V2_PARAMS *>(IOMallocZero(sizeof(NV2080_CTRL_FB_GET_INFO_V2_PARAMS)));
     if (fbInfo != nullptr) {
@@ -827,22 +973,26 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
             fbInfo->fbInfoList[0].data > 0) {
             adapter->info.vramSizeBytes = static_cast<uint64_t>(fbInfo->fbInfoList[0].data) * 1024ULL;
         }
+        fbInfo->fbInfoListSize = 2;
+        fbInfo->fbInfoList[0].index = NV2080_CTRL_FB_INFO_INDEX_BAR1_SIZE;
+        fbInfo->fbInfoList[0].data = 0;
+        // RM can leave the legacy mappable RAM size at zero even with a valid BAR1 VA range and local heap.
+        fbInfo->fbInfoList[1].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE;
+        if (rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_FB_GET_INFO_V2, fbInfo, sizeof(*fbInfo)) == NV_OK) {
+            limitsKnown = true;
+            rmBar1Bytes = static_cast<uint64_t>(fbInfo->fbInfoList[0].data) << 10;
+            heapBytes = static_cast<uint64_t>(fbInfo->fbInfoList[1].data) << 10;
+        }
         IOFree(fbInfo, sizeof(NV2080_CTRL_FB_GET_INFO_V2_PARAMS));
     }
 
-    // Reserve BAR1 headroom for display scanout and RM/USERD mappings; auto-scale on ReBAR systems.
-    const uint64_t bar1Len = adapter->info.bar1Length;
-    if (bar1Len >= (1ULL << 30)) {
-        const uint64_t quarter = bar1Len / 4ULL;
-        const uint64_t maxRebarBudget = 512ULL << 20;
-        adapter->info.bar1WcBudgetBytes = (quarter < maxRebarBudget) ? quarter : maxRebarBudget;
-    } else if (bar1Len >= (256ULL << 20)) {
-        adapter->info.bar1WcBudgetBytes = 48ULL << 20;
-    } else if (bar1Len >= (128ULL << 20)) {
-        adapter->info.bar1WcBudgetBytes = 16ULL << 20;
-    } else {
-        adapter->info.bar1WcBudgetBytes = 0ULL;
-    }
+    adapter->info.bar1WcBudgetBytes =
+        bar1WriteCombineBudget(adapter->info.bar1Length, limitsKnown, rmBar1Bytes, heapBytes);
+    NVRM_DBG("BAR1 limits: valid=%u PCI=%llu KiB RM=%llu KiB heap=%llu KiB",
+             limitsKnown ? 1U : 0U,
+             adapter->info.bar1Length >> 10,
+             rmBar1Bytes >> 10,
+             heapBytes >> 10);
     __atomic_store_n(&adapter->bar1WcAllocatedBytes, 0ULL, __ATOMIC_RELEASE);
 
     // Probe hardware lossless compression backing store (CBC) via GSP-RM across Turing through Blackwell.
@@ -1031,8 +1181,9 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     adapter->rmLiveTelemetryNs = 0;
     adapter->pmumonClkUnsupported = false;
     adapter->gpumonUtilUnsupported = false;
+    adapter->rusdPollUnsupported = false;
     __atomic_store_n(&adapter->rmClientReady, true, __ATOMIC_RELEASE);
-    NVRM_LOG("RMAPI client ready (client=0x%x dev=%u gpfifo=0x%04X usermode=%p vram=%llu MiB bar1Wc=%llu MiB cbc=%u "
+    NVRM_DBG("RMAPI client ready (client=0x%x dev=%u gpfifo=0x%04X usermode=%p vram=%llu MiB bar1Wc=%llu MiB cbc=%u "
              "copyEngines=%u)",
              adapter->rmClient,
              adapter->rmDeviceInstance,
@@ -1164,6 +1315,7 @@ IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSi
         return kIOReturnNoResources;
     }
 
+    vas->refCount = 1;
     vas->hVASpace = hVASpace;
     vas->hVirtMem = hVirt;
     vas->vaBase = vasParams.vaBase;
@@ -1172,8 +1324,14 @@ IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSi
     return kIOReturnSuccess;
 }
 
+void rmVaspaceRetain(NVRMVASpaceHandle *vaspace) {
+    if (vaspace) {
+        OSIncrementAtomic(&vaspace->refCount);
+    }
+}
+
 void rmVaspaceFree(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace) {
-    if (adapter == nullptr || vaspace == nullptr) {
+    if (!adapter || !vaspace || OSDecrementAtomic(&vaspace->refCount) != 1) {
         return;
     }
     if (adapter->rmClientReady) {
@@ -1423,13 +1581,9 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                 const NV_STATUS mapSt =
                     rmMapMem(adapter->rmClient, adapter->rmDevice, hMem, 0, memParams.size, &bar1BusPtr, bar1MapFlags);
                 const uint64_t bar1Phys = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bar1BusPtr));
-                const uint64_t bar1Start = adapter->info.bar1PhysAddr;
-                const uint64_t bar1End = bar1Start + adapter->info.bar1Length;
-                const bool validBar1 = (mapSt == NV_OK &&
-                                        bar1Phys != 0 &&
-                                        bar1Start != 0 &&
-                                        bar1Phys >= bar1Start &&
-                                        memParams.size <= bar1End - bar1Phys);
+                const bool validBar1 =
+                    mapSt == NV_OK &&
+                    coversBar1Mapping(adapter->info.bar1PhysAddr, adapter->info.bar1Length, bar1Phys, memParams.size);
                 if (!validBar1) {
                     if (mapSt == NV_OK && bar1BusPtr != nullptr) {
                         rmUnmapMem(adapter->rmClient, adapter->rmDevice, hMem, bar1BusPtr, bar1MapFlags);
@@ -1736,8 +1890,10 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         return kIOReturnNotReady;
     }
 
-    const NvHandle hDma =
-        (vaspace != nullptr && vaspace->hVirtMem != 0) ? vaspace->hVirtMem : adapter->rmDefaultVirtMem;
+    const NvHandle hDma = vaspace ? vaspace->hVirtMem : adapter->rmDefaultVirtMem;
+    if (!hDma || (vaspace && !vaspace->hVASpace)) {
+        return kIOReturnNotReady;
+    }
     const uint64_t mapLen = (sizeBytes != 0) ? sizeBytes : memory->sizeBytes;
 
     NvU32 dmaFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
@@ -1791,16 +1947,19 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
     return kIOReturnSuccess;
 }
 
-void rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter,
-                        NVRMVASpaceHandle *vaspace,
-                        NVRMMemoryHandle *memory,
-                        uint64_t gpuVa) {
+IOReturn rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter,
+                            NVRMVASpaceHandle *vaspace,
+                            NVRMMemoryHandle *memory,
+                            uint64_t gpuVa) {
     if (adapter == nullptr || memory == nullptr || gpuVa == 0 || !adapter->rmClientReady || !memory->rmOwned) {
-        return;
+        return kIOReturnBadArgument;
     }
-    const NvHandle hDma =
-        (vaspace != nullptr && vaspace->hVirtMem != 0) ? vaspace->hVirtMem : adapter->rmDefaultVirtMem;
-    rmUnmapMemDma(adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, 0, gpuVa);
+    const NvHandle hDma = vaspace ? vaspace->hVirtMem : adapter->rmDefaultVirtMem;
+    if (vaspace && !vaspace->hVASpace) {
+        return kIOReturnIOError;
+    }
+    const NV_STATUS status = rmUnmapMemDma(adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, 0, gpuVa);
+    return status == NV_OK ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 static NvU32 selectCopyEngine(NVRMOpenAdapter *adapter, bool preferAsync) {
@@ -2071,6 +2230,10 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
         return kIOReturnNotReady;
     }
 
+    if (params->vaspace ? (!params->vaspace->hVirtMem || !params->vaspace->hVASpace) : !adapter->rmDefaultVirtMem) {
+        return kIOReturnNotReady;
+    }
+
     const uint32_t entries =
         (params->gpfifoEntries >= 64U && (params->gpfifoEntries & (params->gpfifoEntries - 1U)) == 0)
             ? params->gpfifoEntries
@@ -2083,15 +2246,15 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
         return kIOReturnNoMemory;
     }
     ch->adapter = adapter;
+    ch->vaspace = params->vaspace;
+    rmVaspaceRetain(ch->vaspace);
     ch->gpfifoEntries = entries;
     ch->clsGpfifo = adapter->info.classes.clsGpfifo;
 
     const NvHandle hClient = adapter->rmClient;
     const NvHandle hDevice = adapter->rmDevice;
     const NvHandle hVaspace = (params->vaspace != nullptr) ? params->vaspace->hVASpace : 0;
-    const NvHandle hVirtCtx = (params->vaspace != nullptr && params->vaspace->hVirtMem != 0)
-                                  ? params->vaspace->hVirtMem
-                                  : adapter->rmDefaultVirtMem;
+    const NvHandle hVirtCtx = params->vaspace ? params->vaspace->hVirtMem : adapter->rmDefaultVirtMem;
     ch->hVirtCtx = hVirtCtx;
     ch->hVaspace = hVaspace;
     ch->engineType = params->engineType;
@@ -2313,6 +2476,7 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
             rmFreeObj(hClient, hDevice, ch->hErrorMem);
         }
     }
+    rmVaspaceFree(ch->adapter, ch->vaspace);
     IOFree(ch, sizeof(NVRMChannelHandle));
 }
 
@@ -2369,6 +2533,41 @@ IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_
     const NvHandle hDevice = adapter->rmDevice;
 
     if (ch->hChannel != 0) {
+#ifdef DEBUG
+        uint32_t rcErrCode = 0;
+        if (rmChannelGetError(adapter, ch, &rcErrCode) && rcErrCode == 31U) {
+            auto *faultInfo = static_cast<NV906F_CTRL_GET_MMU_FAULT_INFO_PARAMS *>(
+                IOMallocZero(sizeof(NV906F_CTRL_GET_MMU_FAULT_INFO_PARAMS)));
+            if (faultInfo != nullptr) {
+                const NV_STATUS fiSt =
+                    rmControl(hClient, ch->hChannel, NV906F_CTRL_CMD_GET_MMU_FAULT_INFO, faultInfo, sizeof(*faultInfo));
+                if (fiSt == NV_OK) {
+                    faultInfo->faultString[NV906F_CTRL_MMU_FAULT_STRING_LEN - 1] = '\0';
+                    const uint64_t faultAddr =
+                        (static_cast<uint64_t>(faultInfo->addrHi) << 32) | static_cast<uint64_t>(faultInfo->addrLo);
+                    NVRM_LOG("rmChannelReset: Xid 31 MMU fault ch=0x%x eng=%u addr=0x%llx type=%u (%s) csVA=0x%llx "
+                             "psVA=0x%llx vsVA=0x%llx",
+                             ch->hChannel,
+                             ch->nvEngine,
+                             static_cast<unsigned long long>(faultAddr),
+                             faultInfo->faultType,
+                             faultInfo->faultString,
+                             static_cast<unsigned long long>(
+                                 faultInfo->shaderProgramVA[NV906F_CTRL_MMU_FAULT_SHADER_TYPE_COMPUTE]),
+                             static_cast<unsigned long long>(
+                                 faultInfo->shaderProgramVA[NV906F_CTRL_MMU_FAULT_SHADER_TYPE_PIXEL]),
+                             static_cast<unsigned long long>(
+                                 faultInfo->shaderProgramVA[NV906F_CTRL_MMU_FAULT_SHADER_TYPE_VERTEX]));
+                } else {
+                    NVRM_LOG("rmChannelReset: Xid 31 GET_MMU_FAULT_INFO failed (0x%x) ch=0x%x eng=%u",
+                             fiSt,
+                             ch->hChannel,
+                             ch->nvEngine);
+                }
+                IOFree(faultInfo, sizeof(*faultInfo));
+            }
+        }
+#endif
         NV906F_CTRL_CMD_RESET_CHANNEL_PARAMS resetParams {};
         resetParams.engineID = ch->nvEngine;
         resetParams.subdeviceInstance = adapter->rmSubDeviceInstance;

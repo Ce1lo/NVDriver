@@ -200,7 +200,11 @@ void NV_API_CALL os_free_mem(void *address) {
     }
     auto *hdr = static_cast<NVRMAllocHeader *>(address) - 1;
     if (hdr->magic != kNVRMAllocMagic) {
+#ifdef DEBUG
         NVRM_LOG("os_free_mem: corrupted magic at %p", address);
+#else
+        NVRM_LOG("os_free_mem: corrupted magic");
+#endif
         return;
     }
     const uint64_t total = hdr->totalSize;

@@ -24,6 +24,7 @@ class NVDisplayMachine;
 class NVChannel;
 class NVBlockFence;
 class NVSysMemory;
+class NVMappingSnapshot;
 class NVVidMemory;
 class NVAccelerator;
 class IOSurfaceSharedEvent;
@@ -122,6 +123,9 @@ private:
     IOBufferMemoryDescriptor *_statusPageMem = nullptr;
     NVSharedStatusPage *_statusPage = nullptr;
     IOLock *_statusLock = nullptr;
+    IOLock *_mappingLock = nullptr;
+    thread_t _acceleratorLockOwner = THREAD_NULL;
+    unsigned _externalMapOperations = 0;
     NVEventMachine *_eventMachine = nullptr;
     IOLock *_stampAllocLock = nullptr;
     uint64_t _stampBitmap[2] {};
@@ -145,17 +149,16 @@ private:
     static constexpr uint32_t kPagingRetireBatch = 4U;
     static constexpr uint32_t kPagingMaxStagedOps = 32U;
     static constexpr uint32_t kPagingStageRingBytes = 4U << 20;
-    static constexpr uint32_t kPagingStageMaxOpBytes = 256U << 10;
+    static constexpr uint32_t kPagingStageMaxOpBytes = 512U << 10;
     static constexpr uint32_t kPagingStageAlign = 256U;
-    static constexpr uint64_t kSysPagingMaxEntryBytes = 64ULL << 20;
-    static constexpr uint32_t kSysPagingMaxEntries = 64U;
-    static constexpr uint64_t kSysPagingMaxTotalBytes = 256ULL << 20;
+    static constexpr uint64_t kSysPagingMaxEntryBytes = 256ULL << 20;
+    static constexpr uint32_t kSysPagingMaxEntries = 128U;
+    static constexpr uint64_t kSysPagingMaxTotalBytes = 512ULL << 20;
     static constexpr uint32_t kSysPagingEvictBatch = 4U;
     static constexpr uint32_t kMaxVramSlabs = 128U;
     static constexpr uint64_t kVramSlabBytes = 2ULL << 20;
     static constexpr uint64_t kVramSubAllocPageBytes = 4096ULL;
     static constexpr uint32_t kVramSlabPages = 512U;
-    static constexpr uint64_t kVramSubAllocMaxBytes = 256ULL << 10;
     static constexpr uint32_t kWarmEmptyVramSlabs = 2U;
     struct NVVramSlab {
         NVRMMemoryHandle *rmMem;
@@ -180,10 +183,10 @@ private:
         uint64_t gpuVa;
         uint64_t baseByteOff;
         IOAccelMemory *accelMem;
-        bool ownsRmMem;
-        bool preparedAccelMem;
+        uint64_t pagingTag;
         bool cachedPagingVa;
         bool cachedSysPin;
+        bool trimCache;
     };
     struct NVPagingRetireOp {
         bool active;
@@ -196,21 +199,25 @@ private:
     uint64_t _pagingRetireHead = 0;
     uint64_t _pagingRetireTail = 0;
     uint64_t _pagingRetireNextSeq = 0;
+    uint64_t _lastPagingTag = 0;
     IOLock *_sysPagingCacheLock = nullptr;
     NVSysMemory *_sysPagingCacheHead = nullptr;
     NVSysMemory *_sysPagingCacheTail = nullptr;
     uint32_t _sysPagingCacheCount = 0;
     uint64_t _sysPagingCacheBytes = 0;
+#ifdef DEBUG
+    uint64_t _sysPagingCacheHits = 0;
+    uint64_t _sysPagingPromotionsRetained = 0;
+#endif
     bool _sysPagingCacheEnabled = false;
     volatile uint64_t _vramAllocatedBytes = 0;
     volatile uint32_t _totalChannelWaiters = 0;
     IOLock *_pmLock = nullptr;
     bool _pmQuiesced = false;
 
-    // One-time PTIMER<->mach_absolute_time calibration updated at start() and systemDidWake().
     uint64_t _ptimerCalibHostNs = 0;
     uint64_t _ptimerCalibGpuNs = 0;
-    bool _ptimerCalibValid = false;
+    bool _ptimerSuspended = false;
 
     struct NVHwEventSemSlot {
         uint64_t traceId;
@@ -228,7 +235,10 @@ private:
     NVVramSlab *_vramSlabs = nullptr;
 
     void applyAcceleratorProperties();
-    void calibratePtimer();
+    void updateDisplayProperties();
+    void setPtimerActive(bool active);
+    void calibratePtimerLocked();
+    void publishPtimerLocked(uint64_t hostNs, uint64_t gpuNs);
     bool mapStampMemoryToGpu();
     void unmapStampMemoryFromGpu();
     bool initTsPoolMemory();
@@ -297,6 +307,7 @@ private:
                            uint64_t mapStartOff,
                            uint64_t mapBytes,
                            NVPagingSlot *outSlot);
+    bool finishPagingCopy(NVPagingSlot &first, NVPagingSlot &second, bool submitted);
     void releasePagingSlot(NVPagingSlot &slot);
     __attribute__((noinline)) void forEachActiveChannel(void (*fn)(NVChannel *));
     __attribute__((noinline)) void drainStampChannelRegistry();
@@ -335,8 +346,7 @@ public:
     void recordChannelReset(int stampIndex);
     void writeTelemetryStats(OSDictionary *dict);
     void scheduleRcRecovery();
-    bool isPtimerCalibrated() const { return __atomic_load_n(&_ptimerCalibValid, __ATOMIC_ACQUIRE); }
-    uint64_t gpuPtimerNsToHostTicks(uint64_t gpuNs) const;
+    bool gpuPtimerRangeToHostTicks(uint64_t startNs, uint64_t endNs, uint64_t &startTicks, uint64_t &endTicks);
     IOAccelFenceMachine *getFenceMachine() const;
     uint32_t getHwEventSemOffset(int slot) const;
     int allocOrLookupHwEventSem(uint64_t traceId, uint64_t completedVal, bool createIfMissing);
@@ -348,6 +358,8 @@ public:
     bool canAdmitVramAllocation(uint64_t bytes) const;
     void accountVramAlloc(uint64_t bytes);
     void accountVramFree(uint64_t bytes);
+    static constexpr uint64_t kVramSubAllocMaxBytes = 512ULL << 10;
+
     bool allocVramSubAlloc(uint64_t sizeBytes,
                            NVRMMemoryHandle **outRmMem,
                            NVRMMemoryDesc *outDesc,
@@ -395,12 +407,23 @@ public:
                                  const IOAccelEvent *waitEv,
                                  IOAccelEvent *outStampEv,
                                  NVRMMemoryHandle *linearVidRm = nullptr);
-    void drainPagingForRmMemory(NVRMMemoryHandle *rmMem);
+    uint64_t allocatePagingTag() { return __atomic_add_fetch(&_lastPagingTag, 1ULL, __ATOMIC_RELAXED); }
+    void drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem);
+    void drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { drainPagingForTag(0, rmMem); }
     void drainPagingForAccelMem(IOAccelMemory *mem);
     void drainAllPagingOps();
     void evictSysPagingCacheEntry(NVSysMemory *sysMem, bool closeCache);
+    void finishSysPagingPromotion(NVSysMemory *sysMem, IOAccelSysMemory *shadow);
     void reopenSysPagingCacheEntry(NVSysMemory *sysMem);
 
+    virtual void acceleratorDidLock(const char *caller, int line) APPLE_KEXT_OVERRIDE;
+    virtual void acceleratorWillUnlock(const char *caller, int line) APPLE_KEXT_OVERRIDE;
+    bool beginExternalMapOperation();
+    void endExternalMapOperation();
+    bool redirectIdleMappings(IOAccelMemory *source,
+                              IOAccelMemory *destination,
+                              bool publish,
+                              NVMappingSnapshot &snapshot);
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void free() APPLE_KEXT_OVERRIDE;

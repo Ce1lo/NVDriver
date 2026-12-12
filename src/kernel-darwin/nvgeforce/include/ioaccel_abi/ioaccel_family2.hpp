@@ -861,6 +861,7 @@ public:
     virtual void _RESERVEDIOAccelMemoryMap5();
     virtual bool redirect(IOAccelMemory *);
 
+    unsigned int getPrepareCount() const;
     bool commit_pte();
     void release_pte();
 

@@ -178,7 +178,6 @@ void NVBlockFence::getHostTime(unsigned long long *outStart, unsigned long long 
 
     if (_hasTimestamps &&
         _accel != nullptr &&
-        _accel->isPtimerCalibrated() &&
         _startChannel != nullptr &&
         _endChannel != nullptr &&
         _startSlot >= 0 &&
@@ -189,9 +188,9 @@ void NVBlockFence::getHostTime(unsigned long long *outStart, unsigned long long 
         const uint64_t endNs = _endChannel->readTimestampEndNs(_endSlot, _endTag);
         static constexpr uint64_t kMaxReasonableSpanNs = 60ULL * 1000000000ULL;
         if (startNs != 0 && endNs >= startNs && (endNs - startNs) <= kMaxReasonableSpanNs) {
-            const uint64_t startTicks = _accel->gpuPtimerNsToHostTicks(startNs);
-            const uint64_t endTicks = _accel->gpuPtimerNsToHostTicks(endNs);
-            if (startTicks != 0 && endTicks >= startTicks) {
+            uint64_t startTicks = 0;
+            uint64_t endTicks = 0;
+            if (_accel->gpuPtimerRangeToHostTicks(startNs, endNs, startTicks, endTicks)) {
                 if (outStart != nullptr)
                     *outStart = startTicks;
                 if (outEnd != nullptr)
@@ -238,6 +237,7 @@ static constexpr uint32_t kCopyMethodSetSrcBlockSize = 0x0728U;
 static constexpr uint32_t kCopyMethodSrcOriginX = 0x0744U;
 static constexpr uint32_t kCopyMethodDstOriginX = 0x074CU;
 
+static constexpr uint32_t kLaunchDmaPipelined = 0x1U;
 static constexpr uint32_t kLaunchDmaNonPipelined = 0x2U;
 static constexpr uint32_t kLaunchDmaFlushEnable = (1U << 2);
 static constexpr uint32_t kLaunchDmaSrcPitch = (1U << 7);
@@ -362,6 +362,39 @@ void NVChannel::shutdown() {
         return;
     }
     if (_accel != nullptr && _stampIndex >= 0) {
+        // Drain in-flight work and retire allocated stamps before destroying the HW channel.
+        if (_ringLock != nullptr) {
+            IOLockLock(_ringLock);
+            const uint32_t startGen = _resetGeneration;
+            IOReturn drainRc = kIOReturnSuccess;
+            if (_hasSubmittedStamp && hasPendingStamp()) {
+                drainRc = waitForLastStampLocked(true);
+            }
+            if (drainRc != kIOReturnSuccess &&
+                _resetGeneration == startGen &&
+                _rmChannel != nullptr &&
+                _accel->getRmAdapter() != nullptr) {
+                uint32_t hwGpGet = 0;
+                (void)nvrm_kpi_channel_reset(_accel->getRmAdapter(), _rmChannel, 0U, &hwGpGet);
+                ++_resetGeneration;
+            }
+            uint32_t targetStamp = _lastSubmittedStamp;
+            bool hasTarget = _hasSubmittedStamp;
+            if (NVEventMachine *em = _accel->getEventMachine()) {
+                uint32_t lastWritten = 0;
+                if (em->getLastWrittenStamp(_stampIndex, &lastWritten)) {
+                    if (!hasTarget || static_cast<int32_t>(lastWritten - targetStamp) > 0) {
+                        targetStamp = lastWritten;
+                        hasTarget = true;
+                    }
+                }
+                if (hasTarget) {
+                    em->advanceStampSlotToAtLeast(_stampIndex, targetStamp);
+                }
+            }
+            IOLockUnlock(_ringLock);
+            _accel->signalStampsUpdated();
+        }
         _accel->unblockHwEventSemsForFaultedChannel(_stampIndex);
         _accel->unregisterChannelForStamp(_stampIndex, this);
     }
@@ -1518,13 +1551,11 @@ IOReturn NVChannel::emitPagingZero(uint64_t dstGpuVa,
         pb[n++] = static_cast<uint32_t>(head);
         pb[n++] = static_cast<uint32_t>(head);
         pb[n++] = 1U;
+        const uint32_t headXfer =
+            (rem == head) ? (kLaunchDmaNonPipelined | kLaunchDmaFlushEnable) : kLaunchDmaPipelined;
         pb[n++] = makeImmdMethodHeader(kCopySubch,
                                        kCopyMethodLaunchDma,
-                                       kLaunchDmaNonPipelined |
-                                           kLaunchDmaFlushEnable |
-                                           kLaunchDmaSrcPitch |
-                                           kLaunchDmaDstPitch |
-                                           kLaunchDmaRemapEnable);
+                                       headXfer | kLaunchDmaSrcPitch | kLaunchDmaDstPitch | kLaunchDmaRemapEnable);
         va += head;
         rem -= head;
     }
@@ -1552,6 +1583,8 @@ IOReturn NVChannel::emitPagingZero(uint64_t dstGpuVa,
                 h = 1;
             }
             const uint64_t bytes = w * h * 4ULL;
+            const uint32_t chunkXfer =
+                (rem == bytes) ? (kLaunchDmaNonPipelined | kLaunchDmaFlushEnable) : kLaunchDmaPipelined;
             pb[n++] = makeIncMethodHeader(kCopySubch, kCopyMethodOffsetOutUpper, 2);
             pb[n++] = static_cast<uint32_t>(va >> 32);
             pb[n++] = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
@@ -1560,8 +1593,7 @@ IOReturn NVChannel::emitPagingZero(uint64_t dstGpuVa,
             pb[n++] = static_cast<uint32_t>(h);
             pb[n++] = makeImmdMethodHeader(kCopySubch,
                                            kCopyMethodLaunchDma,
-                                           kLaunchDmaNonPipelined |
-                                               kLaunchDmaFlushEnable |
+                                           chunkXfer |
                                                kLaunchDmaSrcPitch |
                                                kLaunchDmaDstPitch |
                                                kLaunchDmaRemapEnable |
@@ -1720,6 +1752,13 @@ IOReturn NVChannel::emitPagingZeroRanges(uint64_t dstBaseVa,
     pb[n++] = kMaxDim * 4U;
     pb[n++] = kMaxDim * 4U;
 
+    uint32_t lastValidZeroRange = rangeCount;
+    for (uint32_t r = rangeCount; r > 0; --r) {
+        if (ranges[r - 1].length >= 4ULL) {
+            lastValidZeroRange = r - 1;
+            break;
+        }
+    }
     for (uint32_t r = 0; r < rangeCount; ++r) {
         uint64_t va = dstBaseVa + ranges[r].offset;
         uint64_t rem = ranges[r].length;
@@ -1737,6 +1776,8 @@ IOReturn NVChannel::emitPagingZeroRanges(uint64_t dstBaseVa,
                 h = 1;
             }
             const uint64_t bytes = w * h * 4ULL;
+            const bool isFinal = (r == lastValidZeroRange && (rem - bytes) < 4ULL);
+            const uint32_t xferFlags = isFinal ? (kLaunchDmaNonPipelined | kLaunchDmaFlushEnable) : kLaunchDmaPipelined;
             pb[n++] = makeIncMethodHeader(kCopySubch, kCopyMethodOffsetOutUpper, 2);
             pb[n++] = static_cast<uint32_t>(va >> 32);
             pb[n++] = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
@@ -1745,8 +1786,7 @@ IOReturn NVChannel::emitPagingZeroRanges(uint64_t dstBaseVa,
             pb[n++] = static_cast<uint32_t>(h);
             pb[n++] = makeImmdMethodHeader(kCopySubch,
                                            kCopyMethodLaunchDma,
-                                           kLaunchDmaNonPipelined |
-                                               kLaunchDmaFlushEnable |
+                                           xferFlags |
                                                kLaunchDmaSrcPitch |
                                                kLaunchDmaDstPitch |
                                                kLaunchDmaRemapEnable |
@@ -1891,6 +1931,13 @@ IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
         emitHostMemOp(pb, n, 0U, kMemOpDOpL2SysmemInvalidate);
     }
 
+    uint32_t lastNonEmptyRange = rangeCount;
+    for (uint32_t r = rangeCount; r > 0; --r) {
+        if (ranges[r - 1].length > 0) {
+            lastNonEmptyRange = r - 1;
+            break;
+        }
+    }
     for (uint32_t r = 0; r < rangeCount; ++r) {
         uint64_t rem = ranges[r].length;
         if (rem == 0) {
@@ -1905,6 +1952,9 @@ IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
                     ? static_cast<uint32_t>((rem / kLineBytes > kMaxLines) ? kMaxLines : (rem / kLineBytes))
                     : 1U;
             const uint64_t chunk = static_cast<uint64_t>(lineLen) * static_cast<uint64_t>(lineCnt);
+            const bool isFinalLaunch = (r == lastNonEmptyRange && rem == chunk);
+            const uint32_t xferFlags =
+                isFinalLaunch ? (kLaunchDmaNonPipelined | kLaunchDmaFlushEnable) : kLaunchDmaPipelined;
 
             pb[n++] = makeIncMethodHeader(kCopySubch, kCopyMethodOffsetInUpper, 8);
             pb[n++] = static_cast<uint32_t>(src >> 32);
@@ -1915,13 +1965,10 @@ IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
             pb[n++] = lineLen;
             pb[n++] = lineLen;
             pb[n++] = lineCnt;
-            pb[n++] = makeImmdMethodHeader(kCopySubch,
-                                           kCopyMethodLaunchDma,
-                                           kLaunchDmaNonPipelined |
-                                               kLaunchDmaFlushEnable |
-                                               kLaunchDmaSrcPitch |
-                                               kLaunchDmaDstPitch |
-                                               ((lineCnt > 1U) ? kLaunchDmaMultiLine : 0U));
+            pb[n++] = makeImmdMethodHeader(
+                kCopySubch,
+                kCopyMethodLaunchDma,
+                xferFlags | kLaunchDmaSrcPitch | kLaunchDmaDstPitch | ((lineCnt > 1U) ? kLaunchDmaMultiLine : 0U));
 
             src += chunk;
             dst += chunk;
@@ -2067,6 +2114,14 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
             }
         }
 
+        uint32_t lastValidBlit = batchCount;
+        for (uint32_t b = batchCount; b > 0; --b) {
+            const NVPagingTexBlitDesc &d = blits[idx + b - 1];
+            if (d.lineBytes > 0 && d.heightEl > 0) {
+                lastValidBlit = b - 1;
+                break;
+            }
+        }
         for (uint32_t b = 0; b < batchCount; ++b) {
             const NVPagingTexBlitDesc &d = blits[idx + b];
             if (d.lineBytes == 0 || d.heightEl == 0) {
@@ -2112,10 +2167,11 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
             }
 
             const uint32_t layoutBits = toTiled ? kLaunchDmaSrcPitch : kLaunchDmaDstPitch;
+            const bool isFinalBlit = (isLast && b == lastValidBlit);
+            const uint32_t xferFlags =
+                isFinalBlit ? (kLaunchDmaNonPipelined | kLaunchDmaFlushEnable) : kLaunchDmaPipelined;
             pb[n++] =
-                makeImmdMethodHeader(kCopySubch,
-                                     kCopyMethodLaunchDma,
-                                     kLaunchDmaNonPipelined | kLaunchDmaFlushEnable | kLaunchDmaMultiLine | layoutBits);
+                makeImmdMethodHeader(kCopySubch, kCopyMethodLaunchDma, xferFlags | kLaunchDmaMultiLine | layoutBits);
         }
 
         bool trackOwnStamp = false;
@@ -2279,6 +2335,40 @@ void NVChannel::setPriority(uint32_t priorityLevel) {
     }
 }
 
+void NVChannel::abortUnsentStamp(uint32_t stampValue) {
+    if (_accel == nullptr || _stampIndex < 0 || _ringLock == nullptr) {
+        return;
+    }
+    bool needRestart = false;
+    IOLockLock(_ringLock);
+    const uint32_t startGen = _resetGeneration;
+    if (_hasSubmittedStamp && hasPendingStamp()) {
+        const IOReturn drainRc = waitForLastStampLocked(true);
+        if (drainRc != kIOReturnSuccess && _resetGeneration == startGen) {
+            needRestart = true;
+        }
+    }
+    if (!needRestart) {
+        if (!_hasSubmittedStamp || static_cast<int32_t>(stampValue - _lastSubmittedStamp) > 0) {
+            _lastSubmittedStamp = stampValue;
+            _hasSubmittedStamp = true;
+        }
+        if (NVEventMachine *em = _accel->getEventMachine()) {
+            em->advanceStampSlotToAtLeast(_stampIndex, stampValue);
+        }
+    }
+    IOLockUnlock(_ringLock);
+
+    if (needRestart) {
+        restart();
+        if (NVEventMachine *em = _accel->getEventMachine()) {
+            em->advanceStampSlotToAtLeast(_stampIndex, stampValue);
+        }
+    }
+    _accel->signalStampsUpdated();
+    wakeWaiters();
+}
+
 void NVChannel::restart() {
     if (_ringLock == nullptr) {
         return;
@@ -2303,15 +2393,23 @@ void NVChannel::restart() {
     __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
     ++_resetGeneration;
 
-    // Advance the channel's stamp slot to the last submitted value so blocked waiters unwind cleanly.
-    if (_accel != nullptr && _stampIndex >= 0 && _hasSubmittedStamp) {
-        const uint32_t off = _accel->getStampOffset(_stampIndex);
-        auto *base = static_cast<volatile uint8_t *>(_accel->getStampCpuPtr());
-        if (base != nullptr && off != UINT32_MAX) {
-            auto *slot = reinterpret_cast<volatile uint32_t *>(base + off);
-            if (static_cast<int32_t>(_lastSubmittedStamp - *slot) > 0) {
-                *slot = _lastSubmittedStamp;
-                __asm__ __volatile__("sfence" ::: "memory");
+    // Advance the channel's stamp slot to cover all submitted and written stamps so waiters unwind cleanly.
+    if (_accel != nullptr && _stampIndex >= 0) {
+        uint32_t targetStamp = _lastSubmittedStamp;
+        bool hasTarget = _hasSubmittedStamp;
+        NVEventMachine *em = _accel->getEventMachine();
+        if (em != nullptr) {
+            uint32_t lastWritten = 0;
+            if (em->getLastWrittenStamp(_stampIndex, &lastWritten)) {
+                if (!hasTarget || static_cast<int32_t>(lastWritten - targetStamp) > 0) {
+                    targetStamp = lastWritten;
+                    hasTarget = true;
+                }
+            }
+            if (hasTarget) {
+                _lastSubmittedStamp = targetStamp;
+                _hasSubmittedStamp = true;
+                em->advanceStampSlotToAtLeast(_stampIndex, targetStamp);
             }
         }
     }
@@ -2598,6 +2696,9 @@ void NVCommandQueue::flushPendingHwWaitsIfNeeded() {
         _lastQueueStampVal = stampRec.value;
     }
     if (rc != kIOReturnSuccess) {
+        if (stampRec.stampIndex >= 0) {
+            ch->abortUnsentStamp(stampRec.value);
+        }
         NVGFX_LOG("NVCommandQueue: hardware event wait submission failed (0x%x)", rc);
         setSubmissionError(1U);
     }
@@ -2628,6 +2729,9 @@ void NVCommandQueue::flushCoalescedBatch() {
                 _lastQueueStampVal = stampRec.value;
             }
             if (stampRc != kIOReturnSuccess) {
+                if (stampRec.stampIndex >= 0) {
+                    ch->abortUnsentStamp(stampRec.value);
+                }
                 NVGFX_LOG("NVCommandQueue: coalesced stamp submission failed (0x%x)", stampRc);
                 setSubmissionError(1U);
             }
@@ -2737,6 +2841,8 @@ void NVCommandQueue::processKernelCommand(const IOAccelKernelCommand *cmdStart, 
                         _lastQueueStampIdx = stampRec.stampIndex;
                         _lastQueueStampVal = stampRec.value;
                     }
+                } else if (stampRec.stampIndex >= 0) {
+                    sigCh->abortUnsentStamp(stampRec.value);
                 }
             }
             ev->release();
@@ -3060,6 +3166,9 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                     _lastQueueStampVal = stampRec.value;
                 }
                 if (stampRc != kIOReturnSuccess) {
+                    if (stampRec.stampIndex >= 0) {
+                        activeCh->abortUnsentStamp(stampRec.value);
+                    }
                     NVGFX_LOG("NVCommandQueue: hardware stamp submission failed (0x%x)", stampRc);
                     setSubmissionError(1U);
                 }
@@ -3230,6 +3339,7 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
                                 nullptr, &stampRec, _segNeedSysmemWrite, endTsSlot, endTsTag);
                             commitSubmittedHwWaits(stRc == kIOReturnSuccess ? activeCh : nullptr);
                             if (stRc != kIOReturnSuccess) {
+                                activeCh->abortUnsentStamp(stampRec.value);
                                 setSubmissionError(static_cast<unsigned int>(stRc));
                                 return;
                             }

@@ -202,6 +202,7 @@ struct NVRMOpenAdapter {
     bool rmClientReady;
     bool pmumonClkUnsupported;
     bool gpumonUtilUnsupported;
+    bool rusdPollUnsupported;
     bool suspended;
     uint32_t copyEngines[kNVRMMaxCopyEngines];
     NVRMCopyEngineCaps copyEngineCaps[kNVRMMaxCopyEngines];
@@ -300,7 +301,10 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
                           uint64_t sizeBytes,
                           uint32_t flags,
                           uint64_t *outGpuVa);
-void rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, NVRMMemoryHandle *memory, uint64_t gpuVa);
+IOReturn rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter,
+                            NVRMVASpaceHandle *vaspace,
+                            NVRMMemoryHandle *memory,
+                            uint64_t gpuVa);
 
 IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
                         const NVRMChannelCreateParams *params,
@@ -312,6 +316,10 @@ IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, ui
 IOReturn rmChannelSetPriority(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t priorityLevel);
 bool rmChannelGetError(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t *outErrorCode);
 IOReturn rmReadPtimer(NVRMOpenAdapter *adapter, uint64_t *outGpuNs);
+#ifdef DEBUG
+bool rmGetBar1Usage(NVRMOpenAdapter *adapter, uint64_t *reserved, uint64_t *total, uint64_t *available);
+#endif
+
 IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry, bool allowRpcFallback = false);
 IOReturn suspendAdapter(NVRMOpenAdapter *adapter);
 IOReturn resumeAdapter(NVRMOpenAdapter *adapter);

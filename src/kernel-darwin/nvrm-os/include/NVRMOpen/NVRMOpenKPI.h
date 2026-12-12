@@ -222,6 +222,11 @@ NVRM_EXPORT void nvrm_kpi_unmap_gpu_va(NVRMOpenAdapter *adapter,
                                        NVRMMemoryHandle *memory,
                                        uint64_t gpuVa);
 
+NVRM_EXPORT IOReturn nvrm_kpi_unmap_gpu_va_checked(NVRMOpenAdapter *adapter,
+                                                   NVRMVASpaceHandle *vaspace,
+                                                   NVRMMemoryHandle *memory,
+                                                   uint64_t gpuVa);
+
 NVRM_EXPORT IOReturn nvrm_kpi_channel_alloc(NVRMOpenAdapter *adapter,
                                             const NVRMChannelCreateParams *params,
                                             NVRMChannelHandle **outChannel,
@@ -274,6 +279,13 @@ typedef struct NVRMGpuTelemetry {
 NVRM_EXPORT void nvrm_kpi_get_power_source(NVRMOpenAdapter *adapter, bool *outAcPlugged, bool *outBatteryPresent);
 
 NVRM_EXPORT IOReturn nvrm_kpi_get_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry);
+
+#ifdef DEBUG
+NVRM_EXPORT bool nvrm_kpi_get_bar1_usage(NVRMOpenAdapter *adapter,
+                                         uint64_t *reserved,
+                                         uint64_t *total,
+                                         uint64_t *available);
+#endif
 
 NVRM_EXPORT IOReturn nvrm_kpi_get_live_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry);
 

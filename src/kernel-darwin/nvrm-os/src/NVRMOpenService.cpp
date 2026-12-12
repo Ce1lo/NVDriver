@@ -847,12 +847,25 @@ bool NVRMOpen::start(IOService *provider) {
 
     publishGpuRegistryProperties();
 
-    // Signal IOAccelerator matching (NVGeForce) and re-trigger IOPCIDevice matching.
-    _pciDevice->setProperty("LoadAccelerator", kOSBooleanTrue);
-    _pciDevice->registerService();
+    // With registered framebuffers IOAccelerator needs a VRAM descriptor to reenable clients after a mode change.
+    bool canMatch = _fbCount == 0;
+    for (uint32_t i = 0; i < _fbCount && !canMatch; ++i) {
+        IODeviceMemory *range = _framebuffers[i]->getVRAMRange();
+        if (range) {
+            canMatch = range->getLength() != 0;
+            range->release();
+        }
+    }
+    if (canMatch) {
+        _pciDevice->setProperty("LoadAccelerator", kOSBooleanTrue);
+        _pciDevice->registerService();
+    } else {
+        _pciDevice->removeProperty("LoadAccelerator");
+        NVRM_LOG("No framebuffer VRAM descriptor available, withholding accelerator matching");
+    }
 
     registerService();
-    NVRM_LOG("Started %s at PCI %02x:%02x.%x (BAR0=0x%llx, BAR1=0x%llx [%llu MiB], GSP-RM=%u)",
+    NVRM_DBG("Started %s at PCI %02x:%02x.%x (BAR0=0x%llx, BAR1=0x%llx [%llu MiB], GSP-RM=%u)",
              _adapter->info.chipName,
              bus,
              dev,
@@ -1358,7 +1371,7 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
         _adapter->nvkmsKapiTable.declareEventInterest(_adapter->nvkmsKapiDevice, mask);
     }
 
-    NVRM_LOG("Display bringup: hwHeads=%u, framebuffers=%u, connectedMask=0x%x",
+    NVRM_DBG("Display bringup: hwHeads=%u, framebuffers=%u, connectedMask=0x%x",
              hwHeadCount,
              _fbCount,
              _adapter->info.displayConnectedMask);

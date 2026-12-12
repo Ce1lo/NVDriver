@@ -305,6 +305,7 @@ public:
                                    const vendevtBarrierRec *barrier,
                                    const vendevtCommandRec *stamp);
     void wakeWaiters();
+    void abortUnsentStamp(uint32_t stampValue);
     void recoverIfFaulted();
     void quiesceForSleep();
     void resumeFromSleep();

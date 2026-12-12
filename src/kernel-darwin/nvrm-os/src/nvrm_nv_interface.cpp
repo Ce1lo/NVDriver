@@ -281,7 +281,7 @@ static NVRMFirmwareBlob *loadFirmwareFromDisk(const char *resourceName, bool *ou
         errno_t openErr = 0;
         NVRMFirmwareBlob *blob = loadFirmwareFromPath(fullPath, resourceName, &openErr);
         if (blob != nullptr) {
-            NVRM_LOG("Loaded firmware %s (%u bytes) from %s", resourceName, blob->size, fullPath);
+            NVRM_DBG("Loaded firmware %s (%u bytes) from %s", resourceName, blob->size, fullPath);
             return blob;
         }
         if (openErr == ENOENT && outBundleDirFound != nullptr && !*outBundleDirFound) {
@@ -371,7 +371,7 @@ NVRMFirmwareBlob *requestKextFirmware(const char *resourceName) {
 
     releaseFirmwareRequestCtx(ctx);
     if (resultBlob != nullptr) {
-        NVRM_LOG("Loaded firmware %s (%u bytes) from kext resources", resourceName, resultBlob->size);
+        NVRM_DBG("Loaded firmware %s (%u bytes) from kext resources", resourceName, resultBlob->size);
         return resultBlob;
     }
     if (completed) {

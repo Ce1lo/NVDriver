@@ -18,16 +18,25 @@ class NVEventMachine : public IOAccelEventMachineFast2 {
     typedef IOAccelEventMachineFast2 super;
 
 private:
+    static constexpr uint32_t kMaxTrackedStamps = 128U;
     NVAccelerator *_accel = nullptr;
+    uint32_t _lastWrittenStamp[kMaxTrackedStamps] {};
+    uint8_t _hasWrittenStamp[kMaxTrackedStamps] {};
+    uint64_t _waiterMask[2] {};
 
 public:
     static NVEventMachine *withAccelerator(NVAccelerator *accel);
 
     void onHardwareInterrupt(uint32_t engineMask);
+    void signalWaitingStamps();
+    bool getLastWrittenStamp(int stampIndex, uint32_t *outValue) const;
+    void advanceStampSlotToAtLeast(int stampIndex, uint32_t targetStamp);
 
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual bool init(IOGraphicsAccelerator2 *accel, unsigned int timeoutMs, int numStamps) APPLE_KEXT_OVERRIDE;
     virtual IOAccelChannel2 *eventTimeout(int stampIndex) APPLE_KEXT_OVERRIDE;
+    virtual void enableStampInterrupt(int stampIndex) APPLE_KEXT_OVERRIDE;
+    virtual void disableStampInterrupt(int stampIndex) APPLE_KEXT_OVERRIDE;
     virtual void writeStamp(int stampIndex, vendevtCommandRec *cmdRec, unsigned int value) APPLE_KEXT_OVERRIDE;
     virtual void prepareBarrier(vendevtBarrierRec *barrierRec) APPLE_KEXT_OVERRIDE;
     virtual bool completeBarrier(vendevtBarrierRec *barrierRec) APPLE_KEXT_OVERRIDE;
