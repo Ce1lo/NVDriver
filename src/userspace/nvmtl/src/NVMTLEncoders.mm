@@ -3724,6 +3724,42 @@ struct NVMTLDispatchBox {
     uint16_t threads[3];
 };
 
+static void combineThreadgroups(MTLSize &groups,
+                                MTLSize &threads,
+                                MTLSize grid,
+                                const NVAirShaderResult *res,
+                                uint32_t tpcs,
+                                NSUInteger maxThreads) {
+    // Keep a full wave of work available even after combining adjacent one-warp groups.
+    if (!res ||
+        !res->reflection.can_pair_threadgroups ||
+        res->smem_size ||
+        res->smem_scratch_per_thread ||
+        grid.width < threads.width ||
+        grid.height < threads.height ||
+        groups.width > UINT32_MAX ||
+        groups.height > UINT32_MAX ||
+        groups.width * groups.height < 2ull * tpcs * res->max_warps_per_sm) {
+        return;
+    }
+    // Keep each warp's tile intact. Only combine along an axis with no partial group.
+    for (unsigned factor : {2u, 3u}) {
+        if (factor > res->max_warps_per_sm || 32u * factor > maxThreads || 32u * factor > res->local_size[0]) {
+            return;
+        }
+        if (threads.height == 1u && grid.width % (factor * threads.width) == 0u) {
+            groups.width /= factor;
+            threads.width *= factor;
+            return;
+        }
+        if (grid.height % (factor * threads.height) == 0u) {
+            groups.height /= factor;
+            threads.height *= factor;
+            return;
+        }
+    }
+}
+
 // Each axis contributes either one run or a run of full groups and one short group.
 static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t grid[3]) {
     unsigned count = 1;
@@ -4031,6 +4067,14 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
         return;
     }
 
+    if (threadsPerGroup.width * threadsPerGroup.height == 32u && threadsPerGroup.depth == 1u) {
+        combineThreadgroups(groups,
+                            threadsPerGroup,
+                            gridThreads,
+                            _pipeline.airResult,
+                            _nvDevice.hwInfo->tpc_count,
+                            _pipeline.maxTotalThreadsPerThreadgroup);
+    }
     const NSUInteger totalTgThreads = threadsPerGroup.width * threadsPerGroup.height * threadsPerGroup.depth;
     if (totalTgThreads == 0u || totalTgThreads > 1024u) {
         return;

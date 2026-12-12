@@ -377,6 +377,54 @@ mesa_shader_stage to_mesa_stage(NVAirStage st) {
     }
 }
 
+static bool can_pair_threadgroups(nir_shader *nir) {
+    if (nir->info.stage != MESA_SHADER_COMPUTE ||
+        !nir->info.workgroup_size_variable ||
+        nir->info.workgroup_size[0] < 64u ||
+        nir->info.shared_size != 0u) {
+        return false;
+    }
+    // Check before lowering global IDs into group and lane operations. Reject all other group observations.
+    bool global_id = false;
+    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+        nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex && nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr))) {
+                return false;
+            }
+            if (instr->type != nir_instr_type_intrinsic) {
+                continue;
+            }
+            const auto *intrin = nir_instr_as_intrinsic(instr);
+            switch (intrin->intrinsic) {
+            case nir_intrinsic_load_global_invocation_id:
+                global_id = true;
+                break;
+            case nir_intrinsic_ldc_nv:
+                break;
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_store_deref: {
+                const auto *deref = nir_src_as_deref(intrin->src[0]);
+                if (!deref || deref->modes != nir_var_function_temp) {
+                    return false;
+                }
+                [[fallthrough]];
+            }
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_load_global_constant:
+            case nir_intrinsic_store_global:
+                if (nir_intrinsic_access(intrin) & (ACCESS_COHERENT | ACCESS_VOLATILE)) {
+                    return false;
+                }
+                break;
+            default:
+                return false;
+            }
+        }
+    }
+    return global_id;
+}
+
 NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                  const uint8_t *bc,
                                  size_t bc_size,
@@ -509,6 +557,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         *out_result = &alloc_error_result(st != NVAIR_OK ? st : NVAIR_ERR_UNSUPPORTED_IR, compiler->dev.sm, err)->pub;
         return st != NVAIR_OK ? st : NVAIR_ERR_UNSUPPORTED_IR;
     }
+
+    refl.can_pair_threadgroups = can_pair_threadgroups(nir);
 
     struct CompilePolicy {
         bool allow_partial_scratch_promote;

@@ -30,8 +30,9 @@
 namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
-static constexpr uint32_t kCacheFormatVersion = 37u;
-static constexpr uint32_t kDiskCacheVersion = 39u;
+static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
+static constexpr uint32_t kCacheFormatVersion = 42u;
+static constexpr uint32_t kDiskCacheVersion = 44u;
 
 struct Sha256Ctx {
     uint32_t state[8];
@@ -278,6 +279,10 @@ static void unpack_disk_header(const DiskHeader &hdr, CacheRecord &out_rec) {
     std::memcpy(out_rec.sph, hdr.sph, sizeof(out_rec.sph));
     std::memcpy(out_rec.gs_sph, hdr.gs_sph, sizeof(out_rec.gs_sph));
     out_rec.reflection = hdr.reflection;
+    // Older records stored padding where the dispatch proof now lives.
+    if (hdr.version == kLegacyCacheFormatVersion) {
+        out_rec.reflection.can_pair_threadgroups = 0;
+    }
 }
 
 void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec) {
@@ -365,7 +370,7 @@ void compute_compile_cache_key(uint8_t sm,
                                uint32_t archive_version) {
     Sha256Ctx ctx;
     sha256_init(ctx);
-    const uint32_t revision = archive_version == 1u ? kCacheFormatVersion : (archive_version == 2u ? 40u : 41u);
+    const uint32_t revision = archive_version == 1u ? kLegacyCacheFormatVersion : (archive_version == 2u ? 40u : 41u);
     sha256_update(ctx, &revision, sizeof(revision));
     sha256_update(ctx, &sm, sizeof(sm));
     sha256_update(ctx, &chipset, sizeof(chipset));
@@ -462,7 +467,7 @@ bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord
         return false;
     }
     const bool legacy =
-        hdr.version == kCacheFormatVersion &&
+        hdr.version == kLegacyCacheFormatVersion &&
         (hdr.stage != NVAIR_STAGE_COMPUTE || hdr.smem_scratch_per_thread < 64u || hdr.smem_scratch_per_thread > 128u);
     if (hdr.magic != kCacheMagic || (hdr.version != kDiskCacheVersion && !legacy)) {
         return false;
@@ -586,7 +591,7 @@ bool cache_deserialize_record(
     const auto *src = static_cast<const uint8_t *>(data);
     DiskHeader hdr {};
     std::memcpy(&hdr, src, sizeof(hdr));
-    if (hdr.magic != kCacheMagic || hdr.version != kCacheFormatVersion) {
+    if (hdr.magic != kCacheMagic || (hdr.version != kCacheFormatVersion && hdr.version != kLegacyCacheFormatVersion)) {
         return false;
     }
     if (expected_key && std::memcmp(hdr.key, expected_key, 32) != 0) {

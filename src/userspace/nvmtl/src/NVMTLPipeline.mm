@@ -2572,6 +2572,14 @@ static void buildComputeBindingSummary(const NVAirShaderResult *res, NVMTLComput
     }
 }
 
+static void applyThreadgroupRequirements(NVAirShaderResult *result, MTLComputePipelineDescriptor *desc) {
+    if (@available(macOS 26.0, *)) {
+        if (desc.requiredThreadsPerThreadgroup.width != 0u) {
+            result->reflection.can_pair_threadgroups = 0;
+        }
+    }
+}
+
 // A name-only pipeline has no AIR from which to rebuild its edge shader.
 static void nonuniformArchiveKey(const uint8_t primary[32], uint8_t key[32]) { nvair_sha256(primary, 32u, key); }
 
@@ -2907,6 +2915,7 @@ struct NVMTLComputeVariant {
     if (!_airResult) {
         return nil;
     }
+    applyThreadgroupRequirements(_airResult, desc);
     if (![self finalizeComputeResultWithDevice:device reqMaxThreads:reqMaxThreads]) {
         return nil;
     }
@@ -3318,6 +3327,7 @@ static std::string keyToHexString(const uint8_t key[32]) {
     if (!res) {
         return NO;
     }
+    applyThreadgroupRequirements(res, descriptor);
     BOOL ok = YES;
     if (!res->reflection.has_fixed_workgroup_size) {
         uint8_t edgeKey[32] {};

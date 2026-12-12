@@ -310,6 +310,7 @@ typedef struct NVAirReflection {
     uint32_t num_inline_samplers;
     uint16_t workgroup_size[3];
     bool has_fixed_workgroup_size;
+    uint8_t can_pair_threadgroups;
     uint16_t max_vertices;
     uint16_t max_primitives;
     bool uses_discard;
