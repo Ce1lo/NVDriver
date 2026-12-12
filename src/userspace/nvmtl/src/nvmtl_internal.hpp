@@ -209,8 +209,9 @@ struct NVMTLSlmAllocation {
 @property(nonatomic, readonly) uint64_t liveChannelResetGeneration;
 @property(nonatomic, readonly) BOOL disableTensorCores;
 @property(nonatomic, readonly) BOOL hasUncachedWcSysmem;
-@property(nonatomic, readonly) uint64_t bar1Length;
 @property(nonatomic, readonly) uint64_t bar1WcRingCap;
+- (BOOL)reserveBar1Bytes:(uint64_t)bytes forApplication:(BOOL)app;
+- (void)releaseBar1Bytes:(uint64_t)bytes forApplication:(BOOL)app;
 @property(nonatomic, readonly) BOOL compressionSupported;
 @property(nonatomic, readonly) BOOL descUsesBar1;
 @property(nonatomic, readonly) uint32_t linearClampTscSlot;
@@ -260,14 +261,10 @@ struct NVMTLSlmAllocation {
 - (NSArray<NVMTLBuffer *> *)shaderSlabsSnapshot NS_RETURNS_RETAINED;
 
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED;
-- (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes
-                                           outRecycled:(nullable BOOL *)outRecycled NS_RETURNS_RETAINED;
 - (void)recycleTransientSlab:(nullable NVMTLBuffer *)slab;
 - (void)recycleTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs;
 - (void)commandBufferDidCommit;
 - (void)commandBufferDidComplete;
-- (NVMTLGpuSlabAlloc)allocTransientGpuBytes:(size_t)size align:(size_t)align;
-- (nullable NVMTLBuffer *)backingPoolBuffer;
 - (nullable NVMTLBuffer *)descVramBuffer;
 - (nullable NVMTLBuffer *)descShadowBuffer;
 - (NVMTLIndirectArgumentBufferCapabilities)indirectArgumentBufferCapabilities;
@@ -408,7 +405,6 @@ struct NVMTLSlmAllocation {
 @property(nonatomic, readonly) BOOL isVramBacked;
 @property(nonatomic, readonly) BOOL isDualBackedManaged;
 @property(nonatomic, readonly) BOOL isBar1Vram;
-@property(nonatomic, readonly) BOOL isCompressedVram;
 @property(nonatomic, readonly) BOOL isWriteCombinedSysmem;
 @property(nonatomic, readonly, nullable) NVMTLHeap *parentHeap;
 @property(nonatomic, readonly) NSUInteger heapOffset;
@@ -416,7 +412,9 @@ struct NVMTLSlmAllocation {
 
 - (nullable instancetype)initStatusPageWithDevice:(NVMTLDevice *)device;
 - (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device length:(NSUInteger)length;
-- (nullable instancetype)initCompressedVramWithDevice:(NVMTLDevice *)device length:(NSUInteger)length;
+- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device
+                                         length:(NSUInteger)length
+                                 forApplication:(BOOL)app;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                                  length:(NSUInteger)length
                                 options:(MTLResourceOptions)options
@@ -479,6 +477,10 @@ struct NVMTLLinearShadowLayout {
                              descriptor:(MTLTextureDescriptor *)descriptor
                               iosurface:(IOSurfaceRef)iosurface
                                   plane:(NSUInteger)plane;
+- (nullable instancetype)initTiledWithBuffer:(NVMTLBuffer *)buffer
+                                  descriptor:(MTLTextureDescriptor *)descriptor
+                                      offset:(NSUInteger)offset
+                                 bytesPerRow:(NSUInteger)bytesPerRow;
 - (nullable instancetype)initWithBuffer:(NVMTLBuffer *)buffer
                              descriptor:(MTLTextureDescriptor *)descriptor
                                  offset:(NSUInteger)offset
@@ -960,7 +962,6 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (BOOL)emitQueuePrologueLockedIntoSlice:(NVMTLGpuSlabAlloc)slice
                       reqSlmBytesPerLane:(uint32_t)slmBytesPerLane
                       reqCrsBytesPerWarp:(uint32_t)crsBytesPerWarp
-                        usedRecycledSlab:(BOOL)usedRecycledSlab
                      usedComputeOrRender:(BOOL)usedComputeOrRender
                       usedGraphicsEngine:(BOOL)usedGraphicsEngine
                           needSysmemRead:(BOOL)needSysmemRead
@@ -984,7 +985,6 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (void)trackResource:(nullable id)resource access:(uint32_t)access;
 - (void)trackRawResource:(nullable id)resource access:(uint32_t)access;
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access;
-- (void)markNeedsSysmemRead;
 - (void)markNeedsSysmemWrite;
 - (void)markUsedNonCopyEngine;
 - (void)markUsedGraphicsEngine;

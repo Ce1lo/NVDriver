@@ -1111,19 +1111,9 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     size_t off = (_detSlabCursor + align - 1u) & ~(align - 1u);
     if (!_detSlabCpu || _detSlabGpu == 0u || off + size > _detSlabCap) {
         NVMTLBuffer *slab = [_nvDevice acquireTransientSlabMinBytes:size];
-        if (!slab || ![slab contents] || [slab gpuAddress] == 0u) {
-            size_t fallbackBytes = (size > 4096u ? size : 4096u);
-            fallbackBytes = (fallbackBytes + 4095u) & ~static_cast<size_t>(4095u);
-            slab = [[NVMTLBuffer alloc] initWithDevice:_nvDevice
-                                                length:fallbackBytes
-                                               options:MTLResourceStorageModeShared
-                                                 bytes:nullptr
-                                                noCopy:NO
-                                           deallocator:nil];
-            if (!slab || ![slab contents] || [slab gpuAddress] == 0u) {
-                _detOverflowError = YES;
-                return out;
-            }
+        if (!slab) {
+            _detOverflowError = YES;
+            return out;
         }
         [_detachedSlabs addObject:slab];
         _detSlabCpu = static_cast<uint8_t *>([slab contents]);
@@ -5891,7 +5881,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
         NVMTLTexture *root = static_cast<NVMTLTexture *>(resource).rootTexture;
         const NVMTLTextureLayout *layout = root.hwLayout;
         if (layout && layout->size_bytes > 0u) {
-            if (root.backingBuffer && root.backingBuffer.isDualBackedManaged) {
+            if (root.backingBuffer && !root.usesLinearShadow && root.backingBuffer.isDualBackedManaged) {
                 id rawRes = root.backingBuffer.parentHeap
                                 ? static_cast<id>(root.backingBuffer.parentHeap.backingResource)
                                 : static_cast<id>(root.backingBuffer);
@@ -5958,7 +5948,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
 
     const uint32_t absLevel = static_cast<uint32_t>(level + [tex parentRelativeLevel]);
     const uint32_t absSlice = static_cast<uint32_t>(slice + [tex parentRelativeSlice]);
-    if (root.usesLinearShadow && root.isDualBackedManaged && !root.parentHeap && !root.backingBuffer) {
+    if (root.usesLinearShadow && root.isDualBackedManaged && !root.parentHeap) {
         const NVMTLLinearShadowLayout *ls = root.linearShadowLayout;
         if (absLevel < ls->mip_levels && (ls->is_3d ? (absSlice == 0u) : (absSlice < ls->array_len))) {
             [_cmdBuf trackResource:root access:kNVMTLResAccessRead];

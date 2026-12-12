@@ -60,6 +60,22 @@ static uint32_t extractResourceId(id resource) {
 
 static size_t alignUpQueue(size_t val, size_t align) { return (val + align - 1u) & ~(align - 1u); }
 
+// One command buffer can contain multiple submissions. On failure none may run without the prologue.
+static void patchGpfifoPackets(
+    uint8_t *start, size_t bytes, const std::vector<size_t> &offsets, bool cancel, uint32_t flags) {
+    const uint32_t value = cancel ? 0u : flags;
+    for (size_t offset : offsets) {
+        if (offset > bytes || bytes - offset < 16u) {
+            continue;
+        }
+        uint32_t type;
+        memcpy(&type, start + offset, sizeof(type));
+        if (type == NVMTL_KERNEL_CMD_GPFIFO_SUBMIT) {
+            memcpy(start + offset + (cancel ? 8u : 12u), &value, sizeof(value));
+        }
+    }
+}
+
 @implementation NVMTLCommandQueue {
     NVMTLDevice *_nvDevice;
     BOOL _isAsyncCopyQueue;
@@ -344,7 +360,6 @@ static size_t alignUpQueue(size_t val, size_t align) { return (val + align - 1u)
 - (BOOL)emitQueuePrologueLockedIntoSlice:(NVMTLGpuSlabAlloc)slice
                       reqSlmBytesPerLane:(uint32_t)slmBytesPerLane
                       reqCrsBytesPerWarp:(uint32_t)crsBytesPerWarp
-                        usedRecycledSlab:(BOOL)usedRecycledSlab
                      usedComputeOrRender:(BOOL)usedComputeOrRender
                       usedGraphicsEngine:(BOOL)usedGraphicsEngine
                           needSysmemRead:(BOOL)needSysmemRead
@@ -489,7 +504,6 @@ static size_t alignUpQueue(size_t val, size_t align) { return (val + align - 1u)
         }
     }
 
-    (void)usedRecycledSlab;
     // Invalidate SKED and SM L1 data/const/texture caches without WFI on compute/render CB prologues
     // so back-to-back VRAM CBs, WC sysmem updates, and reused QMD/CB0 slots never read stale lines.
     const bool invalSked = true;
@@ -601,8 +615,6 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     BOOL _usedComputeOrRender;
     BOOL _usedNonCopyEngine;
     BOOL _usedGraphicsEngine;
-    BOOL _usedRecycledSlab;
-    BOOL _hasGpuCachedTransientSlab;
     BOOL _needSysmemRead;
     BOOL _needSysmemWrite;
     BOOL _pbOverflowError;
@@ -621,8 +633,6 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     size_t _curSlabCursor;
     NVMTLGpuSlabAlloc _pushSlab;
     NVMTLGpuSlabAlloc _prologueSlice;
-    BOOL _hasFirstGpfifo;
-    size_t _firstGpfifoByteOffset;
     std::vector<size_t> _gpfifoPacketByteOffsets;
     NVMTLPushBuf _pb;
     size_t _flushedDwords;
@@ -643,10 +653,10 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     return _nvQueue;
 }
 - (NVMTLPushBuf *)pushBuffer {
+    if (!_pb.base) {
+        [self allocateFreshPushSlab];
+    }
     return &_pb;
-}
-- (void)markNeedsSysmemRead {
-    _needSysmemRead = YES;
 }
 - (void)markNeedsSysmemWrite {
     _needSysmemWrite = YES;
@@ -768,8 +778,6 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     _usedNonCopyEngine = NO;
     _usedGraphicsEngine = NO;
     _trackedResidencySets = NO;
-    _usedRecycledSlab = NO;
-    _hasGpuCachedTransientSlab = NO;
     _needSysmemRead = NO;
     _needSysmemWrite = NO;
     _pbOverflowError = NO;
@@ -777,7 +785,6 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     _blitByteVolume = 0u;
     memset(_trackedResCache, 0, sizeof(_trackedResCache));
 
-    [self allocateFreshPushSlab];
     return self;
 }
 
@@ -878,7 +885,6 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         if (!_countedInFlight.exchange(true, std::memory_order_acq_rel)) {
             [_nvDevice commandBufferDidCommit];
         }
-        BOOL recycled = NO;
         const NSUInteger slabCount = _transientSlabs.count;
         size_t reqBytes = size;
         if (slabCount >= 2u && reqBytes < kTransientSlabLarge) {
@@ -886,28 +892,14 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         } else if (slabCount == 1u && reqBytes < kTransientSlabMid) {
             reqBytes = kTransientSlabMid;
         }
-        NVMTLBuffer *slab = [_nvDevice acquireTransientSlabMinBytes:reqBytes outRecycled:&recycled];
-        if (!slab || ![slab contents] || [slab gpuAddress] == 0u) {
-            // Allocate a dedicated CB-owned shared slab instead of overwriting an unfenced global ring.
-            size_t fallbackBytes = alignUpQueue(reqBytes > 4096u ? reqBytes : 4096u, 4096u);
-            slab = [[NVMTLBuffer alloc] initWithDevice:_nvDevice
-                                                length:fallbackBytes
-                                               options:MTLResourceStorageModeShared
-                                                 bytes:nullptr
-                                                noCopy:NO
-                                           deallocator:nil];
-            if (!slab || ![slab contents] || [slab gpuAddress] == 0u) {
-                _pbOverflowError = YES;
-                return out;
-            }
-            recycled = NO;
-        }
-        if (recycled) {
-            _usedRecycledSlab = YES;
+        NVMTLBuffer *slab = [_nvDevice acquireTransientSlabMinBytes:reqBytes];
+        if (!slab) {
+            _pbOverflowError = YES;
+            return out;
         }
         const BOOL slabUncached = (slab.isBar1Vram || (_nvDevice.hasUncachedWcSysmem && slab.isWriteCombinedSysmem));
         if (!slabUncached) {
-            _hasGpuCachedTransientSlab = YES;
+            _needSysmemRead = YES;
         }
         [_transientSlabs addObject:slab];
         if (_segmentActive) {
@@ -935,14 +927,13 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     if (!slabs || slabs.count == 0u) {
         return;
     }
-    _usedRecycledSlab = YES;
     MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
     if (storage) {
         [self ensureSegmentBegunWithStorage:storage];
     }
     for (NVMTLBuffer *slab in slabs) {
         if (!slab.isBar1Vram && (!_nvDevice.hasUncachedWcSysmem || !slab.isWriteCombinedSysmem)) {
-            _hasGpuCachedTransientSlab = YES;
+            _needSysmemRead = YES;
         }
         [_transientSlabs addObject:slab];
         if (storage) {
@@ -1071,7 +1062,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     } else if ([resource isKindOfClass:sClsTex]) {
         NVMTLTexture *tex = static_cast<NVMTLTexture *>(resource);
         NVMTLTexture *root = tex.rootTexture;
-        if (root.backingBuffer) {
+        if (root.backingBuffer && !root.usesLinearShadow) {
             [self trackResource:root.backingBuffer access:reqAcc];
         } else if (root.parentHeap) {
             [self trackHeap:static_cast<id<MTLHeap>>(root.parentHeap) access:reqAcc];
@@ -1159,16 +1150,12 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         }
     }
     if (_segmentActive) {
-        // Keep shared descriptor tables, fallback ring, transient slabs, and queue-private SLM resident.
         if (_nvDevice.descVramBuffer) {
             const uint32_t descAcc = _nvDevice.descUsesBar1 ? kNVMTLResAccessRead : kNVMTLResAccessReadWrite;
             [self addResourceToActiveSegment:_nvDevice.descVramBuffer storage:storage access:descAcc];
         }
         if (_nvDevice.descShadowBuffer) {
             [self addResourceToActiveSegment:_nvDevice.descShadowBuffer storage:storage access:kNVMTLResAccessRead];
-        }
-        if (_nvDevice.backingPoolBuffer) {
-            [self addResourceToActiveSegment:_nvDevice.backingPoolBuffer storage:storage access:kNVMTLResAccessRead];
         }
         NVMTLBuffer *slmBuf = [_nvQueue activeSlmBuffer];
         if (slmBuf) {
@@ -1209,6 +1196,9 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 }
 
 - (void)flushPushBufferToGpfifoWithSync:(BOOL)sync {
+    if (!_pb.base) {
+        return;
+    }
     if (_pb.overflowed) {
         _pbOverflowError = YES;
         [self allocateFreshPushSlab];
@@ -1379,12 +1369,17 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 
     // Reserve entry[0] in the first GPFIFO packet so submitCommandBuffers:count: patches the queue
     // prologue in strict hardware submission order (including enqueued / out-of-order commits).
-    const BOOL reservePrologueSlot = !_hasFirstGpfifo;
+    const BOOL reservePrologueSlot = _gpfifoPacketByteOffsets.empty();
     if (reservePrologueSlot && !_prologueSlice.valid) {
         _prologueSlice = [self allocTransientBytes:8192u align:256u];
     }
 
     if (_usedComputeOrRender && !_nvQueue.isAsyncCopyQueue) {
+        if (!_nvDevice.descVramBuffer &&
+            _nvDevice.descShadowBuffer &&
+            (!_nvDevice.hasUncachedWcSysmem || !_nvDevice.descShadowBuffer.isWriteCombinedSysmem)) {
+            _needSysmemRead = YES;
+        }
         if (!_nvDevice.descUsesBar1 &&
             _nvDevice.descVramBuffer &&
             (!_nvQueue.channelInitialized || _nvDevice.descWriteSeq > _nvQueue.syncedDescSeq)) {
@@ -1410,7 +1405,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     _pendingGpfifo.clear();
 
     uint32_t submitFlags = NVMTL_SUBMIT_FLAG_EXPLICIT_COH;
-    if (_needSysmemRead || _hasGpuCachedTransientSlab) {
+    if (_needSysmemRead) {
         submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_READ;
     }
     if (_needSysmemWrite) {
@@ -1452,16 +1447,12 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
             const size_t pktOff =
                 static_cast<size_t>(static_cast<uint8_t *>(writtenDst) - static_cast<uint8_t *>(cmdStart));
             _gpfifoPacketByteOffsets.push_back(pktOff);
-            if (reservePrologueSlot) {
-                _firstGpfifoByteOffset = pktOff;
-                _hasFirstGpfifo = YES;
-            }
         }
     }
 }
 
 - (BOOL)prepareForHardwareSubmissionLockedOnQueue:(NVMTLCommandQueue *)queue {
-    if (!_hasFirstGpfifo || !queue) {
+    if (_gpfifoPacketByteOffsets.empty() || !queue) {
         return YES;
     }
 
@@ -1483,26 +1474,27 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         return NO;
     }
     const size_t totalBytes = static_cast<size_t>(static_cast<uint8_t *>(cmdCur) - static_cast<uint8_t *>(cmdStart));
-    if (_firstGpfifoByteOffset + 16u + sizeof(NVMTLGpfifoWireEntry) > totalBytes) {
+    const size_t first = _gpfifoPacketByteOffsets.front();
+    auto *start = static_cast<uint8_t *>(cmdStart);
+    if (first > totalBytes || totalBytes - first < 16u + sizeof(NVMTLGpfifoWireEntry)) {
+        _pbOverflowError = YES;
+        patchGpfifoPackets(start, totalBytes, _gpfifoPacketByteOffsets, true, 0u);
         return NO;
     }
-
-    uint8_t *pkt = static_cast<uint8_t *>(cmdStart) + _firstGpfifoByteOffset;
+    uint8_t *pkt = start + first;
     uint32_t pktType = 0u;
     uint32_t entryCount = 0u;
-    memcpy(&pktType, pkt + 0u, sizeof(pktType));
+    memcpy(&pktType, pkt, sizeof(pktType));
     memcpy(&entryCount, pkt + 8u, sizeof(entryCount));
-    if (pktType != NVMTL_KERNEL_CMD_GPFIFO_SUBMIT || entryCount == 0u) {
+    if (_pbOverflowError ||
+        pktType != NVMTL_KERNEL_CMD_GPFIFO_SUBMIT ||
+        entryCount == 0u ||
+        entryCount > (totalBytes - first - 16u) / sizeof(NVMTLGpfifoWireEntry)) {
+        _pbOverflowError = YES;
+        patchGpfifoPackets(start, totalBytes, _gpfifoPacketByteOffsets, true, 0u);
         return NO;
     }
 
-    if (_pbOverflowError) {
-        uint32_t zeroCount = 0u;
-        memcpy(pkt + 8u, &zeroCount, sizeof(zeroCount));
-        return NO;
-    }
-
-    const BOOL reqSysmemRead = (_needSysmemRead || _hasGpuCachedTransientSlab);
     NVMTLGpfifoWireEntry proEntry {};
     BOOL hasPro = NO;
     BOOL copiedSysmem = NO;
@@ -1510,23 +1502,21 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     if (![queue emitQueuePrologueLockedIntoSlice:_prologueSlice
                               reqSlmBytesPerLane:_reqSlmBytesPerLane
                               reqCrsBytesPerWarp:_reqCrsBytesPerWarp
-                                usedRecycledSlab:_usedRecycledSlab
                              usedComputeOrRender:_usedComputeOrRender
                               usedGraphicsEngine:_usedGraphicsEngine
-                                  needSysmemRead:reqSysmemRead
+                                  needSysmemRead:_needSysmemRead
                                         outEntry:&proEntry
                                      outHasEntry:&hasPro
                                  outCopiedSysmem:&copiedSysmem
                                 outIsComputeOnly:&isComputeOnly]) {
         // Fail closed so a compute/render CB never runs without valid channel init or SLM state.
         _pbOverflowError = YES;
-        uint32_t zeroCount = 0u;
-        memcpy(pkt + 8u, &zeroCount, sizeof(zeroCount));
+        patchGpfifoPackets(start, totalBytes, _gpfifoPacketByteOffsets, true, 0u);
         return NO;
     }
 
     uint32_t submitFlags = NVMTL_SUBMIT_FLAG_EXPLICIT_COH;
-    if (reqSysmemRead || copiedSysmem) {
+    if (_needSysmemRead || copiedSysmem) {
         submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_READ;
     }
     if (_needSysmemWrite) {
@@ -1543,16 +1533,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     } else if (isComputeOnly || (inlineSmallBlit && !queue.hasUsedGraphicsEngine)) {
         submitFlags |= NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;
     }
-    for (size_t off : _gpfifoPacketByteOffsets) {
-        if (off + 16u <= totalBytes) {
-            uint8_t *p = static_cast<uint8_t *>(cmdStart) + off;
-            uint32_t t = 0u;
-            memcpy(&t, p, sizeof(t));
-            if (t == NVMTL_KERNEL_CMD_GPFIFO_SUBMIT) {
-                memcpy(p + 12u, &submitFlags, sizeof(submitFlags));
-            }
-        }
-    }
+    patchGpfifoPackets(start, totalBytes, _gpfifoPacketByteOffsets, false, submitFlags);
 
     // Drain x86-64 Write-Combining fill buffers before exposing pushbuf/QMD/CB0 addresses to the GPU.
 #if defined(__x86_64__)

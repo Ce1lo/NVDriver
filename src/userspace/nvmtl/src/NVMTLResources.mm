@@ -13,6 +13,10 @@
 extern "C" Boolean IOSurfaceIsDisplayable(IOSurfaceRef surface) __attribute__((weak_import));
 extern "C" size_t IOSurfaceGetOffsetOfPlane(IOSurfaceRef surface, size_t plane) __attribute__((weak_import));
 
+@interface MTLIOAccelTexture (NVMTLTextureUpdates)
+- (void)didModifyData;
+@end
+
 static uint32_t resourceCacheMode(MTLResourceOptions options) {
     MTLCPUCacheMode mode = static_cast<MTLCPUCacheMode>(options & MTLResourceCPUCacheModeMask);
     // IOAccelNewResourceArgs::cache_mode uses IOKit map cache bits [11:8] (kIOMapWriteCombineCache = 0x400).
@@ -177,7 +181,8 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
     BOOL _isVramBacked;
     BOOL _isDualBackedManaged;
     BOOL _isBar1Vram;
-    BOOL _isCompressedVram;
+    BOOL _appBar1;
+    uint64_t _bar1Charge;
     void *_bar1CpuPtr;
     const NVSharedStatusPage *_statusPagePtr;
     BOOL _isWriteCombinedSysmem;
@@ -191,9 +196,6 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
 }
 - (BOOL)isBar1Vram {
     return _isBar1Vram;
-}
-- (BOOL)isCompressedVram {
-    return _parentHeap ? NO : _isCompressedVram;
 }
 - (BOOL)isWriteCombinedSysmem {
     return _parentHeap ? _parentHeap.isWriteCombinedSysmem : _isWriteCombinedSysmem;
@@ -272,6 +274,32 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
 }
 
 - (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device length:(NSUInteger)length {
+    return [self initBar1VramWithDevice:device length:length forApplication:NO];
+}
+
+// The buffer initializer needs private storage to request VRAM. Publish Shared WC at resource creation.
+- (nullable instancetype)initWithDevice:(MTLIOAccelDevice *)device
+                                options:(MTLResourceOptions)options
+                                   args:(IOAccelNewResourceArgs *)args
+                               argsSize:(uint32_t)argsSize {
+    if (args && argsSize >= sizeof(NVAccelNewResourceArgs)) {
+        const auto *ext = reinterpret_cast<const NVAccelNewResourceArgs *>(args);
+        if (ext->nvMagic == kNVResArgsMagic && (ext->nvFlags & kNVResFlagAppBar1)) {
+            options = MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined;
+        }
+    }
+    return [super initWithDevice:device options:options args:args argsSize:argsSize];
+}
+
+- (void)dealloc {
+    if (_bar1Charge) {
+        [_nvDevice releaseBar1Bytes:_bar1Charge forApplication:_appBar1];
+    }
+}
+
+- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device
+                                         length:(NSUInteger)length
+                                 forApplication:(BOOL)app {
     if (!device || length == 0u || device.bar1WcRingCap == 0u) {
         return nil;
     }
@@ -288,7 +316,11 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
     args.base.data.virtual_size = alignedLen;
     args.base.data.resident_size = alignedLen;
     args.nvMagic = kNVResArgsMagic;
-    args.nvFlags = kNVResFlagBar1CpuVisible;
+    args.nvFlags = kNVResFlagBar1CpuVisible | (app ? kNVResFlagAppBar1 : 0u);
+    const uint64_t charge = (length + 65535ULL) & ~65535ULL;
+    if (!charge || ![device reserveBar1Bytes:charge forApplication:app]) {
+        return nil;
+    }
 
     self = [super initWithDevice:device
                          pointer:nullptr
@@ -300,6 +332,13 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
                         argsSize:sizeof(args)
                      deallocator:nil];
     if (!self) {
+        [device releaseBar1Bytes:charge forApplication:app];
+        return nil;
+    }
+    _nvDevice = device;
+    _bar1Charge = charge;
+    _appBar1 = app;
+    if (app && (self.storageMode != MTLStorageModeShared || self.cpuCacheMode != MTLCPUCacheModeWriteCombined)) {
         return nil;
     }
 
@@ -314,52 +353,9 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
         return nil;
     }
 
-    _nvDevice = device;
     _isVramBacked = YES;
     _isBar1Vram = YES;
     _bar1CpuPtr = reinterpret_cast<void *>(static_cast<uintptr_t>(info.bar1UserVa));
-    return self;
-}
-
-- (nullable instancetype)initCompressedVramWithDevice:(NVMTLDevice *)device length:(NSUInteger)length {
-    if (!device || length < 65536u || !device.compressionSupported) {
-        return nil;
-    }
-    const NSUInteger alignedLen = static_cast<NSUInteger>(pageAlign4K(static_cast<uint64_t>(length)));
-    NVAccelNewResourceArgs args {};
-    args.base.data.type = 0x40u;
-    args.base.data.cache_mode = 0x400u;
-    args.base.data.version_tag = 1u;
-    args.base.data.virtual_size = alignedLen;
-    args.base.data.resident_size = alignedLen;
-    args.nvMagic = kNVResArgsMagic;
-    args.nvFlags = kNVResFlagCompressed;
-
-    self = [super initWithDevice:device
-                         pointer:nullptr
-                          length:length
-                         options:MTLResourceStorageModePrivate
-                      sysMemSize:alignedLen
-                      vidMemSize:alignedLen
-                            args:&args.base
-                        argsSize:sizeof(args)
-                     deallocator:nil];
-    if (!self || [self gpuAddress] == 0u) {
-        return nil;
-    }
-
-    _nvDevice = device;
-    _isVramBacked = YES;
-    const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    IOAccelResourceRef resRef = resolveIOAccelResourceRef(self);
-    if (resRef && abi && abi->resourceGetInfo) {
-        NVResourceInfoReturn info {};
-        if (abi->resourceGetInfo(resRef, &info, sizeof(info)) &&
-            info.magic == kNVResInfoMagic &&
-            (info.flags & kNVResInfoFlagCompressed) != 0u) {
-            _isCompressedVram = YES;
-        }
-    }
     return self;
 }
 
@@ -411,17 +407,12 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
     BOOL useVidMem = (isPrivate || isManaged);
 
     const NSUInteger alignedLen = static_cast<NSUInteger>(pageAlign4K(static_cast<uint64_t>(length)));
-    NVAccelNewResourceArgs args {};
-    const BOOL anonymousPrivate = isPrivate && !bytes && !noCopy;
-    if (anonymousPrivate) {
-        args.nvMagic = kNVResArgsMagic;
-        args.nvFlags = kNVResFlagAnonymousBuffer;
-    }
-    args.base.data.type = useVidMem ? 0x40u : 0x00u;
-    args.base.data.cache_mode = resourceCacheMode(options);
-    args.base.data.version_tag = 1u;
-    args.base.data.virtual_size = alignedLen;
-    args.base.data.resident_size = alignedLen;
+    IOAccelNewResourceArgs args {};
+    args.data.type = useVidMem ? 0x40u : 0x00u;
+    args.data.cache_mode = resourceCacheMode(options);
+    args.data.version_tag = 1u;
+    args.data.virtual_size = alignedLen;
+    args.data.resident_size = alignedLen;
 
     void *ptrArg = noCopy ? const_cast<void *>(bytes) : nullptr;
     self = [super initWithDevice:device
@@ -429,8 +420,9 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
                           length:length
                          options:options
                       sysMemSize:alignedLen
-                      vidMemSize:(useVidMem ? alignedLen : 0u)args:&args.base
-                        argsSize:(anonymousPrivate ? sizeof(args) : sizeof(args.base))deallocator:deallocator];
+                      vidMemSize:(useVidMem ? alignedLen : 0u)args:&args
+                        argsSize:sizeof(args)
+                     deallocator:deallocator];
     if (!self) {
         return nil;
     }
@@ -514,7 +506,7 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
-    return [super setPurgeableState:state];
+    return _isBar1Vram ? MTLPurgeableStateNonVolatile : [super setPurgeableState:state];
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -529,7 +521,10 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
 - (nullable id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                                   offset:(NSUInteger)offset
                                              bytesPerRow:(NSUInteger)bytesPerRow {
-    return [self newTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytesPerRow];
+    return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initTiledWithBuffer:self
+                                                                      descriptor:descriptor
+                                                                          offset:offset
+                                                                     bytesPerRow:bytesPerRow]);
 }
 
 @end
@@ -610,20 +605,6 @@ static bool validLockedSurfaceRegion(const NVMTLTextureLayout &layout,
     return region.size.height == 1 || (pitch >= rowBytes && region.size.height - 1 <= (SIZE_MAX - rowBytes) / pitch);
 }
 
-#ifdef DEBUG
-static std::atomic<bool> countLockedSurfaceAccess {false};
-static std::atomic<uint64_t> lockedSurfaceReads {0};
-static std::atomic<uint64_t> lockedSurfaceWrites {0};
-static std::atomic<uint64_t> stagedSurfaceAccesses {0};
-
-static void countSurfaceAccess(bool staged, bool write) {
-    if (countLockedSurfaceAccess.load(std::memory_order_relaxed)) {
-        auto &counter = staged ? stagedSurfaceAccesses : (write ? lockedSurfaceWrites : lockedSurfaceReads);
-        counter.fetch_add(1, std::memory_order_relaxed);
-    }
-}
-#endif
-
 @implementation NVMTLTexture {
     __weak NVMTLDevice *_nvDevice;
     NVMTLTextureLayout _layout;
@@ -653,20 +634,6 @@ static void countSurfaceAccess(bool staged, bool write) {
     uint32_t _ticSliceCount;
     MTLTextureSwizzleChannels _ticSwizzle;
 }
-
-#ifdef DEBUG
-+ (void)setLockedSurfaceAccessCountingEnabled:(BOOL)enabled {
-    countLockedSurfaceAccess.store(enabled, std::memory_order_relaxed);
-}
-
-+ (uint64_t)stagedSurfaceAccessCount {
-    return stagedSurfaceAccesses.load(std::memory_order_relaxed);
-}
-
-+ (uint64_t)lockedSurfaceAccessCountForWrite:(BOOL)write {
-    return (write ? lockedSurfaceWrites : lockedSurfaceReads).load(std::memory_order_relaxed);
-}
-#endif
 
 - (const NVMTLTextureLayout *)hwLayout {
     return &_layout;
@@ -721,6 +688,8 @@ static void countSurfaceAccess(bool staged, bool write) {
 - (BOOL)isDualBackedManaged {
     if (_parentTex)
         return _parentTex.isDualBackedManaged;
+    if (_isDualBackedManaged)
+        return YES;
     if (_backingBuffer)
         return _backingBuffer.isDualBackedManaged;
     if (_parentHeap)
@@ -773,6 +742,14 @@ static void countSurfaceAccess(bool staged, bool write) {
     return cur;
 }
 
+- (void)didModifyData {
+    [super didModifyData];
+    NVMTLTexture *root = self.rootTexture;
+    if (root->_usesLinearShadow && root->_isDualBackedManaged) {
+        [root notifyDirtyLinearShadowSlice:0u level:0u x:0u y:0u w:root->_layout.width h:root->_layout.height];
+    }
+}
+
 - (void)markDirtyByteRangeStart:(uint64_t)start length:(uint64_t)length {
     if (length == 0u) {
         return;
@@ -782,7 +759,7 @@ static void countSurfaceAccess(bool staged, bool write) {
         [root markDirtyByteRangeStart:start length:length];
         return;
     }
-    if (_backingBuffer) {
+    if (_backingBuffer && !_usesLinearShadow) {
         [_backingBuffer markDirtyRange:NSMakeRange(static_cast<NSUInteger>([self bufferOffset] + start),
                                                    static_cast<NSUInteger>(length))];
         return;
@@ -1008,6 +985,35 @@ static BOOL canUseCompressedVramTexture(NVMTLDevice *device,
     return YES;
 }
 
+static void fillLinearShadowArgs(NVAccelNewTextureResourceArgs &extArgs,
+                                 const NVMTLTextureLayout &layout,
+                                 const NVMTLLinearShadowLayout &linearShadow,
+                                 uint64_t baseOffset) {
+    extArgs.header.nvFlags |= kNVResFlagLinearShadow;
+    extArgs.linearShadow.tiledArrayStrideBytes = layout.array_stride_bytes;
+    extArgs.linearShadow.linearSliceStrideBytes = baseOffset + linearShadow.slice_stride_bytes;
+    extArgs.linearShadow.bpp = linearShadow.bpp;
+    extArgs.linearShadow.mipLevels = static_cast<uint16_t>(linearShadow.mip_levels);
+    extArgs.linearShadow.arrayLen = static_cast<uint16_t>(linearShadow.array_len);
+    extArgs.linearShadow.blockWidth = linearShadow.block_width;
+    extArgs.linearShadow.blockHeight = linearShadow.block_height;
+    extArgs.linearShadow.is3D = linearShadow.is_3d ? 1u : 0u;
+    for (uint32_t l = 0u; l < linearShadow.mip_levels; ++l) {
+        NVTexLinearLevelInfo &lv = extArgs.linearShadow.levels[l];
+        lv.tiledOffsetBytes = layout.levels[l].offset_bytes;
+        lv.linearOffsetBytes = baseOffset + linearShadow.level_offset_bytes[l];
+        lv.tiledRowStrideBytes = layout.levels[l].row_stride_bytes;
+        lv.linearRowPitch = linearShadow.level_row_pitch[l];
+        lv.linearSliceStrideBytes = linearShadow.level_slice_stride_bytes[l];
+        lv.widthEl = linearShadow.level_width_el[l];
+        lv.heightEl = linearShadow.level_height_el[l];
+        lv.depthEl = linearShadow.level_depth_el[l];
+        lv.yLog2 = layout.levels[l].y_log2;
+        lv.zLog2 = layout.levels[l].z_log2;
+        lv.blackwellGobKind = nvmtl_texture_level_bw_gob_kind(&layout, l);
+    }
+}
+
 static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor, NVMTLDevice *device) {
     if (!descriptor || !device || descriptor.storageMode == MTLStorageModeMemoryless) {
         return NO;
@@ -1143,29 +1149,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         extArgs.header.nvFlags |= depthFlag;
         argsSize = sizeof(extArgs.header);
         if (canLinearShadow) {
-            extArgs.header.nvFlags |= kNVResFlagLinearShadow;
-            extArgs.linearShadow.tiledArrayStrideBytes = layout.array_stride_bytes;
-            extArgs.linearShadow.linearSliceStrideBytes = linearShadow.slice_stride_bytes;
-            extArgs.linearShadow.bpp = linearShadow.bpp;
-            extArgs.linearShadow.mipLevels = static_cast<uint16_t>(linearShadow.mip_levels);
-            extArgs.linearShadow.arrayLen = static_cast<uint16_t>(linearShadow.array_len);
-            extArgs.linearShadow.blockWidth = linearShadow.block_width;
-            extArgs.linearShadow.blockHeight = linearShadow.block_height;
-            extArgs.linearShadow.is3D = linearShadow.is_3d ? 1u : 0u;
-            for (uint32_t l = 0u; l < linearShadow.mip_levels; ++l) {
-                NVTexLinearLevelInfo &lv = extArgs.linearShadow.levels[l];
-                lv.tiledOffsetBytes = layout.levels[l].offset_bytes;
-                lv.linearOffsetBytes = linearShadow.level_offset_bytes[l];
-                lv.tiledRowStrideBytes = layout.levels[l].row_stride_bytes;
-                lv.linearRowPitch = linearShadow.level_row_pitch[l];
-                lv.linearSliceStrideBytes = linearShadow.level_slice_stride_bytes[l];
-                lv.widthEl = linearShadow.level_width_el[l];
-                lv.heightEl = linearShadow.level_height_el[l];
-                lv.depthEl = linearShadow.level_depth_el[l];
-                lv.yLog2 = layout.levels[l].y_log2;
-                lv.zLog2 = layout.levels[l].z_log2;
-                lv.blackwellGobKind = nvmtl_texture_level_bw_gob_kind(&layout, l);
-            }
+            fillLinearShadowArgs(extArgs, layout, linearShadow, 0u);
             argsSize = sizeof(extArgs);
         }
     }
@@ -1423,6 +1407,152 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     return self;
 }
 
+- (nullable instancetype)initTiledWithBuffer:(NVMTLBuffer *)buffer
+                                  descriptor:(MTLTextureDescriptor *)descriptor
+                                      offset:(NSUInteger)offset
+                                 bytesPerRow:(NSUInteger)bytesPerRow {
+    NVMTLDevice *device = static_cast<NVMTLDevice *>(buffer.device);
+    if (!buffer ||
+        !device ||
+        !descriptor ||
+        buffer.isVramBacked ||
+        buffer.parentHeap ||
+        descriptor.textureType != MTLTextureType2D ||
+        descriptor.sampleCount != 1u ||
+        descriptor.arrayLength != 1u ||
+        descriptor.depth != 1u ||
+        !descriptor.width ||
+        descriptor.width > UINT16_MAX ||
+        !descriptor.height ||
+        descriptor.height > UINT16_MAX ||
+        !descriptor.mipmapLevelCount ||
+        descriptor.mipmapLevelCount > NVMTL_MAX_MIP_LEVELS ||
+        !bytesPerRow ||
+        bytesPerRow > UINT32_MAX ||
+        !validateTextureDescriptorForDevice(descriptor, device)) {
+        return nil;
+    }
+
+    NVMTLFormatInfo fi {};
+    if (!nvmtl_format_lookup_for_device(device.hwInfo, static_cast<uint64_t>(descriptor.pixelFormat), &fi) ||
+        fi.is_depth ||
+        fi.is_stencil ||
+        fi.is_compressed ||
+        !fi.block_bytes ||
+        fi.block_width != 1u ||
+        fi.block_height != 1u) {
+        return nil;
+    }
+    auto *contents = static_cast<uint8_t *>([buffer contents]);
+    const uint64_t length = buffer.length;
+    const uint64_t minRowBytes = descriptor.width * fi.block_bytes;
+    const uint64_t sliceBytes = bytesPerRow * descriptor.height;
+    if (!contents ||
+        bytesPerRow < minRowBytes ||
+        sliceBytes > UINT32_MAX ||
+        offset > length ||
+        sliceBytes - bytesPerRow + minRowBytes > length - offset) {
+        return nil;
+    }
+
+    NVMTLTextureDesc td {};
+    td.mtl_pixel_format = static_cast<uint64_t>(descriptor.pixelFormat);
+    td.dim = NVMTL_TEX_DIM_2D;
+    td.width = static_cast<uint32_t>(descriptor.width);
+    td.height = static_cast<uint32_t>(descriptor.height);
+    td.depth = 1u;
+    td.array_len = 1u;
+    td.mip_levels = static_cast<uint32_t>(descriptor.mipmapLevelCount);
+    td.sample_count = 1u;
+    td.linear = false;
+    NVMTLTextureLayout layout {};
+    if (!nvmtl_texture_layout_init(device.hwInfo, &td, &layout) ||
+        layout.is_linear ||
+        !layout.size_bytes ||
+        layout.size_bytes > UINT64_MAX - 4095ull) {
+        return nil;
+    }
+
+    // Only the base level aliases the CPU backing. Generated mips belong to the tiled allocation.
+    NVMTLLinearShadowLayout shadow {};
+    shadow.bpp = fi.block_bytes;
+    shadow.mip_levels = 1u;
+    shadow.array_len = 1u;
+    shadow.block_width = fi.block_width;
+    shadow.block_height = fi.block_height;
+    shadow.slice_stride_bytes = sliceBytes;
+    shadow.total_bytes = sliceBytes;
+    shadow.level_row_pitch[0] = static_cast<uint32_t>(bytesPerRow);
+    shadow.level_slice_stride_bytes[0] = static_cast<uint32_t>(sliceBytes);
+    shadow.level_width_el[0] = static_cast<uint16_t>(td.width);
+    shadow.level_height_el[0] = static_cast<uint16_t>(td.height);
+    shadow.level_depth_el[0] = 1u;
+
+    // The kernel maps the parent from its page boundary. CPU access starts at the tile itself.
+    const uint64_t pageOffset = reinterpret_cast<uintptr_t>(contents) & 4095ull;
+    if (offset > UINT64_MAX - pageOffset - sliceBytes) {
+        return nil;
+    }
+    const uint64_t vidAlignedSize = pageAlign4K(layout.size_bytes);
+    NVAccelNewTextureResourceArgs extArgs {};
+    auto &data = extArgs.header.base.data;
+    data.type = 0xC0u;
+    data.cache_mode = resourceCacheMode(descriptor.resourceOptions);
+    data.plane_width = shadow.level_width_el[0];
+    data.plane_height = shadow.level_height_el[0];
+    data.plane_pitch = shadow.level_row_pitch[0];
+    data.version_tag = 1u;
+    data.virtual_size = vidAlignedSize;
+    data.resident_size = sliceBytes;
+    extArgs.header.nvMagic = kNVResArgsMagic;
+    fillLinearShadowArgs(extArgs, layout, shadow, offset + pageOffset);
+
+    self = [super initWithBuffer:buffer
+                      descriptor:descriptor
+                    sysMemOffset:offset
+                  sysMemRowBytes:bytesPerRow
+                      vidMemSize:static_cast<NSUInteger>(vidAlignedSize)
+                  vidMemRowBytes:layout.levels[0].row_stride_bytes
+                            args:&extArgs.header.base
+                        argsSize:sizeof(extArgs)
+                 isStrideTexture:NO];
+    if (!self) {
+        return nil;
+    }
+
+    _nvDevice = device;
+    _layout = layout;
+    _linearShadow = shadow;
+    _usesLinearShadow = YES;
+    _backingBuffer = buffer;
+    _backingBufferOffset = offset;
+    _isVramBacked = YES;
+    _isDualBackedManaged = YES;
+    _baseGpuVa = [super gpuAddress];
+    if (!_baseGpuVa) {
+        const NVMTLDynamicABI *abi = nvmtl_get_abi();
+        IOAccelResourceRef resource = resolveIOAccelResourceRef(self);
+        if (resource && abi->resourceGetGpuVa) {
+            _baseGpuVa = abi->resourceGetGpuVa(resource);
+        }
+        if (!_baseGpuVa) {
+            return nil;
+        }
+    }
+    _cpuBase = contents + offset;
+    (void)[device ensureDirtyRingReady];
+    [self registerTicWithDevice:device
+                    pixelFormat:descriptor.pixelFormat
+                    textureType:descriptor.textureType
+                      baseLevel:0u
+                      numLevels:_layout.mip_levels
+                      baseSlice:0u
+                     sliceCount:1u
+                        swizzle:descriptor.swizzle];
+    [self didModifyData];
+    return self;
+}
+
 - (nullable instancetype)initWithBuffer:(NVMTLBuffer *)buffer
                              descriptor:(MTLTextureDescriptor *)descriptor
                                  offset:(NSUInteger)offset
@@ -1583,7 +1713,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (_parentTex) {
         return [_parentTex setPurgeableState:state];
     }
-    return [super setPurgeableState:state];
+    return _backingBuffer.isBar1Vram ? MTLPurgeableStateNonVolatile : [super setPurgeableState:state];
 }
 
 - (void)replaceRegion:(MTLRegion)region
@@ -1639,15 +1769,8 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                          bytesPerImage);
             }
         }
-        if (IOSurfaceUnlock(_surfaceRef, 0, nullptr) == kIOReturnSuccess && base) {
-            if (needsStaging && ![_nvDevice syncVramIOSurfaceTexture:self toSysmem:NO]) {
-                return;
-            }
-#ifdef DEBUG
-            if ((_usesLockedSurfaceAccess || needsStaging) && dstPitch) {
-                countSurfaceAccess(needsStaging, true);
-            }
-#endif
+        if (IOSurfaceUnlock(_surfaceRef, 0, nullptr) == kIOReturnSuccess && base && needsStaging) {
+            (void)[_nvDevice syncVramIOSurfaceTexture:self toSysmem:NO];
         }
         return;
     }
@@ -1818,12 +1941,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                            bytesPerImage);
             }
         }
-        [[maybe_unused]] const auto status = IOSurfaceUnlock(_surfaceRef, kIOSurfaceLockReadOnly, nullptr);
-#ifdef DEBUG
-        if ((_usesLockedSurfaceAccess || needsStaging) && status == kIOReturnSuccess && base && srcPitch) {
-            countSurfaceAccess(needsStaging, false);
-        }
-#endif
+        (void)IOSurfaceUnlock(_surfaceRef, kIOSurfaceLockReadOnly, nullptr);
         return;
     }
 
@@ -2713,8 +2831,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     // Fill with 0xFF so unsampled entries resolve to MTLCounterErrorValue on both CPU and GPU paths.
     if (descriptor.storageMode == MTLStorageModeShared && [buf contents]) {
         memset([buf contents], 0xff, totalBytes);
-    } else if (descriptor.storageMode == MTLStorageModePrivate) {
-        [device fillPrivateBuffer:buf value:0xffu length:totalBytes];
+    } else if (descriptor.storageMode != MTLStorageModePrivate || ![device fillPrivateBuffer:buf
+                                                                                       value:0xffu
+                                                                                      length:totalBytes]) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLCounterErrorDomain
+                                         code:MTLCounterSampleBufferErrorInternal
+                                     userInfo:@{NSLocalizedDescriptionKey : @"Failed to initialize counter samples"}];
+        }
+        return nil;
     }
 
     _nvDevice = device;

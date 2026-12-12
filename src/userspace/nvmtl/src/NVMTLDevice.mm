@@ -25,7 +25,6 @@ static constexpr size_t kTicPoolOffset = 0x00002000u;
 static constexpr size_t kTscPoolOffset = 0x001E2000u;
 static constexpr size_t kDescPoolBytes = 0x00200000u;
 static constexpr size_t kDescVramBytes = 0x00200000u;
-static constexpr size_t kRingPoolSize = 0x01000000u;
 static constexpr size_t kShaderSlabSize = 0x01000000u;
 static constexpr size_t kTransientSlabBytes = 0x00100000u;
 static constexpr size_t kTransientBar1SlabBytes = 0x00040000u;
@@ -250,6 +249,8 @@ static NSString *familyNameForSM(uint8_t sm) {
     BOOL _hasUncachedWcSysmem;
     uint64_t _bar1Length;
     uint64_t _bar1WcRingCap;
+    std::atomic<uint64_t> _appBar1Bytes;
+    std::atomic<uint64_t> _internalBar1Bytes;
     BOOL _compressionSupported;
     BOOL _descUsesBar1;
     std::atomic<bool> _descPoolReady;
@@ -263,9 +264,6 @@ static NSString *familyNameForSM(uint8_t sm) {
     uint8_t *_descShadowCpu;
     uint64_t _descShadowGpu;
     uint64_t _descVramGpu;
-    NVMTLBuffer *_ringBuffer;
-    uint8_t *_ringCpuBase;
-    uint64_t _ringGpuBase;
 
     std::mutex _poolLock;
     std::vector<uint32_t> _freeTicSlots;
@@ -294,7 +292,6 @@ static NSString *familyNameForSM(uint8_t sm) {
     std::mutex _shaderUploadLock;
     NVMTLCommandQueue *_shaderUploadQueue;
     std::atomic<uint64_t> _shaderSlabGeneration;
-    size_t _ringCursor;
     uint32_t _linearClampTscSlot;
     std::mutex _transientPoolLock;
     NSMutableArray<NVMTLBuffer *> *_freeTransientSlabs;
@@ -326,42 +323,6 @@ static NSString *familyNameForSM(uint8_t sm) {
     std::atomic<uint32_t> _inFlightCommandBuffers;
 }
 
-static BOOL detectDisableTensorCores(io_service_t accelPort,
-                                     io_service_t pciPort,
-                                     uint32_t sm,
-                                     const std::string &chipName) {
-    if (sm != 75u) {
-        return NO;
-    }
-    if (accelPort != IO_OBJECT_NULL) {
-        CFTypeRef hasTc = IORegistryEntryCreateCFProperty(accelPort, CFSTR("NVHasTensorCores"), kCFAllocatorDefault, 0);
-        if (hasTc) {
-            BOOL disable =
-                (CFGetTypeID(hasTc) == CFBooleanGetTypeID() && !CFBooleanGetValue(static_cast<CFBooleanRef>(hasTc)));
-            CFRelease(hasTc);
-            return disable;
-        }
-        uint32_t boot0 = readIORegU32(accelPort, CFSTR("NVPMCBoot0"), 0u);
-        if (boot0 != 0u) {
-            uint32_t chipset = (boot0 >> 20) & 0x1ffu;
-            return (chipset == 0x167u || chipset == 0x168u) ? YES : NO;
-        }
-    }
-    // Fallback when kext does not publish NVHasTensorCores/NVPMCBoot0.
-    if (pciPort != IO_OBJECT_NULL) {
-        uint32_t devId = readIORegU32(pciPort, CFSTR("device-id"), 0u) & 0xffffu;
-        if ((devId >= 0x1f80u && devId <= 0x1fffu) || (devId >= 0x2180u && devId <= 0x21ffu)) {
-            return YES;
-        }
-    }
-    if (chipName.find("TU116") != std::string::npos ||
-        chipName.find("TU117") != std::string::npos ||
-        chipName.find("GTX 16") != std::string::npos) {
-        return YES;
-    }
-    return NO;
-}
-
 + (void)load {
     attachRuntimeMetalProtocols();
 }
@@ -374,7 +335,7 @@ static BOOL detectDisableTensorCores(io_service_t accelPort,
 
     (void)nvmtl_get_abi();
 
-    uint32_t sm = readIORegU32(acceleratorPort, CFSTR("NVSMVersion"), 75u);
+    uint32_t sm = readIORegU32(acceleratorPort, CFSTR("NVSMVersion"), 0u);
     uint32_t boot0 = readIORegU32(acceleratorPort, CFSTR("NVPMCBoot0"), 0u);
     uint16_t chipset = boot0 ? static_cast<uint16_t>((boot0 >> 20) & 0x1ffu) : 0u;
     uint32_t clsGpfifo = readIORegU32(acceleratorPort, CFSTR("NVClassGpfifo"), 0u);
@@ -401,21 +362,19 @@ static BOOL detectDisableTensorCores(io_service_t accelPort,
             _displayStatePort = acceleratorPort;
         }
     }
-    _disableTensorCores = detectDisableTensorCores(_acceleratorPort, _displayStatePort, sm, chip);
+    _disableTensorCores = (sm == 75u && !readIORegBool(_acceleratorPort, CFSTR("NVHasTensorCores"), NO));
     _hasUncachedWcSysmem = readIORegBool(_acceleratorPort, CFSTR("NVWcSysmemUncached"), NO);
     _bar1Length = readIORegU64(_acceleratorPort, CFSTR("NVBar1Length"), 0u);
     _bar1WcRingCap = readIORegU64(_acceleratorPort, CFSTR("NVBar1WcRingCap"), 0u);
+    _appBar1Bytes.store(0u, std::memory_order_relaxed);
+    _internalBar1Bytes.store(0u, std::memory_order_relaxed);
     _compressionSupported = readIORegBool(_acceleratorPort, CFSTR("NVCompressionSupported"), NO);
     _descUsesBar1 = NO;
-    if (tpcCount == 0u && _displayStatePort != IO_OBJECT_NULL) {
-        tpcCount = readIORegU32(_displayStatePort, CFSTR("NVTPCCount"), 0u);
-    }
 
-    uint64_t vramBytes =
-        vramMb ? (static_cast<uint64_t>(vramMb) * 1024ull * 1024ull) : [super recommendedMaxWorkingSetSize];
-    if (vramBytes == 0u) {
-        vramBytes = 4ull * 1024ull * 1024ull * 1024ull;
+    if (!vramMb) {
+        return nil;
     }
+    const uint64_t vramBytes = static_cast<uint64_t>(vramMb) << 20;
 
     if (!nvmtl_device_info_init(static_cast<uint8_t>(sm),
                                 chipset,
@@ -559,10 +518,6 @@ static BOOL detectDisableTensorCores(io_service_t accelPort,
     _shaderSlabGeneration.store(0u, std::memory_order_relaxed);
     _ticPoolGeneration.store(1u, std::memory_order_relaxed);
     _tscPoolGeneration.store(1u, std::memory_order_relaxed);
-    _ringBuffer = nil;
-    _ringCpuBase = nullptr;
-    _ringGpuBase = 0u;
-    _ringCursor = 0u;
     _freeTransientSlabs = [[NSMutableArray alloc] initWithCapacity:16];
     _freeTransientBytes = 0u;
     _freeBar1TransientBytes = 0u;
@@ -722,9 +677,9 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
         return YES;
     }
 
-    if (_bar1WcRingCap >= kDescVramBytes) {
+    if (_bar1Length >= (1ULL << 30) && _bar1WcRingCap >= kDescVramBytes) {
         NVMTLBuffer *bar1Desc = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:kDescVramBytes];
-        if (bar1Desc && bar1Desc.isBar1Vram && [bar1Desc contents] && [bar1Desc gpuAddress] != 0u) {
+        if (bar1Desc) {
             _descUsesBar1 = YES;
             _descVramBuffer = bar1Desc;
             _descShadowBuffer = nil;
@@ -743,14 +698,6 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
                                           bytes:nullptr
                                          noCopy:NO
                                     deallocator:nil];
-        if (!_descShadowBuffer || ![_descShadowBuffer contents] || [_descShadowBuffer gpuAddress] == 0u) {
-            _descShadowBuffer = [[NVMTLBuffer alloc] initWithDevice:self
-                                                             length:kDescPoolBytes
-                                                            options:MTLResourceStorageModeShared
-                                                              bytes:nullptr
-                                                             noCopy:NO
-                                                        deallocator:nil];
-        }
         if (!_descShadowBuffer || ![_descShadowBuffer contents] || [_descShadowBuffer gpuAddress] == 0u) {
             return NO;
         }
@@ -890,24 +837,39 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
 - (BOOL)hasUncachedWcSysmem {
     return _hasUncachedWcSysmem;
 }
-- (uint64_t)bar1Length {
-    return _bar1Length;
-}
 - (uint64_t)bar1WcRingCap {
     return _bar1WcRingCap;
 }
 - (BOOL)compressionSupported {
     return _compressionSupported;
 }
+static bool reserveDeviceBar1(std::atomic<uint64_t> &counter, uint64_t bytes, uint64_t budget, bool app) {
+    const uint64_t limit =
+        app ? std::min<uint64_t>(budget / 32, 16ULL << 20) : std::min<uint64_t>(budget / 8, 64ULL << 20);
+    uint64_t used = counter.load(std::memory_order_relaxed);
+    while (used <= limit && bytes <= limit - used) {
+        if (counter.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+- (BOOL)reserveBar1Bytes:(uint64_t)bytes forApplication:(BOOL)app {
+    return reserveDeviceBar1(app ? _appBar1Bytes : _internalBar1Bytes, bytes, _bar1WcRingCap, app);
+}
+
+- (void)releaseBar1Bytes:(uint64_t)bytes forApplication:(BOOL)app {
+    (app ? _appBar1Bytes : _internalBar1Bytes).fetch_sub(bytes, std::memory_order_relaxed);
+}
+
 - (BOOL)descUsesBar1 {
+    [self ensureDescriptorPool];
     return _descUsesBar1;
 }
 - (uint32_t)linearClampTscSlot {
     [self ensureDescriptorPool];
     return _linearClampTscSlot;
-}
-- (nullable NVMTLBuffer *)backingPoolBuffer {
-    return _ringBuffer;
 }
 - (nullable NVMTLBuffer *)descVramBuffer {
     [self ensureDescriptorPool];
@@ -919,14 +881,15 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
 }
 
 - (void)recordDescPatchLockedOffset:(uint32_t)offset size:(uint32_t)size {
-    if (_descUsesBar1) {
+    // Both direct placements publish CPU writes without a descriptor copy.
+    if (_descUsesBar1 || !_descVramBuffer) {
 #if defined(__x86_64__)
         __builtin_ia32_sfence();
 #endif
         std::atomic_thread_fence(std::memory_order_release);
         return;
     }
-    if (!_descVramBuffer || size == 0u) {
+    if (size == 0u) {
         return;
     }
     std::atomic_thread_fence(std::memory_order_release);
@@ -1047,13 +1010,8 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
     }
     const uint32_t off = static_cast<uint32_t>(kTicPoolOffset) + slot * NVMTL_TIC_SIZE;
     memcpy(_descShadowCpu + off, tic, sizeof(*tic));
-    if (_descUsesBar1) {
-#if defined(__x86_64__)
-        __builtin_ia32_sfence();
-#endif
-    }
     [self recordDescPatchLockedOffset:off size:NVMTL_TIC_SIZE];
-    if (reused || _descUsesBar1) {
+    if (reused || _descUsesBar1 || !_descVramBuffer) {
         _ticPoolGeneration.fetch_add(1u, std::memory_order_release);
     }
     return slot;
@@ -1069,11 +1027,6 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
     }
     const uint32_t off = static_cast<uint32_t>(kTicPoolOffset) + slot * NVMTL_TIC_SIZE;
     memcpy(_descShadowCpu + off, tic, sizeof(*tic));
-    if (_descUsesBar1) {
-#if defined(__x86_64__)
-        __builtin_ia32_sfence();
-#endif
-    }
     [self recordDescPatchLockedOffset:off size:NVMTL_TIC_SIZE];
     _ticPoolGeneration.fetch_add(1u, std::memory_order_release);
 }
@@ -1103,13 +1056,8 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
     }
     const uint32_t off = static_cast<uint32_t>(kTscPoolOffset) + slot * NVMTL_TSC_SIZE;
     memcpy(_descShadowCpu + off, tsc, sizeof(*tsc));
-    if (_descUsesBar1) {
-#if defined(__x86_64__)
-        __builtin_ia32_sfence();
-#endif
-    }
     [self recordDescPatchLockedOffset:off size:NVMTL_TSC_SIZE];
-    if (reused || _descUsesBar1) {
+    if (reused || _descUsesBar1 || !_descVramBuffer) {
         _tscPoolGeneration.fetch_add(1u, std::memory_order_release);
     }
     return slot;
@@ -1444,7 +1392,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
             return NO;
         }
     }
-    NVMTLBuffer *stage = [self acquireTransientSlabMinBytes:totalBytes outRecycled:nil];
+    NVMTLBuffer *stage = [self acquireTransientSlabMinBytes:totalBytes];
     if (!stage || ![stage contents] || [stage gpuAddress] == 0u) {
         return NO;
     }
@@ -1482,7 +1430,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     // Complete shader upload before exposing the program VA so cross-channel consumers never fetch stale code.
     [cb waitUntilCompleted];
     [self recycleTransientSlab:stage];
-    return YES;
+    return cb.status == MTLCommandBufferStatusCompleted && !cb.error;
 }
 
 - (BOOL)fillPrivateBuffer:(NVMTLBuffer *)dstBuffer value:(uint8_t)value length:(NSUInteger)length {
@@ -1505,7 +1453,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     [blit endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
-    return YES;
+    return cb.status == MTLCommandBufferStatusCompleted && !cb.error;
 }
 
 - (NVMTLShaderCodeSlice)uploadShaderResult:(const NVAirShaderResult *)result includeSph:(BOOL)includeSph {
@@ -1725,13 +1673,11 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         size_t slabBytes = alignUp(size > (256u * 1024u) ? size : (256u * 1024u), 65536u);
         NVMTLBuffer *slab = nil;
         const size_t maxPersistentBar1 =
-            (_bar1WcRingCap > (64ull * 1024ull * 1024ull)) ? (8u * 1024u * 1024u) : (2u * 1024u * 1024u);
+            (_bar1WcRingCap > (64ull * 1024ull * 1024ull)) ? (8u * 1024u * 1024u) : kTransientBar1SlabBytes;
         if (_bar1WcRingCap > 0u && _persistentBar1Bytes + slabBytes <= maxPersistentBar1) {
             slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:slabBytes];
-            if (slab && [slab contents] && [slab gpuAddress] != 0u) {
+            if (slab) {
                 _persistentBar1Bytes += slabBytes;
-            } else {
-                slab = nil;
             }
         }
         if (!slab) {
@@ -1742,14 +1688,6 @@ static bool copySurfaceRows(IOSurfaceRef surface,
                          bytes:nullptr
                         noCopy:NO
                    deallocator:nil];
-        }
-        if (!slab || ![slab contents] || [slab gpuAddress] == 0u) {
-            slab = [[NVMTLBuffer alloc] initWithDevice:self
-                                                length:slabBytes
-                                               options:MTLResourceStorageModeShared
-                                                 bytes:nullptr
-                                                noCopy:NO
-                                           deallocator:nil];
         }
         if (!slab || ![slab contents] || [slab gpuAddress] == 0u) {
             return out;
@@ -1780,11 +1718,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return _shaderSlabs ? [_shaderSlabs copy] : @[];
 }
 
-- (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes
-                                           outRecycled:(nullable BOOL *)outRecycled NS_RETURNS_RETAINED {
-    if (outRecycled) {
-        *outRecycled = NO;
-    }
+- (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED {
     const BOOL smallBar1 = (_bar1WcRingCap > 0u && _bar1WcRingCap <= (64ULL << 20));
     const size_t defaultSlabBytes = smallBar1 ? kTransientBar1SlabBytes : kTransientSlabBytes;
     size_t wantBytes = alignUp(minBytes > defaultSlabBytes ? minBytes : defaultSlabBytes, 4096u);
@@ -1812,15 +1746,12 @@ static bool copySurfaceRows(IOSurfaceRef surface,
             } else {
                 _freeTransientBytes = (_freeTransientBytes >= bestCap) ? (_freeTransientBytes - bestCap) : 0u;
             }
-            if (outRecycled) {
-                *outRecycled = YES;
-            }
             return candidate;
         }
     }
     if (_bar1WcRingCap > 0u && wantBytes <= kTransientBar1MaxSlabBytes) {
         NVMTLBuffer *bar1Slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:wantBytes];
-        if (bar1Slab && bar1Slab.isBar1Vram && [bar1Slab contents] && [bar1Slab gpuAddress] != 0u) {
+        if (bar1Slab) {
             return bar1Slab;
         }
     }
@@ -1831,19 +1762,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
                                       bytes:nullptr
                                      noCopy:NO
                                 deallocator:nil];
-    if (!slab || ![slab contents] || [slab gpuAddress] == 0u) {
-        slab = [[NVMTLBuffer alloc] initWithDevice:self
-                                            length:wantBytes
-                                           options:MTLResourceStorageModeShared
-                                             bytes:nullptr
-                                            noCopy:NO
-                                       deallocator:nil];
-    }
-    return slab;
-}
-
-- (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED {
-    return [self acquireTransientSlabMinBytes:minBytes outRecycled:nullptr];
+    return [slab contents] && [slab gpuAddress] ? slab : nil;
 }
 
 - (void)recycleTransientSlab:(nullable NVMTLBuffer *)slab {
@@ -1855,7 +1774,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         return;
     }
     size_t bar1PoolCap =
-        (_bar1WcRingCap <= (64ULL << 20)) ? static_cast<size_t>(8ULL << 20) : static_cast<size_t>(_bar1WcRingCap / 4u);
+        (_bar1WcRingCap <= (64ULL << 20)) ? static_cast<size_t>(1ULL << 20) : static_cast<size_t>(_bar1WcRingCap / 4u);
     if (bar1PoolCap > kTransientPoolMaxBytes) {
         bar1PoolCap = kTransientPoolMaxBytes;
     }
@@ -1879,7 +1798,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     }
     // Cap per-process cached BAR1 slabs so concurrent apps share small non-ReBAR apertures fairly.
     size_t bar1PoolCap =
-        (_bar1WcRingCap <= (64ULL << 20)) ? static_cast<size_t>(8ULL << 20) : static_cast<size_t>(_bar1WcRingCap / 4u);
+        (_bar1WcRingCap <= (64ULL << 20)) ? static_cast<size_t>(1ULL << 20) : static_cast<size_t>(_bar1WcRingCap / 4u);
     if (bar1PoolCap > kTransientPoolMaxBytes) {
         bar1PoolCap = kTransientPoolMaxBytes;
     }
@@ -1914,28 +1833,22 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (prev != 1u) {
         return;
     }
-    // Reclaim excess idle BAR1 WC slabs on non-ReBAR GPUs when all active command buffers finish,
-    // keeping up to 4 MiB total (up to 8 slabs, each <= 1 MiB) warm across adaptive slab tiers.
     if (_bar1WcRingCap == 0u || _bar1WcRingCap > (64ULL << 20)) {
         return;
     }
-    static constexpr size_t kIdleBar1MaxTotalBytes = 4u * 1024u * 1024u;
-    static constexpr size_t kIdleBar1MaxSingleSlab = 1u * 1024u * 1024u;
     NSMutableArray<NVMTLBuffer *> *evicted = nil;
     {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
         if (_freeBar1TransientBytes == 0u || _freeTransientSlabs.count == 0u) {
             return;
         }
-        uint32_t keptWarmCount = 0u;
         size_t keptBytes = 0u;
         evicted = [[NSMutableArray alloc] initWithCapacity:_freeTransientSlabs.count];
         for (NSInteger i = static_cast<NSInteger>(_freeTransientSlabs.count) - 1; i >= 0; --i) {
             NVMTLBuffer *slab = _freeTransientSlabs[static_cast<NSUInteger>(i)];
             if (slab.isBar1Vram) {
                 const NSUInteger cap = [slab length];
-                if (keptWarmCount < 8u && cap <= kIdleBar1MaxSingleSlab && keptBytes + cap <= kIdleBar1MaxTotalBytes) {
-                    ++keptWarmCount;
+                if (!keptBytes && cap <= kTransientBar1SlabBytes) {
                     keptBytes += cap;
                     continue;
                 }
@@ -1991,47 +1904,6 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         }
     }
     return static_cast<id<MTLArgumentEncoder>>([[NVMTLArgumentEncoder alloc] initWithDevice:self arguments:arguments]);
-}
-
-- (NVMTLGpuSlabAlloc)allocTransientGpuBytes:(size_t)size align:(size_t)align {
-    NVMTLGpuSlabAlloc out {};
-    if (size == 0u || size > kRingPoolSize) {
-        return out;
-    }
-    if (align < 16u) {
-        align = 16u;
-    }
-
-    std::lock_guard<std::mutex> lock(_poolLock);
-    if (!_ringBuffer) {
-        NVMTLBuffer *rb = [[NVMTLBuffer alloc] initWithDevice:self
-                                                       length:kRingPoolSize
-                                                      options:MTLResourceStorageModeShared
-                                                        bytes:nullptr
-                                                       noCopy:NO
-                                                  deallocator:nil];
-        if (!rb || ![rb contents] || [rb gpuAddress] == 0u) {
-            return out;
-        }
-        _ringBuffer = rb;
-        _ringCpuBase = static_cast<uint8_t *>([rb contents]);
-        _ringGpuBase = [rb gpuAddress];
-        _ringCursor = 0u;
-    }
-    size_t off = alignUp(_ringCursor, align);
-    if (off + size > kRingPoolSize) {
-        if (_inFlightCommandBuffers.load(std::memory_order_acquire) > 0u) {
-            return out;
-        }
-        off = 0u;
-    }
-    _ringCursor = off + size;
-
-    out.gpuVa = _ringGpuBase + off;
-    out.cpuPtr = _ringCpuBase + off;
-    out.size = size;
-    out.valid = true;
-    return out;
 }
 
 - (NSString *)name {
@@ -2271,7 +2143,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return YES;
 }
 - (NSUInteger)gpuCoreCount {
-    return _hwInfo.tpc_count ? static_cast<NSUInteger>(_hwInfo.tpc_count) : 16u;
+    return _hwInfo.tpc_count;
 }
 - (MTLReadWriteTextureTier)readWriteTextureSupport {
     return MTLReadWriteTextureTier2;
@@ -2497,7 +2369,6 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (nullable id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount {
-    [self ensureDescriptorPool];
     return static_cast<id<MTLCommandQueue>>([[NVMTLCommandQueue alloc]
                initWithDevice:self
         maxCommandBufferCount:(maxCommandBufferCount ? maxCommandBufferCount : 64u)]);
@@ -2505,22 +2376,38 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
 - (nullable id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor
     API_AVAILABLE(macos(15.0)) {
-    [self ensureDescriptorPool];
     return static_cast<id<MTLCommandQueue>>([[NVMTLCommandQueue alloc] initWithDevice:self descriptor:descriptor]);
 }
 
+static bool eligibleAppBar1(uint64_t length, MTLResourceOptions options, uint64_t budget) {
+    return options == (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined) &&
+           length >= 65536ULL &&
+           length <= (4ULL << 20) &&
+           length <= (budget / 128 & ~65535ULL);
+}
+
 - (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
-    return static_cast<id<MTLBuffer>>([[NVMTLBuffer alloc] initWithDevice:self
-                                                                   length:length
-                                                                  options:options
-                                                                    bytes:nullptr
-                                                                   noCopy:NO
-                                                              deallocator:nil]);
+    return [self newOwnedBufferWithLength:length options:options bytes:nullptr];
 }
 
 - (nullable id<MTLBuffer>)newBufferWithBytes:(const void *)pointer
                                       length:(NSUInteger)length
                                      options:(MTLResourceOptions)options {
+    return [self newOwnedBufferWithLength:length options:options bytes:pointer];
+}
+
+- (nullable id<MTLBuffer>)newOwnedBufferWithLength:(NSUInteger)length
+                                           options:(MTLResourceOptions)options
+                                             bytes:(nullable const void *)pointer {
+    if (eligibleAppBar1(length, options, _bar1WcRingCap)) {
+        NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:length forApplication:YES];
+        if (buffer) {
+            if (pointer) {
+                memcpy([buffer contents], pointer, length);
+            }
+            return static_cast<id<MTLBuffer>>(buffer);
+        }
+    }
     return static_cast<id<MTLBuffer>>([[NVMTLBuffer alloc] initWithDevice:self
                                                                    length:length
                                                                   options:options
@@ -2547,6 +2434,11 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     }
     if (descriptor.iosurface) {
         return [self newBufferWithIOSurface:descriptor.iosurface];
+    }
+    if (!descriptor.noCopy && !descriptor.deallocator) {
+        return [self newOwnedBufferWithLength:descriptor.length
+                                      options:descriptor.resourceOptions
+                                        bytes:descriptor.contents];
     }
     return static_cast<id<MTLBuffer>>([[NVMTLBuffer alloc] initWithDevice:self
                                                                    length:descriptor.length
