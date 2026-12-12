@@ -9,6 +9,7 @@
 #define nvgeforce_nveventmachine_hpp
 
 #include <stdint.h>
+#include <IOKit/IOLocks.h>
 #include "ioaccel_abi/ioaccel_family2.hpp"
 
 class NVAccelerator;
@@ -22,6 +23,21 @@ private:
     NVAccelerator *_accel = nullptr;
     uint32_t _lastWrittenStamp[kMaxTrackedStamps] {};
     uint8_t _hasWrittenStamp[kMaxTrackedStamps] {};
+    struct ForcedInterval {
+        uint32_t low;
+        uint32_t high;
+    };
+    struct ForcedHistory {
+        ForcedInterval ranges[8];
+        ForcedHistory *older;
+
+        void discardOlder();
+        void expire(uint32_t current);
+        ForcedInterval *reserve(uint32_t current);
+        bool contains(uint32_t stamp) const;
+    };
+    IOLock *_forceLock = nullptr;
+    mutable ForcedHistory _forced[kMaxTrackedStamps] {};
     uint64_t _waiterMask[2] {};
 
 public:
@@ -30,7 +46,9 @@ public:
     void onHardwareInterrupt(uint32_t engineMask);
     void signalWaitingStamps();
     bool getLastWrittenStamp(int stampIndex, uint32_t *outValue) const;
-    void advanceStampSlotToAtLeast(int stampIndex, uint32_t targetStamp);
+    bool isEventHardwareComplete(const IOAccelEvent *event) const;
+    // True requests a client notification after dropping the channel lock.
+    bool advanceStampSlotToAtLeast(int stampIndex, uint32_t targetStamp, bool resetRecorded = false);
 
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual bool init(IOGraphicsAccelerator2 *accel, unsigned int timeoutMs, int numStamps) APPLE_KEXT_OVERRIDE;

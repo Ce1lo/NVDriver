@@ -876,8 +876,23 @@ void NVAccelerator::recordChannelReset(int stampIndex) {
             reinterpret_cast<volatile uint32_t *>(base + kNVGlobalResetGenOff), 1U, __ATOMIC_RELEASE);
     }
     if (_statusPage != nullptr) {
-        __atomic_store_n(&_statusPage->channelResetGen, globalGen, __ATOMIC_RELEASE);
+        uint32_t previous = __atomic_load_n(&_statusPage->channelResetGen, __ATOMIC_ACQUIRE);
+        while (static_cast<int32_t>(globalGen - previous) > 0) {
+            if (__atomic_compare_exchange_n(
+                    &_statusPage->channelResetGen, &previous, globalGen, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+        }
     }
+}
+
+void NVAccelerator::notifyChannelReset() {
+    auto *base = static_cast<volatile uint8_t *>(getStampCpuPtr());
+    if (!base || kNVGlobalResetGenOff + sizeof(uint32_t) > _stampMemSize) {
+        return;
+    }
+    const uint32_t globalGen =
+        __atomic_load_n(reinterpret_cast<volatile uint32_t *>(base + kNVGlobalResetGenOff), __ATOMIC_ACQUIRE);
     setProperty("NVChannelResetGen", static_cast<uint64_t>(globalGen), 32);
     messageClients(kIOMessageServicePropertyChange);
     NVScopedLock guard(_statusLock);
@@ -1930,13 +1945,8 @@ bool NVAccelerator::allocVramSubAlloc(uint64_t sizeBytes,
     const uint32_t baseFlags = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_WRITE_COMB | NVRM_MEM_FLAG_GPU_CACHED;
     NVRMMemoryHandle *newRm = nullptr;
     NVRMMemoryDesc newDesc {};
-    IOReturn rc =
+    const IOReturn rc =
         nvrm_kpi_alloc_memory(_rmAdapter, kVramSlabBytes, baseFlags | NVRM_MEM_FLAG_HUGE_PAGE, &newRm, &newDesc);
-    if (rc != kIOReturnSuccess || newRm == nullptr) {
-        newRm = nullptr;
-        memset(&newDesc, 0, sizeof(newDesc));
-        rc = nvrm_kpi_alloc_memory(_rmAdapter, kVramSlabBytes, baseFlags, &newRm, &newDesc);
-    }
     if (rc != kIOReturnSuccess || newRm == nullptr) {
         return false;
     }

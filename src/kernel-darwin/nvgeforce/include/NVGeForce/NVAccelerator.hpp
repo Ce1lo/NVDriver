@@ -344,6 +344,7 @@ public:
     void endChannelWait();
     void wakeAllChannels();
     void recordChannelReset(int stampIndex);
+    void notifyChannelReset();
     void writeTelemetryStats(OSDictionary *dict);
     void scheduleRcRecovery();
     bool gpuPtimerRangeToHostTicks(uint64_t startNs, uint64_t endNs, uint64_t &startTicks, uint64_t &endTicks);

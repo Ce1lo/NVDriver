@@ -370,10 +370,11 @@ void NVChannel::shutdown() {
             if (_hasSubmittedStamp && hasPendingStamp()) {
                 drainRc = waitForLastStampLocked(true);
             }
-            if (drainRc != kIOReturnSuccess &&
-                _resetGeneration == startGen &&
-                _rmChannel != nullptr &&
-                _accel->getRmAdapter() != nullptr) {
+            bool notify = drainRc != kIOReturnSuccess && _resetGeneration == startGen;
+            if (notify) {
+                _accel->recordChannelReset(_stampIndex);
+            }
+            if (notify && _rmChannel != nullptr && _accel->getRmAdapter() != nullptr) {
                 uint32_t hwGpGet = 0;
                 (void)nvrm_kpi_channel_reset(_accel->getRmAdapter(), _rmChannel, 0U, &hwGpGet);
                 ++_resetGeneration;
@@ -389,10 +390,13 @@ void NVChannel::shutdown() {
                     }
                 }
                 if (hasTarget) {
-                    em->advanceStampSlotToAtLeast(_stampIndex, targetStamp);
+                    notify |= em->advanceStampSlotToAtLeast(_stampIndex, targetStamp, notify);
                 }
             }
             IOLockUnlock(_ringLock);
+            if (notify) {
+                _accel->notifyChannelReset();
+            }
             _accel->signalStampsUpdated();
         }
         _accel->unblockHwEventSemsForFaultedChannel(_stampIndex);
@@ -2348,22 +2352,21 @@ void NVChannel::abortUnsentStamp(uint32_t stampValue) {
             needRestart = true;
         }
     }
-    if (!needRestart) {
-        if (!_hasSubmittedStamp || static_cast<int32_t>(stampValue - _lastSubmittedStamp) > 0) {
-            _lastSubmittedStamp = stampValue;
-            _hasSubmittedStamp = true;
-        }
-        if (NVEventMachine *em = _accel->getEventMachine()) {
-            em->advanceStampSlotToAtLeast(_stampIndex, stampValue);
-        }
+    if (!_hasSubmittedStamp || static_cast<int32_t>(stampValue - _lastSubmittedStamp) > 0) {
+        _lastSubmittedStamp = stampValue;
+        _hasSubmittedStamp = true;
     }
-    IOLockUnlock(_ringLock);
-
     if (needRestart) {
+        // Include the aborted stamp in the restart's single reset and notification.
+        IOLockUnlock(_ringLock);
         restart();
-        if (NVEventMachine *em = _accel->getEventMachine()) {
-            em->advanceStampSlotToAtLeast(_stampIndex, stampValue);
-        }
+        return;
+    }
+    NVEventMachine *em = _accel->getEventMachine();
+    const bool notify = em && em->advanceStampSlotToAtLeast(_stampIndex, stampValue);
+    IOLockUnlock(_ringLock);
+    if (notify) {
+        _accel->notifyChannelReset();
     }
     _accel->signalStampsUpdated();
     wakeWaiters();
@@ -2422,6 +2425,9 @@ void NVChannel::restart() {
     _extBaseValid = false;
     __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
     ++_resetGeneration;
+    if (_accel != nullptr) {
+        _accel->recordChannelReset(_stampIndex);
+    }
 
     // Advance the channel's stamp slot to cover all submitted and written stamps so waiters unwind cleanly.
     if (_accel != nullptr && _stampIndex >= 0) {
@@ -2439,14 +2445,14 @@ void NVChannel::restart() {
             if (hasTarget) {
                 _lastSubmittedStamp = targetStamp;
                 _hasSubmittedStamp = true;
-                em->advanceStampSlotToAtLeast(_stampIndex, targetStamp);
+                em->advanceStampSlotToAtLeast(_stampIndex, targetStamp, true);
             }
         }
     }
     IOLockUnlock(_ringLock);
 
     if (_accel != nullptr) {
-        _accel->recordChannelReset(_stampIndex);
+        _accel->notifyChannelReset();
         _accel->signalStampsUpdated();
     }
     wakeWaiters();
