@@ -11,6 +11,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IORangeAllocator.h>
+#ifdef DEBUG
+#include <pexpert/pexpert.h>
+#endif
 
 #include "NVGeForce/NVDisplayAndMemory.hpp"
 #include "NVGeForce/NVAccelerator.hpp"
@@ -39,6 +42,10 @@ static constexpr size_t kAccelResFbWidthOff = 0xB0;
 static constexpr size_t kAccelResFbHeightOff = 0xB2;
 static constexpr size_t kAccelResFbRowBytesOff = 0xB8;
 static constexpr size_t kAccelResFbTotalBytesOff = 0xC8;
+static constexpr size_t kAccelResFbBytesPerPixelOff = 0xD8;
+static constexpr size_t kAccelPipeFbFormatOff = 0x28C;
+// The queued barrier excludes later writes to the same surface.
+static constexpr size_t kAccelTxnWaitEventOff = 0x60;
 static constexpr size_t kAccelResSurfaceStoreOff = 0xE0;
 static constexpr size_t kAccelResAliasParentOff = 0xE8;
 static constexpr size_t kAccelResSubResParentOff = 0xF8;
@@ -534,13 +541,6 @@ static bool translateIOSurfacePixelFormat(uint32_t fourcc, uint32_t *outFmt) {
     case 0x52476841U: // 'RGhA'
         *outFmt = NVRM_DISPLAY_FMT_RF16GF16BF16AF16;
         return true;
-    case 0x34323076U: // '420v'
-    case 0x34323066U: // '420f'
-        *outFmt = NVRM_DISPLAY_FMT_Y8_V8U8_420;
-        return true;
-    case 0x78343230U: // 'x420'
-        *outFmt = NVRM_DISPLAY_FMT_Y10_V10U10_420;
-        return true;
     default:
         return false;
     }
@@ -565,7 +565,7 @@ __attribute__((noinline)) static bool unpackDisplayPipeGammaTable(IOAccelDisplay
         outLut->enabled = 0U;
         return true;
     }
-    if (count > 65536U) {
+    if (count > 0x20000U) {
         return false;
     }
     const size_t bytes = sizeof(uint16_t) * 3U * static_cast<size_t>(count);
@@ -585,9 +585,8 @@ __attribute__((noinline)) static bool unpackDisplayPipeGammaTable(IOAccelDisplay
             g[i] = f32BitsToUnorm16(gb);
             b[i] = f32BitsToUnorm16(bb);
         } else {
-            r[i] = 0U;
-            g[i] = 0U;
-            b[i] = 0U;
+            IOFree(buf, bytes);
+            return false;
         }
     }
     outLut->red = r;
@@ -623,76 +622,78 @@ __attribute__((noinline)) static IOReturn prepareDisplayLayerFlip(NVRMOpenAdapte
                                                                   bool tearing,
                                                                   const NVRMDisplayHeadInfo &headInfo,
                                                                   NVRMDisplayLayerFlip *outLayer,
-                                                                  IOAccelResource2 **outPinRes,
+                                                                  NVResource **outPinRes,
                                                                   NVRMDisplaySurfaceHandle **outPinSurf,
+                                                                  NVVidMemory **outPrepared,
                                                                   bool *outUnwired) {
     *outPinRes = nullptr;
     *outPinSurf = nullptr;
+    *outPrepared = nullptr;
     *outUnwired = false;
 
-    IOAccelResource2 *storageRes = NVResource::resolveStorageResource(planeRes);
-    auto *nvRes = OSDynamicCast(NVResource, storageRes);
-    if (nvRes == nullptr) {
+    auto *nvRes = OSDynamicCast(NVResource, planeRes);
+    if (nvRes == nullptr ||
+        NVResource::resolveStorageResource(planeRes) != planeRes ||
+        nvRes->isFallenBackToSysMem() ||
+        (accelResFlags1(nvRes) & 0x10U) != 0U) {
+        return kIOReturnUnsupported;
+    }
+    struct MemoryRef {
+        NVVidMemory *memory;
+        ~MemoryRef() { OSSafeReleaseNULL(memory); }
+    } retained {nvRes->retainDisplayMemory()};
+    auto *vidMem = retained.memory;
+    if (vidMem == nullptr || !vidMem->isScanout()) {
         return kIOReturnUnsupported;
     }
 
-    auto *vidMem = (!nvRes->isFallenBackToSysMem()) ? OSDynamicCast(NVVidMemory, accelResMemory(storageRes)) : nullptr;
-    if (vidMem != nullptr) {
-        if (vidMem->isSubAllocated()) {
-            return kIOReturnUnsupported;
-        }
-    } else if (nvRes->isFallenBackToSysMem() || nvRes->getRmMemory() == nullptr) {
-        // Discrete GPUs cannot scan out sysmem; reject so WindowServer GPU-composites it.
-        return kIOReturnUnsupported;
-    }
-
-    uint32_t fourcc = 0U;
-    uint32_t width = nvRes->getWidth();
-    uint32_t height = nvRes->getHeight();
-    uint32_t pixelFormat = NVRM_DISPLAY_FMT_A8R8G8B8;
-    uint32_t planeCount = 1U;
-    uint32_t planeOffsets[2] {};
-    uint32_t planePitches[2] {};
-    planePitches[0] = nvRes->getLinearPitch();
-
-    if (ioSurf != nullptr) {
-        const uint32_t sw = static_cast<uint32_t>(ioSurf->getWidth());
-        const uint32_t sh = static_cast<uint32_t>(ioSurf->getHeight());
-        if (sw > 0U) {
-            width = sw;
-        }
-        if (sh > 0U) {
-            height = sh;
-        }
-        fourcc = ioSurf->getPixelFormat();
-        if (!translateIOSurfacePixelFormat(fourcc, &pixelFormat)) {
-            return kIOReturnUnsupported;
-        }
-        if (pixelFormat == NVRM_DISPLAY_FMT_Y8_V8U8_420 || pixelFormat == NVRM_DISPLAY_FMT_Y10_V10U10_420) {
-            planeCount = 2U;
-            planeOffsets[0] = static_cast<uint32_t>(ioSurf->getPlaneOffset(0U));
-            planeOffsets[1] = static_cast<uint32_t>(ioSurf->getPlaneOffset(1U));
-            planePitches[0] = static_cast<uint32_t>(ioSurf->getPlaneBytesPerRow(0U));
-            planePitches[1] = static_cast<uint32_t>(ioSurf->getPlaneBytesPerRow(1U));
-        } else {
-            planeOffsets[0] = static_cast<uint32_t>(ioSurf->getPlaneOffset(0U));
-            const uint32_t ioPitch = static_cast<uint32_t>(ioSurf->getPlaneBytesPerRow(0U));
-            if (ioPitch > 0U) {
-                planePitches[0] = ioPitch;
-            }
-        }
-    }
-    const NVTexLinearShadowInfo *ls = nvRes->getLinearShadowInfo();
-    if (ls != nullptr) {
-        if (width == 0U) {
-            width = ls->levels[0].widthEl;
-        }
-        if (height == 0U) {
-            height = ls->levels[0].heightEl;
-        }
-    }
-    if (width == 0U || height == 0U) {
+    const uint32_t width = nvRes->getWidth();
+    const uint32_t height = nvRes->getHeight();
+    if (!width || !height || width > UINT16_MAX || height > UINT16_MAX) {
         return kIOReturnBadArgument;
+    }
+    NVRMDisplaySurfaceDesc desc {};
+    desc.width = width;
+    desc.height = height;
+    desc.planeCount = 1U;
+    desc.planePitches[0] = nvRes->getPitch();
+    const NVTexLinearShadowInfo *ls = nvRes->getLinearShadowInfo();
+    if (ioSurf != nullptr) {
+        if (ioSurf != accelDevCacheSurface(nvRes) ||
+            !ioSurf->isDisplayable() ||
+            ioSurf->getPlaneCount() > 1U ||
+            ioSurf->getPlaneOffset(0U) != 0ULL ||
+            ioSurf->getWidth() != width ||
+            ioSurf->getHeight() != height ||
+            !translateIOSurfacePixelFormat(ioSurf->getPixelFormat(), &desc.pixelFormat) ||
+            ls == nullptr ||
+            ls->mipLevels != 1U ||
+            ls->arrayLen != 1U ||
+            ls->is3D ||
+            ls->bpp != ioSurf->getBytesPerElement() ||
+            ls->bpp != (desc.pixelFormat == NVRM_DISPLAY_FMT_RF16GF16BF16AF16 ? 8U : 4U) ||
+            ls->blockWidth != 1U ||
+            ls->blockHeight != 1U) {
+            return kIOReturnUnsupported;
+        }
+        const NVTexLinearLevelInfo &level = ls->levels[0];
+        if (level.widthEl != width ||
+            level.heightEl != height ||
+            level.depthEl != 1U ||
+            level.tiledOffsetBytes != 0U ||
+            level.linearOffsetBytes != 0U ||
+            level.blackwellGobKind != 0U ||
+            level.zLog2 != 0U ||
+            level.tiledRowStrideBytes != desc.planePitches[0]) {
+            return kIOReturnUnsupported;
+        }
+        desc.blockLinear = 1U;
+        desc.genericMemory = 1U;
+        desc.log2GobsPerBlockY = level.yLog2;
+    } else if (!nvRes->isFramebuffer() || ls != nullptr) {
+        return kIOReturnUnsupported;
+    } else {
+        desc.pixelFormat = nvRes->framebufferFormat();
     }
 
     NVRMDisplayLayerFlip &layer = *outLayer;
@@ -704,7 +705,7 @@ __attribute__((noinline)) static IOReturn prepareDisplayLayerFlip(NVRMOpenAdapte
     layer.surfaceAlpha = 0U;
     layer.minPresentInterval = tearing ? 0U : 1U;
     layer.tearing = tearing ? 1U : 0U;
-    layer.inputLinear = (pixelFormat == NVRM_DISPLAY_FMT_RF16GF16BF16AF16) ? 1U : 0U;
+    layer.inputLinear = (desc.pixelFormat == NVRM_DISPLAY_FMT_RF16GF16BF16AF16) ? 1U : 0U;
 
     uint32_t srcBits[4] {};
     int32_t sx = 0;
@@ -789,88 +790,27 @@ __attribute__((noinline)) static IOReturn prepareDisplayLayerFlip(NVRMOpenAdapte
         return kIOReturnBadArgument;
     }
 
-    if (fourcc == 0x34323076U) { // '420v'
-        layer.colorSpace = NVRM_DISPLAY_CS_BT709;
-        layer.colorRangeFull = 0U;
-    } else if (fourcc == 0x34323066U) { // '420f'
-        layer.colorSpace = NVRM_DISPLAY_CS_BT709;
-        layer.colorRangeFull = 1U;
-    } else if (fourcc == 0x78343230U) { // 'x420'
-        layer.colorSpace = NVRM_DISPLAY_CS_BT2020;
-        layer.colorRangeFull = 0U;
+    if (static_cast<uint32_t>(sx) + layer.srcWidth > width || static_cast<uint32_t>(sy) + layer.srcHeight > height) {
+        return kIOReturnBadArgument;
     }
-
-    if (vidMem != nullptr && vidMem->getRmMemory() == nullptr) {
-        // validateTransaction runs before txn->prepare() wires VRAM; defer surface creation to commit.
-        if (!commit) {
-            *outUnwired = true;
-            return kIOReturnSuccess;
-        }
-        return kIOReturnNoResources;
+    if (!commit && vidMem->getRmMemory() == nullptr) {
+        // Validation may precede the native transaction's prepare and page-in.
+        *outUnwired = true;
+        return kIOReturnSuccess;
     }
-
-    NVRMDisplaySurfaceDesc desc {};
-    desc.width = width;
-    desc.height = height;
-    desc.pixelFormat = pixelFormat;
-    desc.planeCount = planeCount;
-    desc.planeOffsets[0] = planeOffsets[0];
-    desc.planeOffsets[1] = planeOffsets[1];
-    desc.planePitches[0] = planePitches[0];
-    desc.planePitches[1] = planePitches[1];
-
-    NVRMDisplaySurfaceHandle *surf = nullptr;
-    IOReturn createRc = kIOReturnUnsupported;
-    const uint32_t fallbackBpp = (pixelFormat == NVRM_DISPLAY_FMT_RF16GF16BF16AF16) ? 8U : 4U;
-
-    if (vidMem != nullptr) {
-        desc.planeOffsets[0] = 0U;
-        if (ls != nullptr && ls->levels[0].tiledRowStrideBytes != 0U) {
-            desc.planePitches[0] = ls->levels[0].tiledRowStrideBytes;
-            desc.blockLinear = 1U;
-            desc.log2GobsPerBlockY = ls->levels[0].yLog2;
-            desc.genericMemory = 1U;
-        } else {
-            if (nvRes->getPitch() != 0U) {
-                desc.planePitches[0] = nvRes->getPitch();
-            }
-            if (desc.planePitches[0] == 0U) {
-                desc.planePitches[0] = width * fallbackBpp;
-            }
-            desc.blockLinear = 0U;
-            desc.log2GobsPerBlockY = 0U;
-            desc.genericMemory = 0U;
-        }
-        surf = vidMem->acquireDisplaySurface(desc);
-        if (surf == nullptr && !commit && vidMem->getRmMemory() == nullptr) {
-            *outUnwired = true;
-            return kIOReturnSuccess;
-        }
-        createRc = (surf != nullptr) ? kIOReturnSuccess : kIOReturnNoResources;
-    } else {
-        NVRMMemoryHandle *directRm = nvRes->getRmMemory();
-        nvrm_kpi_retain_memory(directRm);
-        desc.planeOffsets[0] = 0U;
-        if (nvRes->getPitch() != 0U) {
-            desc.planePitches[0] = nvRes->getPitch();
-        }
-        if (desc.planePitches[0] == 0U) {
-            desc.planePitches[0] = width * fallbackBpp;
-        }
-        desc.blockLinear = 0U;
-        desc.log2GobsPerBlockY = 0U;
-        desc.genericMemory = 0U;
-        desc.rmMemory = directRm;
-        createRc = nvrm_kpi_display_surface_create(adapter, &desc, &surf);
-        nvrm_kpi_release_memory(adapter, directRm);
+    if (commit && !nvRes->pinForDisplay(vidMem)) {
+        return kIOReturnAborted;
     }
-
+    NVRMDisplaySurfaceHandle *surf = vidMem->acquireDisplaySurface(adapter, desc);
     if (surf == nullptr) {
-        return (createRc != kIOReturnSuccess) ? createRc : kIOReturnUnsupported;
+        if (commit) {
+            nvRes->unpinForDisplay(vidMem);
+        }
+        return kIOReturnUnsupported;
     }
-
-    storageRes->retain();
-    *outPinRes = storageRes;
+    nvRes->retain();
+    *outPrepared = commit ? vidMem : nullptr;
+    *outPinRes = nvRes;
     *outPinSurf = surf;
     layer.surface = surf;
     return kIOReturnSuccess;
@@ -895,13 +835,6 @@ bool NVDisplayPipe::init(IOGraphicsAccelerator2 *accel,
     _pipeIndex = pipeIndex;
     _headIndex = pipeIndex;
     _displayStampIndex = _accel->allocStampIndex(true);
-    if (_displayStampIndex >= 0) {
-        auto *stampBase = static_cast<volatile uint8_t *>(_accel->getStampCpuPtr());
-        const uint32_t stampOff = _accel->getStampOffset(_displayStampIndex);
-        if (stampBase != nullptr && stampOff != UINT32_MAX) {
-            __atomic_store_n(reinterpret_cast<volatile uint32_t *>(stampBase + stampOff), 0U, __ATOMIC_RELEASE);
-        }
-    }
     if (!super::init(accel, dm, fb, pipeIndex)) {
         if (_displayStampIndex >= 0) {
             _accel->freeStampIndex(_displayStampIndex);
@@ -932,34 +865,44 @@ bool NVDisplayPipe::init(IOGraphicsAccelerator2 *accel,
     if (adapter != nullptr) {
         if (nvrm_kpi_display_register_head_cb(adapter, _headIndex, &NVDisplayPipe::headEventCallback, this) ==
             kIOReturnSuccess) {
+            _callbackAdapter = adapter;
             __atomic_store_n(&_callbackRegistered, true, __ATOMIC_RELEASE);
         }
     }
     return true;
 }
 
+#ifdef DEBUG
+static bool displayDebugEnabled() {
+    int flag = 0;
+    return PE_parse_boot_argn("-nvrmdbg", &flag, sizeof(flag));
+}
+#endif
+
 void NVDisplayPipe::headEventCallback(void *context, uint32_t headIndex, uint32_t eventType, uint64_t data) {
-    (void)headIndex;
-    (void)data;
     auto *self = static_cast<NVDisplayPipe *>(context);
-    if (self == nullptr) {
+    if (self == nullptr || headIndex != self->_headIndex) {
         return;
     }
-    if (eventType == NVRM_DISPLAY_EVENT_FLIP_OCCURRED) {
-        self->signalTransactionInterrupt(nullptr);
-    } else if (eventType == NVRM_DISPLAY_EVENT_VBLANK) {
-        if (__atomic_load_n(&self->_vblIntrEnabled, __ATOMIC_ACQUIRE)) {
-            self->signalVBLInterrupt(nullptr);
+    if (eventType == NVRM_DISPLAY_EVENT_MODESET) {
+        {
+            NVScopedLock guard(self->_flipLock);
+            if (data > self->_quiescedThrough) {
+                self->_quiescedThrough = data;
+            }
         }
+        self->retireCompletedPins();
+    }
+    if (eventType == NVRM_DISPLAY_EVENT_MODESET ||
+        (eventType == NVRM_DISPLAY_EVENT_FLIP_OCCURRED && __atomic_load_n(&self->_txnIntrEnabled, __ATOMIC_ACQUIRE))) {
+        self->signalTransactionInterrupt(nullptr);
     }
 }
 
 void NVDisplayPipe::unregisterHeadCallback() {
     if (__atomic_exchange_n(&_callbackRegistered, false, __ATOMIC_ACQ_REL)) {
-        if (_accel != nullptr && _accel->getRmAdapter() != nullptr) {
-            nvrm_kpi_display_unregister_head_cb(
-                _accel->getRmAdapter(), _headIndex, &NVDisplayPipe::headEventCallback, this);
-        }
+        nvrm_kpi_display_unregister_head_cb(_callbackAdapter, _headIndex, &NVDisplayPipe::headEventCallback, this);
+        _callbackAdapter = nullptr;
     }
 }
 
@@ -968,12 +911,9 @@ void NVDisplayPipe::releaseScanoutPin(NVDisplayScanoutPin &pin) {
     if (pin.surf != nullptr && adapter != nullptr) {
         nvrm_kpi_display_surface_destroy(adapter, pin.surf);
     }
-    if (pin.rmMem != nullptr && adapter != nullptr) {
-        nvrm_kpi_release_memory(adapter, pin.rmMem);
-    }
     if (pin.res != nullptr) {
-        if (pin.preparedSysMem) {
-            pin.res->complete();
+        if (pin.prepared != nullptr) {
+            pin.res->unpinForDisplay(pin.prepared);
         }
         pin.res->release();
     }
@@ -981,11 +921,16 @@ void NVDisplayPipe::releaseScanoutPin(NVDisplayScanoutPin &pin) {
 }
 
 void NVDisplayPipe::free() {
-    unregisterHeadCallback();
-    if (_displayStampIndex >= 0 && _accel != nullptr) {
-        _accel->freeStampIndex(_displayStampIndex);
-        _displayStampIndex = -1;
+    NVAccelerator *accel = _accel;
+    if (accel) {
+        accel->retain();
     }
+    const int stamp = _displayStampIndex;
+    IOLock *lock = _flipLock;
+    if (lock) {
+        willPowerOff();
+    }
+    unregisterHeadCallback();
     NVDisplayScanoutPin retireDrop[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     NVDisplayScanoutPin activeDrop[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     if (_flipLock != nullptr) {
@@ -996,18 +941,47 @@ void NVDisplayPipe::free() {
         }
         memset(_retirePins, 0, sizeof(_retirePins));
         memset(_activePins, 0, sizeof(_activePins));
-        memset(_activeLayerState, 0, sizeof(_activeLayerState));
         IOLockUnlock(_flipLock);
         for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
             releaseScanoutPin(retireDrop[i]);
             releaseScanoutPin(activeDrop[i]);
         }
-        IOLockFree(_flipLock);
-        _flipLock = nullptr;
     }
-    _accel = nullptr;
-    _fb = nullptr;
+    // The superclass drains its queue and may still signal our stamp during free.
     super::free();
+    if (lock) {
+        IOLockFree(lock);
+    }
+    if (accel) {
+        if (stamp >= 0) {
+            accel->freeStampIndex(stamp);
+        }
+        accel->release();
+    }
+}
+
+OSObject *NVDisplayPipe::copyCapabilities() {
+    // CoreDisplay caches pipe capabilities before an offline connector can be hotplugged.
+    const bool supported =
+        _accel && _displayStampIndex >= 0 && __atomic_load_n(&_callbackRegistered, __ATOMIC_ACQUIRE) && _headIndex < 8U;
+    auto *caps = OSDictionary::withCapacity(2);
+    auto *value = supported ? kOSBooleanTrue : kOSBooleanFalse;
+    if (caps && (!caps->setObject("DisplayPipeSupported", value) || !caps->setObject("TransactionsSupported", value))) {
+        caps->release();
+        return nullptr;
+    }
+    return caps;
+}
+
+static bool translateFramebufferFormat(uint32_t pipeFormat, uint16_t bytesPerPixel, uint32_t *format) {
+    if (pipeFormat == 0x0FU && bytesPerPixel == 4U) {
+        *format = NVRM_DISPLAY_FMT_A2R10G10B10;
+    } else if (pipeFormat == 4U && (bytesPerPixel == 4U || bytesPerPixel == 8U)) {
+        *format = bytesPerPixel == 8U ? NVRM_DISPLAY_FMT_RF16GF16BF16AF16 : NVRM_DISPLAY_FMT_A8R8G8B8;
+    } else {
+        return false;
+    }
+    return true;
 }
 
 IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int bufferIndex, IOAccelResource2 *res) {
@@ -1027,9 +1001,16 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int bufferIndex, 
         return nullptr;
     }
     const uint64_t allocBytes = (totalBytes + 4095ULL) & ~4095ULL;
-    if (auto *nvRes = OSDynamicCast(NVResource, res)) {
-        nvRes->setFramebufferGeometry(width, height, static_cast<uint32_t>(rowBytes));
+    auto *nvRes = OSDynamicCast(NVResource, res);
+    uint32_t format = 0;
+    const uint16_t bpp = accelField<uint16_t>(res, kAccelResFbBytesPerPixelOff);
+    if (!nvRes ||
+        !translateFramebufferFormat(accelField<uint32_t>(this, kAccelPipeFbFormatOff), bpp, &format) ||
+        rowBytes < static_cast<uint64_t>(width) * bpp ||
+        rowBytes * height > totalBytes) {
+        return nullptr;
     }
+    nvRes->setFramebufferGeometry(width, height, static_cast<uint32_t>(rowBytes), format);
     NVVidMemory *vidMem = NVVidMemory::withAccelerator(_accel);
     if (vidMem == nullptr) {
         return nullptr;
@@ -1048,27 +1029,36 @@ void NVDisplayPipe::destroyFramebufferResource(unsigned int bufferIndex, IOAccel
 }
 
 void NVDisplayPipe::displayModeWillChange() {
-    if (_flipLock != nullptr) {
-        IOLockLock(_flipLock);
-        memset(_activeLayerState, 0, sizeof(_activeLayerState));
-        IOLockUnlock(_flipLock);
-    }
+    __atomic_store_n(&_modeChanging, true, __ATOMIC_RELEASE);
+    signalTransactionInterrupt(nullptr);
     super::displayModeWillChange();
 }
 
-void NVDisplayPipe::displayModeDidChange() { super::displayModeDidChange(); }
-
-void NVDisplayPipe::enableVBLInterrupt() {
-    __atomic_store_n(&_vblIntrEnabled, true, __ATOMIC_RELEASE);
-    super::enableVBLInterrupt();
+void NVDisplayPipe::displayModeDidChange() {
+    retireCompletedPins();
+    __atomic_store_n(&_modeChanging, false, __ATOMIC_RELEASE);
+    super::displayModeDidChange();
 }
 
-void NVDisplayPipe::disableVBLInterrupt() {
-    __atomic_store_n(&_vblIntrEnabled, false, __ATOMIC_RELEASE);
-    super::disableVBLInterrupt();
+void NVDisplayPipe::enableTransactionInterrupt() {
+    __atomic_store_n(&_txnIntrEnabled, true, __ATOMIC_RELEASE);
+    if (!_accel || !_flipLock) {
+        return;
+    }
+    uint64_t seq = 0;
+    bool quiesced = false;
+    {
+        NVScopedLock guard(_flipLock);
+        seq = _activeTxnSeq;
+        quiesced = seq != 0ULL && _quiescedThrough >= seq;
+    }
+    if (quiesced ||
+        __atomic_load_n(&_poweredOff, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&_modeChanging, __ATOMIC_ACQUIRE) ||
+        (seq && nvrm_kpi_display_get_completed_flip_seq(_accel->getRmAdapter(), _headIndex) >= seq)) {
+        signalTransactionInterrupt(nullptr);
+    }
 }
-
-void NVDisplayPipe::enableTransactionInterrupt() { __atomic_store_n(&_txnIntrEnabled, true, __ATOMIC_RELEASE); }
 
 void NVDisplayPipe::disableTransactionInterrupt() { __atomic_store_n(&_txnIntrEnabled, false, __ATOMIC_RELEASE); }
 
@@ -1100,58 +1090,64 @@ void NVDisplayPipe::signalTransactionComplete(IOAccelEvent *ev) {
     if (cmdRec.stampIndex != _displayStampIndex) {
         return;
     }
+    publishDisplayStamp(cmdRec.value);
+}
+
+void NVDisplayPipe::publishDisplayStamp(uint32_t value) {
+    if (!_accel) {
+        return;
+    }
+    NVEventMachine *em = _accel->getEventMachine();
+    if (!em || _displayStampIndex < 0) {
+        return;
+    }
     auto *stampBase = static_cast<volatile uint8_t *>(_accel->getStampCpuPtr());
     const uint32_t stampOff = _accel->getStampOffset(_displayStampIndex);
     if (stampBase != nullptr && stampOff != UINT32_MAX) {
         auto *stampPtr = reinterpret_cast<volatile uint32_t *>(stampBase + stampOff);
         uint32_t cur = __atomic_load_n(stampPtr, __ATOMIC_ACQUIRE);
-        while (static_cast<int32_t>(cmdRec.value - cur) > 0) {
-            if (__atomic_compare_exchange_n(stampPtr, &cur, cmdRec.value, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        while (static_cast<int32_t>(value - cur) > 0) {
+            if (__atomic_compare_exchange_n(stampPtr, &cur, value, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 break;
             }
         }
     }
-    em->signalStamp(_displayStampIndex, cmdRec.value);
+    em->signalStamp(_displayStampIndex, value);
     _accel->signalStampsUpdated();
 }
 
 void NVDisplayPipe::willPowerOff() {
     __atomic_store_n(&_poweredOff, true, __ATOMIC_RELEASE);
-    if (_flipLock != nullptr) {
-        NVDisplayScanoutPin dropPins[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
-        IOLockLock(_flipLock);
-        for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-            dropPins[i] = _retirePins[i];
-        }
-        memset(_retirePins, 0, sizeof(_retirePins));
-        memset(_activeLayerState, 0, sizeof(_activeLayerState));
-        IOLockUnlock(_flipLock);
-        for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-            releaseScanoutPin(dropPins[i]);
-        }
-    }
     signalTransactionInterrupt(nullptr);
 }
 
-void NVDisplayPipe::didPowerOn() { __atomic_store_n(&_poweredOff, false, __ATOMIC_RELEASE); }
+void NVDisplayPipe::didPowerOn() {
+    retireCompletedPins();
+    __atomic_store_n(&_poweredOff, false, __ATOMIC_RELEASE);
+}
 
 void NVDisplayPipe::framebufferTerminated() {
-    __atomic_store_n(&_poweredOff, true, __ATOMIC_RELEASE);
-    unregisterHeadCallback();
-    if (_flipLock != nullptr) {
-        NVDisplayScanoutPin dropPins[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
-        IOLockLock(_flipLock);
-        for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-            dropPins[i] = _retirePins[i];
-        }
-        memset(_retirePins, 0, sizeof(_retirePins));
-        memset(_activeLayerState, 0, sizeof(_activeLayerState));
-        IOLockUnlock(_flipLock);
-        for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-            releaseScanoutPin(dropPins[i]);
-        }
+    willPowerOff();
+    retireCompletedPins();
+    bool idle = false;
+    {
+        NVScopedLock guard(_flipLock);
+        idle = !_activeTxnSeq;
+    }
+    if (idle) {
+        unregisterHeadCallback();
     }
     super::framebufferTerminated();
+}
+
+bool NVDisplayPipe::transactionsEnabled() const {
+    return _accel &&
+           _flipLock &&
+           _accel->getRmAdapter() &&
+           _displayStampIndex >= 0 &&
+           !__atomic_load_n(&_modeChanging, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&_poweredOff, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&_callbackRegistered, __ATOMIC_ACQUIRE);
 }
 
 IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, bool commit, uint64_t *outFlipSeq) {
@@ -1161,17 +1157,32 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     if (txn == nullptr) {
         return kIOReturnBadArgument;
     }
-    if (_accel == nullptr || _accel->getRmAdapter() == nullptr) {
-        return kIOReturnNotReady;
-    }
-    if (__atomic_load_n(&_poweredOff, __ATOMIC_ACQUIRE)) {
-        return kIOReturnSuccess;
+    if (!transactionsEnabled()) {
+        return commit ? kIOReturnAborted : kIOReturnNotReady;
     }
 
     NVRMOpenAdapter *adapter = _accel->getRmAdapter();
     NVRMDisplayHeadInfo headInfo {};
     if (nvrm_kpi_display_get_head_info(adapter, _headIndex, &headInfo) != kIOReturnSuccess || headInfo.active == 0U) {
-        return kIOReturnSuccess;
+        return commit ? kIOReturnAborted : kIOReturnNotReady;
+    }
+
+    static constexpr uint64_t kDirtyTimestamp = 0x100ULL;
+    uint64_t dirtyBits = txn->getTransactionDirtyBits();
+    // A timestamp alone requests another presentation of the current primary IOSurface.
+    if (dirtyBits == kDirtyTimestamp) {
+        if (!txn->getPlaneResource(0U, 0U) || !txn->getPlaneIOSurface(0U, 0U)) {
+            return kIOReturnUnsupported;
+        }
+        dirtyBits |= 1ULL;
+    }
+
+    // The secondary plane and vendor-specific color payloads cannot use the primary sampled LUT.
+    static constexpr uint64_t kDirtyPlane1Gamma = 0x08ULL;
+    static constexpr uint64_t kDirtyPreCscVid = 0x200ULL;
+    static constexpr uint64_t kDirtyPostCscVid = 0x400ULL;
+    if (dirtyBits & (kDirtyPlane1Gamma | kDirtyPreCscVid | kDirtyPostCscVid)) {
+        return kIOReturnUnsupported;
     }
 
     auto *req = static_cast<NVRMDisplayFlipRequestEx *>(IOMallocZero(sizeof(NVRMDisplayFlipRequestEx)));
@@ -1189,15 +1200,17 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     const uint32_t opts = txn->getTransactionOptions();
     // Bit 0 is VSync; bit 5 is HSync. Allow tearing only when neither sync option is set.
     const bool tearing = ((opts & 0x1U) == 0U) && ((opts & 0x20U) == 0U);
-    const uint64_t dirtyBits = txn->getTransactionDirtyBits();
     const bool hasColorDirty = ((dirtyBits & kDirtyColorMask) != 0ULL);
 
     NVDisplayScanoutPin newPins[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     bool layerUpdated[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
-    uint32_t layerReqIdx[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     bool hasUnwiredLayer = false;
     IOReturn prepRc = kIOReturnSuccess;
     for (uint32_t p = 0; p < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++p) {
+        // Unchanged planes may still reference the previous transaction's resources.
+        if ((dirtyBits & (1ULL << p)) == 0ULL) {
+            continue;
+        }
         IOAccelResource2 *planeRes = txn->getPlaneResource(p, 0);
         IOSurface *ioSurf = txn->getPlaneIOSurface(p, 0);
         if (planeRes == nullptr) {
@@ -1215,38 +1228,8 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
                     layer.layerIndex = 1U;
                     layer.surface = nullptr;
                     layerUpdated[1] = true;
-                    layerReqIdx[1] = idx;
                 }
                 continue;
-            }
-            if (hasColorDirty && _flipLock != nullptr) {
-                NVRMDisplayLayerFlip cachedLayer {};
-                IOLockLock(_flipLock);
-                if (_activePins[0].surf != nullptr && _activeLayerState[0].enabled != 0U) {
-                    cachedLayer = _activeLayerState[0];
-                    newPins[0].surf = _activePins[0].surf;
-                    nvrm_kpi_display_surface_retain(newPins[0].surf);
-                    if (_activePins[0].res != nullptr) {
-                        newPins[0].res = _activePins[0].res;
-                        newPins[0].res->retain();
-                    }
-                }
-                IOLockUnlock(_flipLock);
-                if (newPins[0].surf != nullptr) {
-                    const uint32_t idx = req->layerCount++;
-                    NVRMDisplayLayerFlip &layer = req->layers[idx];
-                    layer = cachedLayer;
-                    layer.enabled = 1U;
-                    layer.layerIndex = 0U;
-                    layer.surface = newPins[0].surf;
-                    layer.surfaceAlpha = 0U;
-                    layer.minPresentInterval = tearing ? 0U : 1U;
-                    layer.tearing = tearing ? 1U : 0U;
-                    layer.useDisplaySemaphore = 0U;
-                    layer.displaySemaphoreIndex = 0U;
-                    layerUpdated[0] = true;
-                    layerReqIdx[0] = idx;
-                }
             }
             continue;
         }
@@ -1262,6 +1245,7 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
                                          &req->layers[req->layerCount],
                                          &newPins[p].res,
                                          &newPins[p].surf,
+                                         &newPins[p].prepared,
                                          &layerUnwired);
         if (prepRc != kIOReturnSuccess) {
             break;
@@ -1271,7 +1255,6 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
             hasUnwiredLayer = true;
         } else {
             layerUpdated[p] = true;
-            layerReqIdx[p] = req->layerCount;
             ++req->layerCount;
         }
     }
@@ -1281,9 +1264,6 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
             releaseScanoutPin(newPins[i]);
         }
         IOFree(req, sizeof(NVRMDisplayFlipRequestEx));
-        if (prepRc == kIOReturnNotReady) {
-            return kIOReturnSuccess;
-        }
         return prepRc;
     }
 
@@ -1293,47 +1273,46 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
 
     uint16_t *preLutBuf = nullptr;
     size_t preLutBytes = 0;
-    if (commit && (dirtyBits & kDirtyPipePreGamma) != 0ULL) {
-        if (unpackDisplayPipeGammaTable(txn->getPipePreGammaTable(), &req->preLut, &preLutBuf, &preLutBytes)) {
-            req->hasPreLut = 1U;
-        }
-    }
-    if (commit && req->hasPreLut == 0U && (dirtyBits & kDirtyPlane0Gamma) != 0ULL) {
-        if (unpackDisplayPipeGammaTable(txn->getPlaneGammaTable(0U), &req->preLut, &preLutBuf, &preLutBytes)) {
-            req->hasPreLut = 1U;
-        }
-    }
-
     uint16_t *postLutBuf = nullptr;
     size_t postLutBytes = 0;
-    if (commit && (dirtyBits & kDirtyPipePostGamma) != 0ULL) {
-        if (unpackDisplayPipeGammaTable(txn->getPipePostGammaTable(), &req->postLut, &postLutBuf, &postLutBytes)) {
-            req->hasPostLut = 1U;
+    if (commit && (dirtyBits & (kDirtyPipePreGamma | kDirtyPlane0Gamma))) {
+        auto *table = (dirtyBits & kDirtyPipePreGamma) ? txn->getPipePreGammaTable() : txn->getPlaneGammaTable(0U);
+        if (unpackDisplayPipeGammaTable(table, &req->preLut, &preLutBuf, &preLutBytes)) {
+            req->hasPreLut = 1U;
+        } else {
+            prepRc = kIOReturnIOError;
         }
     }
-
-    if (req->layerCount == 0U && req->hasCscMatrix == 0U && req->hasPreLut == 0U && req->hasPostLut == 0U) {
-        if (postLutBuf != nullptr) {
-            IOFree(postLutBuf, postLutBytes);
+    if (commit && prepRc == kIOReturnSuccess && (dirtyBits & kDirtyPipePostGamma)) {
+        if (unpackDisplayPipeGammaTable(txn->getPipePostGammaTable(), &req->postLut, &postLutBuf, &postLutBytes)) {
+            req->hasPostLut = 1U;
+        } else {
+            prepRc = kIOReturnIOError;
         }
-        if (preLutBuf != nullptr) {
-            IOFree(preLutBuf, preLutBytes);
-        }
-        for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-            releaseScanoutPin(newPins[i]);
-        }
+    }
+    if (!commit && req->layerCount == 0U && req->hasCscMatrix == 0U) {
         IOFree(req, sizeof(NVRMDisplayFlipRequestEx));
         return kIOReturnSuccess;
     }
 
     uint64_t flipSeq = 0ULL;
-    bool vrrFlip = false;
     req->headIndex = _headIndex;
     req->commit = commit ? 1U : 0U;
     req->outFlipSeq = &flipSeq;
-    req->outVrrFlip = &vrrFlip;
 
-    const IOReturn rc = nvrm_kpi_display_flip_ex(adapter, req);
+    req->readerOwner = static_cast<OSObject *>(this);
+    IOReturn rc = prepRc;
+    if (commit && rc == kIOReturnSuccess) {
+        NVEventMachine *events = _accel->getEventMachine();
+        const auto *waitEvent =
+            reinterpret_cast<const IOAccelEvent *>(reinterpret_cast<const uint8_t *>(txn) + kAccelTxnWaitEventOff);
+        if (!events || !events->isEventHardwareComplete(waitEvent)) {
+            rc = kIOReturnAborted;
+        }
+    }
+    if (rc == kIOReturnSuccess) {
+        rc = nvrm_kpi_display_flip_ex(adapter, req);
+    }
     if (postLutBuf != nullptr) {
         IOFree(postLutBuf, postLutBytes);
     }
@@ -1342,36 +1321,17 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     }
 
     if (commit && rc == kIOReturnSuccess) {
-        if (_flipLock != nullptr) {
-            NVDisplayScanoutPin dropPins[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
-            IOLockLock(_flipLock);
+        {
+            NVScopedLock guard(_flipLock);
             for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
                 if (layerUpdated[i]) {
-                    dropPins[i] = _retirePins[i];
                     _retirePins[i] = _activePins[i];
                     _activePins[i] = newPins[i];
-                    const NVRMDisplayLayerFlip &committed = req->layers[layerReqIdx[i]];
-                    if (committed.enabled != 0U) {
-                        _activeLayerState[i] = committed;
-                        _activeLayerState[i].surface = nullptr;
-                    } else {
-                        memset(&_activeLayerState[i], 0, sizeof(_activeLayerState[i]));
-                    }
                 }
             }
-            IOLockUnlock(_flipLock);
-            for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-                releaseScanoutPin(dropPins[i]);
+            if (flipSeq != 0ULL) {
+                _activeTxnSeq = flipSeq;
             }
-        } else {
-            for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-                releaseScanoutPin(newPins[i]);
-            }
-        }
-        if (vrrFlip) {
-            IOAccelDisplayPipeVRRTimeStampInfo vrrInfo {};
-            vrrInfo.timestamp = txn->getTimeStamp();
-            reportVRRStampInfo(&vrrInfo);
         }
         if (outFlipSeq != nullptr) {
             *outFlipSeq = flipSeq;
@@ -1383,12 +1343,6 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     }
     IOFree(req, sizeof(NVRMDisplayFlipRequestEx));
 
-    if (rc == kIOReturnNotReady) {
-        if (outFlipSeq != nullptr) {
-            *outFlipSeq = 0ULL;
-        }
-        return kIOReturnSuccess;
-    }
     return rc;
 }
 
@@ -1398,58 +1352,80 @@ IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *txn)
 
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn) {
     uint64_t flipSeq = 0ULL;
-    const IOReturn rc = executeTransaction(txn, true, &flipSeq);
-#ifdef DEBUG
-    if (!_loggedFirstTxn) {
-        _loggedFirstTxn = true;
-        NVGFX_LOG("NVDisplayPipe[%u]: first performTransaction rc=0x%x flipSeq=%llu", _headIndex, rc, flipSeq);
-    }
-#endif
-    if (rc == kIOReturnSuccess) {
-        if (flipSeq != 0ULL) {
-            __atomic_store_n(&_activeTxnSeq, flipSeq, __ATOMIC_SEQ_CST);
-            // Re-signal if the flip completed before _activeTxnSeq became visible.
-            NVRMOpenAdapter *adapter = (_accel != nullptr) ? _accel->getRmAdapter() : nullptr;
-            if (adapter != nullptr && nvrm_kpi_display_get_completed_flip_seq(adapter, _headIndex) >= flipSeq) {
-                signalTransactionInterrupt(nullptr);
-            }
-        } else {
-            // Complete immediately on inactive/headless heads where no hardware flip interrupt will fire.
-            completeTransaction(txn);
+    IOReturn rc = kIOReturnAborted;
+    if (transactionsEnabled()) {
+        // NotReady leaves this queue entry asleep until the next transaction interrupt.
+        if (!retireCompletedPins()) {
+            return kIOReturnNotReady;
         }
-    } else {
-        NVGFX_LOG("NVDisplayPipe[%u]: performTransaction failed (0x%x)", _headIndex, rc);
+        rc = executeTransaction(txn, true, &flipSeq);
+        if (rc == kIOReturnBusy && retireCompletedPins()) {
+            rc = executeTransaction(txn, true, &flipSeq);
+        }
+        if (rc == kIOReturnBusy) {
+            return kIOReturnNotReady;
+        }
+    }
+    if (rc == kIOReturnNotReady || rc == kIOReturnAborted) {
+#ifdef DEBUG
+        if (txn && displayDebugEnabled()) {
+            NVGFX_LOG(
+                "head[%u] transaction aborted rc=0x%x dirty=0x%llx", _headIndex, rc, txn->getTransactionDirtyBits());
+        }
+#endif
+        return kIOReturnAborted;
+    }
+    if (rc == kIOReturnSuccess) {
+        if (flipSeq == 0ULL) {
+            completeTransaction(txn);
+        } else if (nvrm_kpi_display_get_completed_flip_seq(_accel->getRmAdapter(), _headIndex) >= flipSeq) {
+            // The worker may have signaled before the accepted pins were published.
+            retireCompletedPins();
+            signalTransactionInterrupt(nullptr);
+        }
     }
     return rc;
 }
 
-bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) {
-    (void)txn;
-    NVRMOpenAdapter *adapter = (_accel != nullptr) ? _accel->getRmAdapter() : nullptr;
-    const uint64_t targetSeq = __atomic_load_n(&_activeTxnSeq, __ATOMIC_ACQUIRE);
-    const bool complete = (adapter == nullptr) ||
-                          (targetSeq == 0ULL) ||
-                          __atomic_load_n(&_poweredOff, __ATOMIC_ACQUIRE) ||
-                          (nvrm_kpi_display_get_completed_flip_seq(adapter, _headIndex) >= targetSeq);
-    if (complete && _flipLock != nullptr) {
-        NVDisplayScanoutPin dropPins[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
-        IOLockLock(_flipLock);
-        for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-            dropPins[i] = _retirePins[i];
+bool NVDisplayPipe::retireCompletedPins() {
+    NVDisplayScanoutPin retired[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
+    NVDisplayScanoutPin inactive[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
+    {
+        NVScopedLock guard(_flipLock);
+        NVRMOpenAdapter *adapter = _accel ? _accel->getRmAdapter() : nullptr;
+        const bool quiesced = _quiescedThrough != 0 && _quiescedThrough >= _activeTxnSeq;
+        if (_activeTxnSeq &&
+            !quiesced &&
+            (!adapter || nvrm_kpi_display_get_completed_flip_seq(adapter, _headIndex) < _activeTxnSeq)) {
+            return false;
         }
-        memset(_retirePins, 0, sizeof(_retirePins));
-        IOLockUnlock(_flipLock);
         for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-            releaseScanoutPin(dropPins[i]);
+            retired[i] = _retirePins[i];
+            _retirePins[i] = NVDisplayScanoutPin {};
+            if (quiesced) {
+                inactive[i] = _activePins[i];
+                _activePins[i] = NVDisplayScanoutPin {};
+            }
+        }
+        if (quiesced) {
+            _activeTxnSeq = 0;
         }
     }
-    return complete;
+    for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
+        releaseScanoutPin(retired[i]);
+        releaseScanoutPin(inactive[i]);
+    }
+    return true;
 }
 
-IOReturn NVDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *txn) {
-    // Delegate to base Path A async flow so GPU render and pageon finish before performTransaction().
-    return super::submitTransaction(txn);
+bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) {
+    (void)txn;
+    return retireCompletedPins() ||
+           __atomic_load_n(&_poweredOff, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&_modeChanging, __ATOMIC_ACQUIRE);
 }
+
+IOReturn NVDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *txn) { return super::submitTransaction(txn); }
 
 OSDefineMetaClassAndStructors(NVShared, super);
 
@@ -1733,11 +1709,6 @@ void NVResource::free() {
     }
     OSSafeReleaseNULL(_savedVidMem);
     _fallenBackToSysMem = false;
-    if (_rmMem != nullptr && _accel != nullptr && _accel->getRmAdapter() != nullptr) {
-        _accel->accountVramFree(_rmMemDesc.sizeBytes);
-        nvrm_kpi_free_memory(_accel->getRmAdapter(), _rmMem);
-        _rmMem = nullptr;
-    }
     if (_dirtyLock != nullptr) {
         IOLockFree(_dirtyLock);
         _dirtyLock = nullptr;
@@ -1766,27 +1737,6 @@ IOAccelResource2 *NVResource::resolveStorageResource(IOAccelResource2 *res) {
         cur = next;
     }
     return cur;
-}
-
-NVRMMemoryHandle *NVResource::getResidentVidRmMemory() const {
-    if (auto *vidMem = OSDynamicCast(NVVidMemory, accelResMemory(this))) {
-        if (NVRMMemoryHandle *h = vidMem->getRmMemory()) {
-            return h;
-        }
-    }
-    return _rmMem;
-}
-
-NVRMMemoryHandle *NVResource::retainResidentVidRmMemory() const {
-    if (auto *vidMem = OSDynamicCast(NVVidMemory, accelResMemory(this))) {
-        if (NVRMMemoryHandle *h = vidMem->retainRmMemory()) {
-            return h;
-        }
-    }
-    if (_rmMem) {
-        nvrm_kpi_retain_memory(_rmMem);
-    }
-    return _rmMem;
 }
 
 uint32_t NVResource::getLinearPitch() const {
@@ -1827,7 +1777,20 @@ bool NVResource::initialize(IOAccelNewResourceArgs *args, unsigned long long arg
     if (args && argsSize >= (kAccelNewResVendorOff + 2U * sizeof(uint32_t))) {
         const uint32_t *vendor = accelNewResVendor(args);
         if (vendor[0] == kNVResArgsMagic) {
-            _nvResFlags = vendor[1] & ~kNVResFlagLegacyAnonymousBuffer;
+            constexpr uint32_t userFlags = kNVResFlagBar1CpuVisible |
+                                           kNVResFlagCompressed |
+                                           kNVResFlagLinearShadow |
+                                           kNVResFlagDepthZ16 |
+                                           kNVResFlagDepthZ24S8 |
+                                           kNVResFlagDepthZ32F |
+                                           kNVResFlagDepthZ32FS8 |
+                                           kNVResFlagStencilS8 |
+                                           kNVResFlagStatusPage |
+                                           kNVResFlagAppBar1;
+            _nvResFlags = vendor[1] & userFlags;
+            if ((_nvResFlags & kNVResFlagAppBar1) && _nvResFlags != (kNVResFlagBar1CpuVisible | kNVResFlagAppBar1)) {
+                return false;
+            }
             if ((_nvResFlags & kNVResFlagLinearShadow) != 0 &&
                 argsSize >= (kAccelNewResLinShadowOff + sizeof(NVTexLinearShadowInfo))) {
                 const NVTexLinearShadowInfo *srcInfo = accelNewResLinShadow(args);
@@ -1884,18 +1847,15 @@ bool NVResource::allocMemory(IOAccelShared2 *shared) {
     }
     if (!vidMem->getRmMemory()) {
         (void)vidMem->wire();
-        if (!vidMem->getRmMemory() && _accel) {
+        if (!vidMem->getRmMemory() && _accel && !vidMem->isBar1CpuVisible()) {
             if (_accel->freeToPrepareMemory(vidMem)) {
                 vidMem->complete();
             }
         }
     }
     if (!vidMem->getRmMemory()) {
-        if ((_nvResFlags & kNVResFlagBar1CpuVisible) != 0) {
-            return false;
-        }
-        // Leave unwired on active overcommit so new_resource still assigns an immutable GPU VA;
-        // prepare() will wire after eviction or fall back to sysmem at the same VA.
+        // A missing BAR1 mapping declines optional placement. The client releases this VA and retries in sysmem.
+        // Other resources can still wire on first prepare after eviction.
         return true;
     }
     if ((_nvResFlags & kNVResFlagBar1CpuVisible) == 0) {
@@ -2447,6 +2407,8 @@ void NVResource::markGpuVidWrite() {
         vidValid[f] |= 0xFFFFU;
         sysValid[f] = 0U;
     }
+    NVScopedLock guard(_dirtyLock);
+    _fullPageonRequired = false;
 }
 
 void NVResource::zeroVidMemory(IOAccelEvent *ev, unsigned long long ktraceId) {
@@ -2841,6 +2803,9 @@ private:
 };
 
 bool NVResource::fallback() {
+    if (_nvResFlags & kNVResFlagBar1CpuVisible) {
+        return false;
+    }
     NVMappingSnapshot snapshot;
     if (!snapshot.acquire(_migrationActive)) {
         return false;
@@ -3084,6 +3049,9 @@ bool NVResource::tryPromoteFallbackToVram() {
 }
 
 bool NVResource::prepare() {
+    if ((_nvResFlags & kNVResFlagBar1CpuVisible) && !_bar1PinnedVidMem) {
+        return false;
+    }
     if (_fallenBackToSysMem) {
         bool needLinearPageon = false;
         if (!tryPromoteFallbackToVram() && _linearShadowInfo) {
@@ -3324,56 +3292,6 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
     return true;
 }
 
-IOReturn NVResource::allocVramBacking(uint64_t sizeBytes, uint32_t width, uint32_t height, uint32_t pitch) {
-    if (_accel == nullptr || _accel->getRmAdapter() == nullptr || sizeBytes == 0) {
-        return kIOReturnBadArgument;
-    }
-    if (_rmMem != nullptr) {
-        _accel->accountVramFree(_rmMemDesc.sizeBytes);
-        nvrm_kpi_free_memory(_accel->getRmAdapter(), _rmMem);
-        _rmMem = nullptr;
-        memset(&_rmMemDesc, 0, sizeof(_rmMemDesc));
-    }
-
-    const uint32_t baseFlags = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_WRITE_COMB | NVRM_MEM_FLAG_GPU_CACHED;
-    uint32_t allocFlags = baseFlags;
-    if (sizeBytes >= kHugePageSizeBytes && (sizeBytes & kHugePageMask) == 0) {
-        allocFlags |= NVRM_MEM_FLAG_HUGE_PAGE;
-    }
-    IOReturn rc = nvrm_kpi_alloc_memory(_accel->getRmAdapter(), sizeBytes, allocFlags, &_rmMem, &_rmMemDesc);
-    if (rc != kIOReturnSuccess && (allocFlags & NVRM_MEM_FLAG_HUGE_PAGE) != 0) {
-        rc = nvrm_kpi_alloc_memory(_accel->getRmAdapter(), sizeBytes, baseFlags, &_rmMem, &_rmMemDesc);
-    }
-    if (rc == kIOReturnSuccess) {
-        _accel->accountVramAlloc(_rmMemDesc.sizeBytes);
-        _width = width;
-        _height = height;
-        _pitch = pitch;
-    }
-    return rc;
-}
-
-bool NVResource::extractPhysicalPages(uint64_t **outPages, uint32_t *outPageCount) const {
-    const IOAccelMemory *memObj = accelResSysMemory(this);
-    if (!memObj) {
-        const IOAccelMemory *gpuMem = accelResMemory(this);
-        if (!OSDynamicCast(NVVidMemory, const_cast<IOAccelMemory *>(gpuMem))) {
-            memObj = gpuMem;
-        }
-    }
-    uint64_t bytes = (memObj != nullptr) ? memObj->getLength() : 0ULL;
-    if (bytes == 0 && _linearShadowInfo != nullptr) {
-        bytes = _linearShadowInfo->linearSliceStrideBytes;
-    }
-    if (bytes == 0 && _pitch != 0 && _height != 0) {
-        bytes = static_cast<uint64_t>(_pitch) * static_cast<uint64_t>(_height);
-    }
-    if (memObj == nullptr || bytes == 0) {
-        return false;
-    }
-    return nvExtractPagesFromAccelMemory(memObj, bytes, outPages, outPageCount);
-}
-
 void NVResource::rebuildPagingBuffer() {}
 
 uint64_t NVResource::getLevelOffset(unsigned char face, unsigned char level, int *outPitch) {
@@ -3446,14 +3364,17 @@ void NVResource::calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *outV
             _width = w;
             _height = h;
             _pitch = tiledRowStride;
-            // Display ISO engines cannot scan out compressed FB; allocate IOSurface VRAM as block-linear scanout.
-            _nvResFlags = kNVResFlagLinearShadow | kNVResFlagBlockLinear | kNVResFlagScanout;
+            _nvResFlags = kNVResFlagLinearShadow | kNVResFlagBlockLinear;
+            uint32_t format = 0;
+            if (surf->isDisplayable() &&
+                linOff == 0 &&
+                translateIOSurfacePixelFormat(surf->getPixelFormat(), &format)) {
+                _nvResFlags |= kNVResFlagScanout;
+            }
         } else {
             vramBytes = 0;
             pitchBytes = 0;
         }
-    } else if (_rmMem != nullptr) {
-        vramBytes = _rmMemDesc.sizeBytes;
     }
 
     if (outVram != nullptr)
@@ -3601,8 +3522,19 @@ void NVVidMemory::unwire() {
         super::unwire();
         return;
     }
+    {
+        NVScopedLock guard(_mapLock);
+        if (_displayPinCount || _unwiring) {
+            return;
+        }
+        _unwiring = true;
+    }
     retain();
     super::unwire();
+    {
+        NVScopedLock guard(_mapLock);
+        _unwiring = false;
+    }
     release();
 }
 
@@ -3658,14 +3590,21 @@ void NVVidMemory::detachMapLocked(NVMemoryMap *map) {
 }
 
 bool NVVidMemory::matchForReuse(void *priv, unsigned long long size) {
-    if (!super::matchForReuse(priv, size)) {
+    if (isBar1CpuVisible() || !super::matchForReuse(priv, size)) {
         return false;
     }
     const uint32_t wantFlags = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(priv));
-    return _nvResFlags == wantFlags;
+    NVScopedLock guard(_mapLock);
+    return !_displayPinCount && !_unwiring && _nvResFlags == wantFlags;
 }
 
 IOReturn NVVidMemory::setPurgeable(unsigned int state, unsigned int *outPrev) {
+    if (isBar1CpuVisible()) {
+        if (outPrev) {
+            *outPrev = 2U;
+        }
+        return kIOReturnSuccess;
+    }
     const IOReturn rc = super::setPurgeable(state, outPrev);
     if (rc != kIOReturnSuccess) {
         return rc;
@@ -3746,45 +3685,42 @@ bool NVVidMemory::allocPhysical() {
     if (!accel->canAdmitVramAllocation(len)) {
         return false;
     }
-    uint32_t baseFlags = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_WRITE_COMB | NVRM_MEM_FLAG_GPU_CACHED;
+    uint32_t allocFlags = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_WRITE_COMB | NVRM_MEM_FLAG_GPU_CACHED;
     if ((resFlags & kNVResFlagBar1CpuVisible) != 0) {
-        baseFlags |= NVRM_MEM_FLAG_CPU_VISIBLE;
+        allocFlags |= NVRM_MEM_FLAG_CPU_VISIBLE;
+        if (resFlags & kNVResFlagAppBar1) {
+            allocFlags |= NVRM_MEM_FLAG_APP_BAR1;
+        }
     } else {
         if ((resFlags & kNVResFlagCompressed) != 0) {
-            baseFlags |= NVRM_MEM_FLAG_COMPRESSED;
+            allocFlags |= NVRM_MEM_FLAG_COMPRESSED;
         }
         if ((resFlags & kNVResFlagDepthZ16) != 0) {
-            baseFlags |= NVRM_MEM_FLAG_DEPTH_Z16;
+            allocFlags |= NVRM_MEM_FLAG_DEPTH_Z16;
         } else if ((resFlags & kNVResFlagDepthZ24S8) != 0) {
-            baseFlags |= NVRM_MEM_FLAG_DEPTH_Z24S8;
+            allocFlags |= NVRM_MEM_FLAG_DEPTH_Z24S8;
         } else if ((resFlags & kNVResFlagDepthZ32F) != 0) {
-            baseFlags |= NVRM_MEM_FLAG_DEPTH_Z32F;
+            allocFlags |= NVRM_MEM_FLAG_DEPTH_Z32F;
         } else if ((resFlags & kNVResFlagDepthZ32FS8) != 0) {
-            baseFlags |= NVRM_MEM_FLAG_DEPTH_Z32FS8;
+            allocFlags |= NVRM_MEM_FLAG_DEPTH_Z32FS8;
         } else if ((resFlags & kNVResFlagStencilS8) != 0) {
-            baseFlags |= NVRM_MEM_FLAG_STENCIL_S8;
+            allocFlags |= NVRM_MEM_FLAG_STENCIL_S8;
         }
     }
     if ((resFlags & kNVResFlagBlockLinear) != 0) {
-        baseFlags |= NVRM_MEM_FLAG_BLOCK_LINEAR;
+        allocFlags |= NVRM_MEM_FLAG_BLOCK_LINEAR;
     }
     if ((resFlags & kNVResFlagScanout) != 0) {
-        baseFlags |= NVRM_MEM_FLAG_SCANOUT | NVRM_MEM_FLAG_CONTIGUOUS;
-        baseFlags &= ~NVRM_MEM_FLAG_COMPRESSED;
+        allocFlags |= NVRM_MEM_FLAG_SCANOUT | NVRM_MEM_FLAG_CONTIGUOUS;
+        allocFlags &= ~NVRM_MEM_FLAG_COMPRESSED;
     }
-    uint32_t allocFlags = baseFlags;
     if ((resFlags & kNVResFlagBar1CpuVisible) == 0 && len >= kHugePageSizeBytes && (len & kHugePageMask) == 0) {
         allocFlags |= NVRM_MEM_FLAG_HUGE_PAGE;
     }
 
     NVRMMemoryHandle *newRm = nullptr;
     NVRMMemoryDesc newDesc {};
-    IOReturn rc = nvrm_kpi_alloc_memory(accel->getRmAdapter(), len, allocFlags, &newRm, &newDesc);
-    if ((rc != kIOReturnSuccess || newRm == nullptr) && (allocFlags & NVRM_MEM_FLAG_HUGE_PAGE) != 0) {
-        newRm = nullptr;
-        memset(&newDesc, 0, sizeof(newDesc));
-        rc = nvrm_kpi_alloc_memory(accel->getRmAdapter(), len, baseFlags, &newRm, &newDesc);
-    }
+    const IOReturn rc = nvrm_kpi_alloc_memory(accel->getRmAdapter(), len, allocFlags, &newRm, &newDesc);
     if (rc != kIOReturnSuccess || newRm == nullptr) {
         return false;
     }
@@ -3832,25 +3768,138 @@ NVRMMemoryHandle *NVVidMemory::retainRmMemoryWithOffset(uint64_t *outSubOffset) 
     return rm;
 }
 
-NVRMDisplaySurfaceHandle *NVVidMemory::acquireDisplaySurface(const NVRMDisplaySurfaceDesc &desc) {
+NVVidMemory *NVResource::retainDisplayMemory() {
+    NVScopedLock guard(_dirtyLock);
+    if (!_displayReaders && __atomic_test_and_set(&_migrationActive, __ATOMIC_ACQUIRE)) {
+        return nullptr;
+    }
+    auto *memory = OSDynamicCast(NVVidMemory, accelResMemory(this));
+    if (memory) {
+        memory->retain();
+    }
+    if (!_displayReaders) {
+        __atomic_clear(&_migrationActive, __ATOMIC_RELEASE);
+    }
+    return memory;
+}
+
+bool NVResource::pinForDisplay(NVVidMemory *memory) {
+    if (!memory) {
+        return false;
+    }
+    // Match physical teardown's map-before-dirty order. Publish both pins only after excluding migration.
+    NVScopedLock mapGuard(memory->_mapLock);
+    if (memory->_unwiring ||
+        !memory->_rmMem ||
+        !memory->isScanout() ||
+        memory->isSubAllocated() ||
+        memory->getRmSubOffset() ||
+        memory->_displayPinCount == UINT32_MAX) {
+#ifdef DEBUG
+        const unsigned flags = memory->_unwiring |
+                               (!memory->_rmMem << 1) |
+                               (!memory->isScanout() << 2) |
+                               (memory->isSubAllocated() << 3) |
+                               ((memory->getRmSubOffset() != 0) << 4) |
+                               ((memory->_displayPinCount == UINT32_MAX) << 5);
+        mapGuard.unlock();
+        if (displayDebugEnabled()) {
+            NVGFX_LOG("display pin failed unwiring/noRM/nonScanout/slab/offset/overflow=0x%x", flags);
+        }
+#endif
+        return false;
+    }
+    NVScopedLock dirtyGuard(_dirtyLock);
+    if (!_displayReaders && __atomic_test_and_set(&_migrationActive, __ATOMIC_ACQUIRE)) {
+#ifdef DEBUG
+        dirtyGuard.unlock();
+        mapGuard.unlock();
+        if (displayDebugEnabled()) {
+            NVGFX_LOG("display pin failed migration active");
+        }
+#endif
+        return false;
+    }
+    const auto *rw = accelResSysMemory(this) ? accelResSharedRw(this) : nullptr;
+    const bool sysValid = rw && (rw[0] & 1U);
+    const bool pendingUpload = sysValid && (!(rw[0x0C] & 1U) ||
+                                            (rw[0x1C] & 1U) ||
+                                            _fullPageonRequired ||
+                                            _dirtyFull ||
+                                            _dirtyRangeCount ||
+                                            _dirtyTexRectCount);
+    if (accelResMemory(this) != memory || accelResPrepCount(this) == 0U || _fallenBackToSysMem || pendingUpload) {
+#ifdef DEBUG
+        const unsigned flags = (accelResMemory(this) != memory) |
+                               ((accelResPrepCount(this) == 0U) << 1) |
+                               (_fallenBackToSysMem << 2) |
+                               (pendingUpload << 3) |
+                               (sysValid << 4) |
+                               ((rw && !(rw[0x0C] & 1U)) << 5) |
+                               ((rw && (rw[0x1C] & 1U)) << 6) |
+                               (_fullPageonRequired << 7) |
+                               (_dirtyFull << 8) |
+                               ((_dirtyRangeCount != 0) << 9) |
+                               ((_dirtyTexRectCount != 0) << 10);
+#endif
+        if (_displayReaders == 0U) {
+            __atomic_clear(&_migrationActive, __ATOMIC_RELEASE);
+        }
+#ifdef DEBUG
+        dirtyGuard.unlock();
+        mapGuard.unlock();
+        if (displayDebugEnabled()) {
+            NVGFX_LOG(
+                "display pin failed mismatch/unprepared/fallback/upload/sys/noVRAM/cpu/pageon/full/range/rect=0x%x",
+                flags);
+        }
+#endif
+        return false;
+    }
+    ++_displayReaders;
+    ++memory->_displayPinCount;
+    memory->retain();
+    return true;
+}
+
+void NVResource::unpinForDisplay(NVVidMemory *memory) {
+    {
+        NVScopedLock mapGuard(memory->_mapLock);
+        NVScopedLock dirtyGuard(_dirtyLock);
+        --memory->_displayPinCount;
+        if (--_displayReaders == 0U) {
+            __atomic_clear(&_migrationActive, __ATOMIC_RELEASE);
+        }
+    }
+    memory->release();
+}
+
+NVRMDisplaySurfaceHandle *NVVidMemory::acquireDisplaySurface(NVRMOpenAdapter *adapter,
+                                                             const NVRMDisplaySurfaceDesc &desc) {
     lockMaps();
+    const uint64_t logical = getLogicalSizeBytes();
+    const uint64_t length = getLength();
     if (_rmMem == nullptr ||
-        _vramSlabIdx >= 0 ||
-        _rmSubOffset != 0ULL ||
+        isSubAllocated() ||
+        getRmSubOffset() != 0ULL ||
+        !isScanout() ||
         _accel == nullptr ||
-        _accel->getRmAdapter() == nullptr) {
+        adapter == nullptr ||
+        _accel->getRmAdapter() != adapter ||
+        !nvrmDisplaySurfaceFits(&desc, _rmMemDesc.flags, logical < length ? logical : length)) {
         unlockMaps();
         return nullptr;
     }
     if (_displaySurf != nullptr &&
-        _displaySurfW == desc.width &&
-        _displaySurfH == desc.height &&
-        _displaySurfFmt == desc.pixelFormat &&
-        _displaySurfPitch0 == desc.planePitches[0] &&
-        _displaySurfPitch1 == desc.planePitches[1] &&
-        _displaySurfOff1 == desc.planeOffsets[1] &&
-        _displaySurfBlockLinear == desc.blockLinear &&
-        _displaySurfYLog2 == desc.log2GobsPerBlockY) {
+        _displayDesc.width == desc.width &&
+        _displayDesc.height == desc.height &&
+        _displayDesc.pixelFormat == desc.pixelFormat &&
+        _displayDesc.planeCount == desc.planeCount &&
+        _displayDesc.planeOffsets[0] == desc.planeOffsets[0] &&
+        _displayDesc.planePitches[0] == desc.planePitches[0] &&
+        _displayDesc.blockLinear == desc.blockLinear &&
+        _displayDesc.genericMemory == desc.genericMemory &&
+        _displayDesc.log2GobsPerBlockY == desc.log2GobsPerBlockY) {
         NVRMDisplaySurfaceHandle *cached = _displaySurf;
         nvrm_kpi_display_surface_retain(cached);
         unlockMaps();
@@ -3858,7 +3907,6 @@ NVRMDisplaySurfaceHandle *NVVidMemory::acquireDisplaySurface(const NVRMDisplaySu
     }
     NVRMMemoryHandle *rmMem = _rmMem;
     nvrm_kpi_retain_memory(rmMem);
-    NVRMOpenAdapter *adapter = _accel->getRmAdapter();
     unlockMaps();
 
     NVRMDisplaySurfaceDesc createDesc = desc;
@@ -3873,27 +3921,20 @@ NVRMDisplaySurfaceHandle *NVVidMemory::acquireDisplaySurface(const NVRMDisplaySu
         return nullptr;
     }
 
-    NVRMDisplaySurfaceHandle *oldSurf = nullptr;
     lockMaps();
-    if (_rmMem == rmMem && _vramSlabIdx < 0 && _rmSubOffset == 0ULL) {
-        oldSurf = _displaySurf;
-        _displaySurf = newSurf;
-        _displaySurfW = desc.width;
-        _displaySurfH = desc.height;
-        _displaySurfFmt = desc.pixelFormat;
-        _displaySurfPitch0 = desc.planePitches[0];
-        _displaySurfPitch1 = desc.planePitches[1];
-        _displaySurfOff1 = desc.planeOffsets[1];
-        _displaySurfBlockLinear = desc.blockLinear;
-        _displaySurfYLog2 = desc.log2GobsPerBlockY;
-        nvrm_kpi_display_surface_retain(newSurf);
+    if (_rmMem != rmMem || isSubAllocated() || getRmSubOffset() != 0ULL) {
         unlockMaps();
-        if (oldSurf != nullptr) {
-            nvrm_kpi_display_surface_destroy(adapter, oldSurf);
-        }
-        return newSurf;
+        nvrm_kpi_display_surface_destroy(adapter, newSurf);
+        return nullptr;
     }
+    NVRMDisplaySurfaceHandle *oldSurf = _displaySurf;
+    _displaySurf = newSurf;
+    _displayDesc = desc;
+    nvrm_kpi_display_surface_retain(newSurf);
     unlockMaps();
+    if (oldSurf != nullptr) {
+        nvrm_kpi_display_surface_destroy(adapter, oldSurf);
+    }
     return newSurf;
 }
 
@@ -3983,19 +4024,18 @@ void NVVidMemory::deallocPhysical() {
     uint32_t unmapCap = kInlineUnmaps;
 
     lockMaps();
+    if (_displayPinCount) {
+        unlockMaps();
+        return;
+    }
     NVRMDisplaySurfaceHandle *dropDisplaySurf = _displaySurf;
     _displaySurf = nullptr;
-    _displaySurfW = 0;
-    _displaySurfH = 0;
-    _displaySurfFmt = 0;
-    _displaySurfPitch0 = 0;
-    _displaySurfPitch1 = 0;
-    _displaySurfOff1 = 0;
-    _displaySurfBlockLinear = 0;
-    _displaySurfYLog2 = 0;
     NVRMMemoryHandle *oldRm = _rmMem;
     if (!oldRm) {
         unlockMaps();
+        if (dropDisplaySurf && _accel && _accel->getRmAdapter()) {
+            nvrm_kpi_display_surface_destroy(_accel->getRmAdapter(), dropDisplaySurf);
+        }
         return;
     }
     const uint64_t oldBytes = _rmMemDesc.sizeBytes;
@@ -4241,16 +4281,15 @@ bool NVMemoryMap::commitIntoGPUPageTable() {
     if (vidMem != nullptr) {
         uint64_t subOff = 0;
         NVRMMemoryHandle *rmHandle = vidMem->retainRmMemoryWithOffset(&subOff);
+        if (!rmHandle && vidMem->isBar1CpuVisible()) {
+            return false;
+        }
         if (rmHandle == nullptr) {
             (void)vidMem->wire();
             rmHandle = vidMem->retainRmMemoryWithOffset(&subOff);
         }
         if (rmHandle == nullptr) {
-            (void)vidMem->allocPhysical();
-            rmHandle = vidMem->retainRmMemoryWithOffset(&subOff);
-        }
-        if (rmHandle == nullptr) {
-            NVGFX_LOG("NVMemoryMap: vidmem allocPhysical failed (gpuVa=0x%llx len=%llu)", gpuVa, length);
+            NVGFX_LOG("NVMemoryMap: vidmem wire failed (len=%llu)", length);
             return false;
         }
         uint64_t mappedVa = 0;
@@ -4261,11 +4300,7 @@ bool NVMemoryMap::commitIntoGPUPageTable() {
                 nvrm_kpi_unmap_gpu_va(_accel->getRmAdapter(), vas, rmHandle, mappedVa);
             }
             nvrm_kpi_release_memory(_accel->getRmAdapter(), rmHandle);
-            NVGFX_LOG("NVMemoryMap: vidmem map_gpu_va failed (rc=0x%x gpuVa=0x%llx mapped=0x%llx len=%llu)",
-                      mapRc,
-                      gpuVa,
-                      mappedVa,
-                      length);
+            NVGFX_LOG("NVMemoryMap: vidmem map_gpu_va failed (rc=0x%x len=%llu)", mapRc, length);
             return false;
         }
         vidMem->lockMaps();
@@ -4289,7 +4324,7 @@ bool NVMemoryMap::commitIntoGPUPageTable() {
     uint64_t *physPages = nullptr;
     uint32_t pageCount = 0;
     if (!nvExtractPagesFromAccelMemory(memObj, length, &physPages, &pageCount)) {
-        NVGFX_LOG("NVMemoryMap: extractPagesFromAccelMemory failed (gpuVa=0x%llx len=%llu)", gpuVa, length);
+        NVGFX_LOG("NVMemoryMap: extractPagesFromAccelMemory failed (len=%llu)", length);
         return false;
     }
 
@@ -4309,11 +4344,7 @@ bool NVMemoryMap::commitIntoGPUPageTable() {
         if (mapRc == kIOReturnSuccess && mappedVa != 0) {
             nvrm_kpi_unmap_gpu_va(_accel->getRmAdapter(), vas, rmMem, mappedVa);
         }
-        NVGFX_LOG("NVMemoryMap: sysmem map_gpu_va failed (rc=0x%x gpuVa=0x%llx mapped=0x%llx pages=%u)",
-                  mapRc,
-                  gpuVa,
-                  mappedVa,
-                  pageCount);
+        NVGFX_LOG("NVMemoryMap: sysmem map_gpu_va failed (rc=0x%x pages=%u)", mapRc, pageCount);
         nvrm_kpi_free_memory(_accel->getRmAdapter(), rmMem);
         return false;
     }

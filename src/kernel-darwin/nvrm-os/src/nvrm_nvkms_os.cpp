@@ -51,7 +51,36 @@ struct nvkms_sema_t {
     int32_t count;
 };
 
+// KAPI reports head and layer but no submission cookie. Fence both queues at arm time.
+struct NVKMSFlipQueue {
+    uint64_t queued;
+    uint64_t dequeued;
+    uint64_t cutoff[NVKMS_KAPI_MAX_HEADS];
+    uint64_t epoch[NVKMS_KAPI_MAX_HEADS];
+
+    void arm(uint32_t head, uint64_t generation) {
+        cutoff[head] = queued;
+        epoch[head] = generation;
+    }
+
+    void noteQueued(uint64_t origin) {
+        ++queued;
+        if (origin) {
+            for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+                if (origin < epoch[h]) {
+                    cutoff[h] = queued;
+                }
+            }
+        }
+    }
+
+    bool current(uint32_t head) const { return dequeued > cutoff[head]; }
+};
+
 struct nvkms_per_open {
+    nvkms_per_open *next;
+    NVKMSFlipQueue flips;
+    uint32_t primaryHwHead[NVKMS_KAPI_MAX_HEADS];
     void *nvkmsData;
     struct NvKmsKapiDevice *kapiDevice;
     IOSimpleLock *eventLock;
@@ -60,6 +89,8 @@ struct nvkms_per_open {
     bool eventRunning;
     bool closing;
 };
+
+static nvkms_per_open *gKapiOpens = nullptr;
 
 static void nvkmsDestroyTimerObj(nvkms_timer_t *timer) {
     if (timer == nullptr) {
@@ -86,7 +117,12 @@ static void nvkmsEventQueueWorker(thread_call_param_t p0, thread_call_param_t p1
         if (popen->closing || !popen->eventPending || popen->kapiDevice == nullptr) {
             popen->eventPending = false;
             popen->eventRunning = false;
+            const bool wake = popen->closing;
+            auto *event = &popen->eventRunning;
             IOSimpleLockUnlockEnableInterrupt(popen->eventLock, s0);
+            if (wake) {
+                thread_wakeup(event);
+            }
             return;
         }
         popen->eventPending = false;
@@ -209,7 +245,11 @@ static constexpr uint32_t kNVRMMaxCopyinSlots = 8U;
 static IOSimpleLock *gCopyinLock = nullptr;
 static NVRMKernelCopyinSlot gCopyinSlots[kNVRMMaxCopyinSlots] {};
 
+static uint64_t gDeferredEpoch = 1;
+static uint64_t gDispatchEpoch = 0;
+
 struct NVKMSDeferredTimerItem {
+    uint64_t epoch;
     nvkms_timer_proc_t *proc;
     struct nvkms_ref_ptr *refPtr;
     NvU32 dataU32;
@@ -269,6 +309,7 @@ static void nvkmsDeferredTimerWorker(thread_call_param_t p0, thread_call_param_t
         IOLock *kmsLock = NVRMOpenRegistry::getNvkmsLock();
         if (kmsLock != nullptr) {
             IOLockLock(kmsLock);
+            gDispatchEpoch = item.epoch;
             if (item.refPtr != nullptr) {
                 void *livePtr = nvkms_dec_ref(item.refPtr);
                 if (livePtr != nullptr && item.proc != nullptr) {
@@ -277,6 +318,7 @@ static void nvkmsDeferredTimerWorker(thread_call_param_t p0, thread_call_param_t
             } else if (item.proc != nullptr) {
                 item.proc(nullptr, item.dataU32);
             }
+            gDispatchEpoch = 0;
             IOLockUnlock(kmsLock);
         } else if (item.refPtr != nullptr) {
             (void)nvkms_dec_ref(item.refPtr);
@@ -286,6 +328,70 @@ static void nvkmsDeferredTimerWorker(thread_call_param_t p0, thread_call_param_t
 }
 
 namespace NVRMOpenRegistry {
+
+static nvkms_per_open *findKapiOpenLocked(struct NvKmsKapiDevice *device) {
+    for (auto *open = gKapiOpens; open; open = open->next) {
+        if (open->kapiDevice == device) {
+            return open;
+        }
+    }
+    return nullptr;
+}
+
+uint32_t getNvkmsPrimaryHwHead(struct NvKmsKapiDevice *device, uint32_t apiHead) {
+    if (!device || apiHead >= NVKMS_KAPI_MAX_HEADS) {
+        return NV_INVALID_HEAD;
+    }
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    return open && !open->closing ? open->primaryHwHead[apiHead] : NV_INVALID_HEAD;
+}
+
+bool armNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head) {
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    if (!open || open->closing) {
+        return false;
+    }
+    open->flips.arm(head, __atomic_add_fetch(&gDeferredEpoch, 1ULL, __ATOMIC_ACQ_REL));
+    return true;
+}
+
+bool currentNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head) {
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    return open && !open->closing && open->flips.current(head);
+}
+
+void stopNvkmsEvents(struct NvKmsKapiDevice *device) {
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    if (!open) {
+        return;
+    }
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(open->eventLock);
+    open->closing = true;
+    open->eventPending = false;
+    IOSimpleLockUnlockEnableInterrupt(open->eventLock, state);
+    const bool canceled = thread_call_cancel(open->eventCall);
+    guard.unlock();
+
+    state = IOSimpleLockLockDisableInterrupt(open->eventLock);
+    if (canceled) {
+        open->eventRunning = false;
+    }
+    while (open->eventRunning) {
+        assert_wait(&open->eventRunning, THREAD_UNINT);
+        IOSimpleLockUnlockEnableInterrupt(open->eventLock, state);
+        thread_block(THREAD_CONTINUE_NULL);
+        state = IOSimpleLockLockDisableInterrupt(open->eventLock);
+    }
+    auto *event = &open->eventRunning;
+    IOSimpleLockUnlockEnableInterrupt(open->eventLock, state);
+    if (canceled) {
+        thread_wakeup(event);
+    }
+}
 
 void initKernelKapiCopyin() {
     if (gCopyinLock == nullptr) {
@@ -428,6 +534,7 @@ bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter) {
         if (ioctlOk &&
             allocParams->reply.status == NVKMS_ALLOC_DEVICE_STATUS_SUCCESS &&
             allocParams->reply.numDisps > 0) {
+            adapter->displayIsGpuL2Coherent = allocParams->reply.displayIsGpuL2Coherent != NV_FALSE;
             adapter->nvkmsQueryOpen = popen;
             adapter->nvkmsQueryDevHandle = allocParams->reply.deviceHandle;
             adapter->nvkmsQueryDispHandle = allocParams->reply.dispHandles[0];
@@ -661,14 +768,7 @@ NvBool nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *proc,
         IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
         return NV_FALSE;
     }
-    if (usec == 0ULL && gDeferredCount >= 64U) {
-        const uint32_t prevIdx = (gDeferredTail + kNVKMSDeferredQueueCap - 1U) % kNVKMSDeferredQueueCap;
-        const NVKMSDeferredTimerItem &prev = gDeferredRing[prevIdx];
-        if (prev.proc == proc && prev.refPtr == ref_ptr && prev.dataU32 == dataU32 && prev.usec == 0ULL) {
-            IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
-            return NV_TRUE;
-        }
-    }
+    const uint64_t epoch = __atomic_load_n(&gDeferredEpoch, __ATOMIC_ACQUIRE);
     if (gDeferredCount >= kNVKMSDeferredQueueCap) {
         IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
         return NV_FALSE;
@@ -677,6 +777,7 @@ NvBool nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *proc,
         nvkms_inc_ref(ref_ptr);
     }
     NVKMSDeferredTimerItem &slot = gDeferredRing[gDeferredTail];
+    slot.epoch = epoch;
     slot.proc = proc;
     slot.refPtr = ref_ptr;
     slot.dataU32 = dataU32;
@@ -730,6 +831,7 @@ void nvkms_event_queue_changed(nvkms_per_open_handle_t *pOpenKernel, NvBool even
     bool needKick = false;
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(pOpenKernel->eventLock);
     if (!pOpenKernel->closing) {
+        pOpenKernel->flips.noteQueued(gDispatchEpoch);
         pOpenKernel->eventPending = true;
         if (!pOpenKernel->eventRunning) {
             pOpenKernel->eventRunning = true;
@@ -793,6 +895,9 @@ struct nvkms_per_open *nvkms_open_from_kapi(struct NvKmsKapiDevice *device) {
         return nullptr;
     }
     popen->kapiDevice = device;
+    for (auto &head : popen->primaryHwHead) {
+        head = NV_INVALID_HEAD;
+    }
     popen->eventLock = IOSimpleLockAlloc();
     popen->eventCall = thread_call_allocate(nvkmsEventQueueWorker, popen);
     if (popen->eventLock == nullptr || popen->eventCall == nullptr) {
@@ -807,6 +912,10 @@ struct nvkms_per_open *nvkms_open_from_kapi(struct NvKmsKapiDevice *device) {
     }
     IOLockLock(kmsLock);
     popen->nvkmsData = nvKmsOpen(0, NVKMS_CLIENT_KERNEL_SPACE, popen);
+    if (popen->nvkmsData) {
+        popen->next = gKapiOpens;
+        gKapiOpens = popen;
+    }
     IOLockUnlock(kmsLock);
     if (popen->nvkmsData == nullptr) {
         thread_call_free(popen->eventCall);
@@ -821,52 +930,36 @@ void nvkms_close_from_kapi(struct nvkms_per_open *popen) {
     if (popen == nullptr) {
         return;
     }
-    if (popen->eventLock != nullptr) {
-        const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(popen->eventLock);
-        popen->closing = true;
-        popen->eventPending = false;
-        IOSimpleLockUnlockEnableInterrupt(popen->eventLock, s0);
-    }
-
-    // Close NVKMS before freeing eventLock/eventCall so no concurrent callback can touch popen.
-    IOLock *kmsLock = NVRMOpenRegistry::getNvkmsLock();
-    if (kmsLock != nullptr) {
-        IOLockLock(kmsLock);
-        if (popen->nvkmsData != nullptr) {
-            nvKmsClose(popen->nvkmsData);
-            popen->nvkmsData = nullptr;
-        }
-        IOLockUnlock(kmsLock);
-    }
-
-    if (popen->eventCall != nullptr) {
-        if (popen->eventLock != nullptr) {
-            if (thread_call_cancel(popen->eventCall)) {
-                const IOInterruptState s1 = IOSimpleLockLockDisableInterrupt(popen->eventLock);
-                popen->eventRunning = false;
-                IOSimpleLockUnlockEnableInterrupt(popen->eventLock, s1);
-            } else {
-                for (uint32_t waitedMs = 0; waitedMs < 5000U; ++waitedMs) {
-                    const IOInterruptState s1 = IOSimpleLockLockDisableInterrupt(popen->eventLock);
-                    const bool running = popen->eventRunning;
-                    IOSimpleLockUnlockEnableInterrupt(popen->eventLock, s1);
-                    if (!running) {
-                        break;
-                    }
-                    IOSleep(1);
-                }
+    NVRMOpenRegistry::stopNvkmsEvents(popen->kapiDevice);
+    {
+        NVScopedLock guard(NVRMOpenRegistry::getNvkmsLock());
+        for (auto **it = &gKapiOpens; *it; it = &(*it)->next) {
+            if (*it == popen) {
+                *it = popen->next;
+                break;
             }
-        } else {
-            (void)thread_call_cancel(popen->eventCall);
         }
-        thread_call_free(popen->eventCall);
-        popen->eventCall = nullptr;
+        nvKmsClose(popen->nvkmsData);
     }
-    if (popen->eventLock != nullptr) {
-        IOSimpleLockFree(popen->eventLock);
-        popen->eventLock = nullptr;
-    }
+    thread_call_free(popen->eventCall);
+    IOSimpleLockFree(popen->eventLock);
     IOFree(popen, sizeof(nvkms_per_open));
+}
+
+static void recordNvkmsHeadRouting(nvkms_per_open *popen, const NvKmsSetModeParams &params) {
+    if (!params.request.commit ||
+        params.reply.status != NVKMS_SET_MODE_STATUS_SUCCESS ||
+        !(params.request.requestedDispsBitMask & 1U)) {
+        return;
+    }
+    // KAPI addresses the first display engine. Only requested heads have a valid reply.
+    const uint32_t mask = params.request.disp[0].requestedHeadsBitMask;
+    for (uint32_t i = 0; i < NVKMS_KAPI_MAX_HEADS; ++i) {
+        const auto &head = params.reply.disp[0].head[i];
+        if ((mask & (1U << i)) && head.status == NVKMS_SET_MODE_ONE_HEAD_STATUS_SUCCESS) {
+            popen->primaryHwHead[i] = head.hwHead;
+        }
+    }
 }
 
 NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *popen, NvU32 cmd, void *params_address, const size_t params_size) {
@@ -878,6 +971,15 @@ NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *popen, NvU32 cmd, void *para
     const NvBool ok = (popen->nvkmsData != nullptr)
                           ? nvKmsIoctl(popen->nvkmsData, cmd, reinterpret_cast<NvU64>(params_address), params_size)
                           : NV_FALSE;
+    if (ok && cmd == NVKMS_IOCTL_SET_MODE && params_size == sizeof(NvKmsSetModeParams)) {
+        recordNvkmsHeadRouting(popen, *static_cast<const NvKmsSetModeParams *>(params_address));
+    }
+    if (ok &&
+        cmd == NVKMS_IOCTL_GET_NEXT_EVENT &&
+        params_size == sizeof(NvKmsGetNextEventParams) &&
+        static_cast<NvKmsGetNextEventParams *>(params_address)->reply.valid) {
+        ++popen->flips.dequeued;
+    }
     IOLockUnlock(kmsLock);
     return ok;
 }

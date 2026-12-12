@@ -20,7 +20,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 7U
+#define NVRM_OPEN_KPI_VERSION 8U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_DISPLAY_HOTPLUG (1U << 1)
@@ -135,6 +135,7 @@ typedef struct NVRMChannelInfo {
 #define NVRM_MEM_FLAG_DEPTH_MASK (0x1FU << 10)
 #define NVRM_MEM_FLAG_BLOCK_LINEAR (1U << 15)
 #define NVRM_MEM_FLAG_SCANOUT (1U << 16)
+#define NVRM_MEM_FLAG_APP_BAR1 (1U << 17)
 
 typedef struct NVRMMemoryDesc {
     uint64_t sizeBytes;
@@ -204,6 +205,48 @@ typedef struct NVRMDisplaySurfaceDesc {
     const uint64_t *pagePhysAddrs;
     uint32_t pageCount;
 } NVRMDisplaySurfaceDesc;
+
+static inline bool nvrmDisplaySurfaceFits(const NVRMDisplaySurfaceDesc *desc, uint32_t flags, uint64_t bytes) {
+    const uint32_t required = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_SCANOUT | NVRM_MEM_FLAG_CONTIGUOUS;
+    const uint32_t forbidden = NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_COMPRESSED | NVRM_MEM_FLAG_DEPTH_MASK;
+    if (desc->pagePhysAddrs || desc->pageCount) {
+        if (desc->rmMemory ||
+            !desc->pagePhysAddrs ||
+            !desc->pageCount ||
+            desc->pageCount >= (1U << 20) ||
+            flags != NVRM_MEM_FLAG_SYSMEM ||
+            bytes > ((uint64_t)desc->pageCount << 12)) {
+            return false;
+        }
+    } else if ((flags & required) != required || (flags & forbidden) != 0U) {
+        return false;
+    }
+    if (desc->planeCount != 1U ||
+        desc->planeOffsets[0] != 0U ||
+        desc->width == 0U ||
+        desc->width > UINT16_MAX ||
+        desc->height == 0U ||
+        desc->height > UINT16_MAX ||
+        desc->pixelFormat > NVRM_DISPLAY_FMT_X2B10G10R10_XR ||
+        desc->pixelFormat == NVRM_DISPLAY_FMT_Y8_V8U8_420 ||
+        desc->pixelFormat == NVRM_DISPLAY_FMT_Y10_V10U10_420) {
+        return false;
+    }
+    const uint32_t bpp = desc->pixelFormat == NVRM_DISPLAY_FMT_RF16GF16BF16AF16 ? 8U : 4U;
+    const uint32_t pitch = desc->planePitches[0];
+    const bool tiled = (flags & NVRM_MEM_FLAG_BLOCK_LINEAR) != 0U;
+    if (pitch < desc->width * bpp ||
+        (pitch & (tiled ? 63U : 255U)) != 0U ||
+        (pitch >> 6) > 8191U ||
+        desc->blockLinear != tiled ||
+        desc->genericMemory != tiled ||
+        desc->log2GobsPerBlockY > (tiled ? 5U : 0U)) {
+        return false;
+    }
+    const uint32_t rows = tiled ? (8U << desc->log2GobsPerBlockY) : 1U;
+    const uint32_t padded = (desc->height + rows - 1U) & ~(rows - 1U);
+    return (uint64_t)pitch * padded <= bytes;
+}
 
 typedef struct NVRMDisplayHeadInfo {
     uint32_t headIndex;
@@ -282,6 +325,7 @@ typedef struct NVRMDisplayFlipRequestEx {
     NVRMDisplayLutUpdate postLut;
     uint64_t *outFlipSeq;
     bool *outVrrFlip;
+    void *readerOwner; // Optional OSObject retained through head quiescence.
 } NVRMDisplayFlipRequestEx;
 
 typedef struct NVRMDisplayFlipRequest {

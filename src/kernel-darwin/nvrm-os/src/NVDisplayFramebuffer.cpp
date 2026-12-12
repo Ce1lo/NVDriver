@@ -6,8 +6,9 @@
 //
 
 #include <string.h>
-#include <kern/clock.h>
+#include <kern/thread.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -16,6 +17,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
+#include <class/clc570.h>
 
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 #include "NVRMOpen/NVAGDC.hpp"
@@ -46,6 +48,9 @@ static inline NvS16 clampToS16(int32_t v) {
 }
 
 static inline uint16_t colorBpcToMask(uint32_t bpc) {
+    if (bpc == 6U) {
+        return static_cast<uint16_t>(kIOBitsPerColorComponent6);
+    }
     if (bpc >= 12U) {
         return static_cast<uint16_t>(kIOBitsPerColorComponent12);
     }
@@ -53,6 +58,11 @@ static inline uint16_t colorBpcToMask(uint32_t bpc) {
         return static_cast<uint16_t>(kIOBitsPerColorComponent10);
     }
     return static_cast<uint16_t>(kIOBitsPerColorComponent8);
+}
+
+static uintptr_t connectionDepthMask(uint16_t encoding, uint32_t bpc) {
+    const unsigned shift = encoding == kIOPixelEncodingYCbCr422 ? 16U : encoding == kIOPixelEncodingYCbCr444 ? 8U : 0U;
+    return static_cast<uintptr_t>(colorBpcToMask(bpc)) << shift;
 }
 
 static void writeIdentityCscMatrix(struct NvKmsCscMatrix *out) {
@@ -81,19 +91,102 @@ static __attribute__((noinline)) void initHeadLayerCscDefaults(struct NvKmsKapiH
     }
 }
 
+struct NVScanoutBacking {
+    NVScanoutBacking *next;
+    IODeviceMemory *range;
+    struct NvKmsKapiMemory *memory;
+    void *cpu;
+    NVRMMemoryHandle *offline;
+};
+
+static IODeviceMemory *makeScanoutRange(NVRMOpenAdapter *adapter,
+                                        uint64_t base,
+                                        uint64_t bytes,
+                                        struct NvKmsKapiMemory *mem,
+                                        void *cpu,
+                                        NVRMMemoryHandle *offline) {
+    auto *entry = static_cast<NVScanoutBacking *>(IOMallocZero(sizeof(NVScanoutBacking)));
+    if (!entry) {
+        return nullptr;
+    }
+    auto *range = IODeviceMemory::withRange(base, bytes);
+    if (!range) {
+        IOFree(entry, sizeof(*entry));
+        return nullptr;
+    }
+    entry->range = range;
+    entry->memory = mem;
+    entry->cpu = cpu;
+    entry->offline = offline;
+    range->retain();
+    NVScopedLock guard(NVRMOpenRegistry::getKernelMapLock());
+    entry->next = adapter->scanoutBackings;
+    adapter->scanoutBackings = entry;
+    return range;
+}
+
+void NVRMOpenRegistry::drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev, bool stopped) {
+    NVScanoutBacking *drop = nullptr;
+    {
+        NVScopedLock guard(getKernelMapLock());
+        for (auto **link = &adapter->scanoutBackings; *link;) {
+            auto *entry = *link;
+            // The list owns a reference. A published head, an in-flight caller or any map owns another.
+            if ((!entry->offline && !dev) || (!stopped && entry->range->getRetainCount() != 1)) {
+                link = &entry->next;
+                continue;
+            }
+            *link = entry->next;
+            entry->next = drop;
+            drop = entry;
+        }
+    }
+    while (drop) {
+        auto *next = drop->next;
+        if (stopped && drop->range->getRetainCount() != 1) {
+            // IOFramebuffer has stopped and dropped its own kernel map. Revoke surviving client mappings.
+            drop->range->redirect(kernel_task, true);
+        }
+        drop->range->release();
+        if (drop->offline) {
+            rmMemoryRelease(adapter, drop->offline);
+        } else {
+            const auto &kapi = adapter->nvkmsKapiTable;
+            kapi.unmapMemory(dev, drop->memory, NVKMS_KAPI_MAPPING_TYPE_KERNEL, drop->cpu);
+            kapi.freeMemory(dev, drop->memory);
+        }
+        IOFree(drop, sizeof(*drop));
+        drop = next;
+    }
+}
+
+static bool scanoutRangeFits(uint64_t bar, uint64_t capacity, uint64_t base, uint64_t mapped, uint64_t bytes) {
+    return bar &&
+           base >= bar &&
+           !(base & PAGE_MASK) &&
+           bytes &&
+           bytes <= mapped &&
+           bytes <= capacity &&
+           base - bar <= capacity - bytes &&
+           bytes - 1ULL <= UINT64_MAX - base;
+}
+
 static __attribute__((noinline)) IOReturn allocAndMapScanoutSurface(NVRMOpenAdapter *adapter,
                                                                     struct NvKmsKapiDevice *dev,
                                                                     uint32_t width,
                                                                     uint32_t height,
                                                                     IOIndex depth,
-                                                                    struct NvKmsKapiMemory **outMem,
-                                                                    struct NvKmsKapiSurface **outSurf,
-                                                                    void **outMapCpu,
-                                                                    uint64_t *outBar1Phys,
-                                                                    uint64_t *outBar1Len) {
+                                                                    IODeviceMemory **outRange,
+                                                                    struct NvKmsKapiSurface **outSurf) {
     const struct NvKmsKapiFunctionsTable &kapi = adapter->nvkmsKapiTable;
     const uint32_t bytesPerPixel = (depth == 2) ? 8U : 4U;
+    if (width == 0U || height == 0U || width > UINT16_MAX || height > UINT16_MAX) {
+        return kIOReturnBadArgument;
+    }
     const uint32_t pitch = alignPitch256(width, bytesPerPixel);
+    if ((pitch >> 6) > 8191U) {
+        return kIOReturnUnsupported;
+    }
     const enum NvKmsSurfaceMemoryFormat format =
         (depth == 2) ? NvKmsSurfaceMemoryFormatRF16GF16BF16AF16
                      : ((depth == 1) ? NvKmsSurfaceMemoryFormatA2B10G10R10 : NvKmsSurfaceMemoryFormatA8R8G8B8);
@@ -130,124 +223,29 @@ static __attribute__((noinline)) IOReturn allocAndMapScanoutSurface(NVRMOpenAdap
         return kIOReturnNoResources;
     }
 
-    // Keep linear scanout BAR1-mapped across active modes so kIOFBVRAMMemory + fVramMapOffset remains valid.
-    void *newMapCpu = nullptr;
-    uint64_t newBar1Phys = 0;
-    uint64_t newBar1Len = 0;
-    if (kapi.mapMemory != nullptr &&
-        kapi.mapMemory(dev, newMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &newMapCpu) &&
-        newMapCpu != nullptr) {
-        if (!NVRMOpenRegistry::lookupKernelMappingPhys(newMapCpu, &newBar1Phys, &newBar1Len) ||
-            newBar1Phys < adapter->info.bar1PhysAddr ||
-            memParams.size > adapter->info.bar1Length ||
-            (newBar1Phys - adapter->info.bar1PhysAddr) > (adapter->info.bar1Length - memParams.size)) {
-            if (kapi.unmapMemory != nullptr) {
-                kapi.unmapMemory(dev, newMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, newMapCpu);
-            }
-            newMapCpu = nullptr;
-            newBar1Phys = 0;
-            newBar1Len = 0;
-        } else {
-            const size_t zeroBytes = static_cast<size_t>((memParams.size <= newBar1Len) ? memParams.size : newBar1Len);
-            memset(newMapCpu, 0, zeroBytes);
-            __asm__ volatile("sfence" ::: "memory");
-            newBar1Len = zeroBytes;
-        }
+    void *cpu = nullptr;
+    uint64_t base = 0;
+    uint64_t length = 0;
+    IODeviceMemory *range = nullptr;
+    if (kapi.mapMemory(dev, newMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &cpu) &&
+        cpu &&
+        NVRMOpenRegistry::lookupKernelMappingPhys(cpu, &base, &length, true) &&
+        scanoutRangeFits(adapter->info.bar1PhysAddr, adapter->info.bar1Length, base, length, memParams.size)) {
+        range = makeScanoutRange(adapter, base, surfSize, newMem, cpu, nullptr);
     }
-
-    *outMem = newMem;
+    if (!range) {
+        kapi.destroySurface(dev, newSurf);
+        if (cpu) {
+            kapi.unmapMemory(dev, newMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, cpu);
+        }
+        kapi.freeMemory(dev, newMem);
+        return kIOReturnNoResources;
+    }
+    memset(cpu, 0, static_cast<size_t>(memParams.size));
+    __asm__ volatile("sfence" ::: "memory");
+    *outRange = range;
     *outSurf = newSurf;
-    *outMapCpu = newMapCpu;
-    *outBar1Phys = newBar1Phys;
-    *outBar1Len = newBar1Len;
     return kIOReturnSuccess;
-}
-
-static __attribute__((noinline)) void populatePreservedHeadsForModeset(NVRMOpenAdapter *adapter,
-                                                                       uint32_t targetHead,
-                                                                       NVRMDisplayFlipScratch *scratch) {
-    scratch->cfg.headsMask = (1U << adapter->numHwHeads) - 1U;
-    for (uint32_t h = 0; h < adapter->numHwHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-        if (h == targetHead) {
-            continue;
-        }
-        struct NvKmsKapiHeadRequestedConfig &ohc = scratch->cfg.headRequestedConfig[h];
-        const NVRMHeadDisplayState &oh = adapter->heads[h];
-        if (oh.modeActive && !oh.dpmsOff && oh.activeDisplay != 0) {
-            initHeadLayerCscDefaults(ohc, &oh);
-            ohc.modeSetConfig.bActive = NV_TRUE;
-            ohc.modeSetConfig.numDisplays = 1;
-            ohc.modeSetConfig.displays[0] = oh.activeDisplay;
-            ohc.modeSetConfig.mode = oh.activeMode;
-            ohc.modeSetConfig.vrrEnabled = oh.vrrEnabled ? NV_TRUE : NV_FALSE;
-            ohc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
-            ohc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
-            ohc.modeSetConfig.colorBpc =
-                (oh.colorBpc != 0U) ? oh.colorBpc : NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
-            ohc.flags.activeChanged = NV_TRUE;
-            ohc.flags.displaysChanged = NV_TRUE;
-            ohc.flags.modeChanged = NV_TRUE;
-            ohc.flags.olutFpNormScaleChanged = NV_TRUE;
-            if (oh.olutEnabled && oh.olutSurf[oh.olutSlot] != nullptr) {
-                ohc.modeSetConfig.olut.enabled = NV_TRUE;
-                ohc.modeSetConfig.olut.lutSurface = oh.olutSurf[oh.olutSlot];
-                ohc.modeSetConfig.olut.offset = 0;
-                ohc.modeSetConfig.olut.vssSegments = oh.olutVssSegments;
-                ohc.modeSetConfig.olut.lutEntries = oh.olutEntries;
-                ohc.flags.olutChanged = NV_TRUE;
-            }
-            if (oh.cursorValid && oh.cursorVisible && oh.cursorSurf[oh.cursorSlot] != nullptr) {
-                ohc.cursorRequestedConfig.surface = oh.cursorSurf[oh.cursorSlot];
-                ohc.cursorRequestedConfig.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA;
-                ohc.cursorRequestedConfig.compParams.surfaceAlpha = 0U;
-                ohc.cursorRequestedConfig.dstX = clampToS16(oh.cursorX);
-                ohc.cursorRequestedConfig.dstY = clampToS16(oh.cursorY);
-                ohc.cursorRequestedConfig.flags.surfaceChanged = NV_TRUE;
-                ohc.cursorRequestedConfig.flags.dstXYChanged = NV_TRUE;
-            }
-            struct NvKmsKapiSurface *ohSurf = (oh.flipSurf != nullptr) ? oh.flipSurf : oh.scanoutSurf;
-            if (ohSurf != nullptr) {
-                struct NvKmsKapiLayerRequestedConfig &op = ohc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
-                const uint32_t ohSrcW =
-                    (oh.activeScanoutWidth > 0U) ? oh.activeScanoutWidth : oh.activeMode.timings.hVisible;
-                const uint32_t ohSrcH =
-                    (oh.activeScanoutHeight > 0U) ? oh.activeScanoutHeight : oh.activeMode.timings.vVisible;
-                const uint32_t ohDstW = (oh.activeMode.timings.hVisible > 0U) ? oh.activeMode.timings.hVisible : ohSrcW;
-                const uint32_t ohDstH = (oh.activeMode.timings.vVisible > 0U) ? oh.activeMode.timings.vVisible : ohSrcH;
-                op.config.surface = ohSurf;
-                op.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
-                op.config.minPresentInterval = 1;
-                op.config.srcWidth = static_cast<NvU16>(ohSrcW);
-                op.config.srcHeight = static_cast<NvU16>(ohSrcH);
-                op.config.dstWidth = static_cast<NvU16>(ohDstW);
-                op.config.dstHeight = static_cast<NvU16>(ohDstH);
-                op.flags.surfaceChanged = NV_TRUE;
-                op.flags.srcXYChanged = NV_TRUE;
-                op.flags.srcWHChanged = NV_TRUE;
-                op.flags.dstXYChanged = NV_TRUE;
-                op.flags.dstWHChanged = NV_TRUE;
-                op.flags.cscChanged = NV_TRUE;
-                if (oh.layerFmtSwapActive[NVKMS_KAPI_LAYER_PRIMARY_IDX]) {
-                    writeSwapRbCscMatrix(&op.config.matrixOverrides.fmtCtm);
-                    op.config.matrixOverrides.enabled.fmtCtm = NV_TRUE;
-                } else {
-                    op.config.matrixOverrides.enabled.fmtCtm = NV_FALSE;
-                }
-                op.flags.matrixOverridesChanged = NV_TRUE;
-                if (oh.layerWasFp16[NVKMS_KAPI_LAYER_PRIMARY_IDX]) {
-                    op.config.inputTf = NVKMS_INPUT_TF_LINEAR;
-                    op.flags.inputTfChanged = NV_TRUE;
-                }
-            }
-        } else {
-            initHeadLayerCscDefaults(ohc, nullptr);
-            ohc.modeSetConfig.bActive = NV_FALSE;
-            ohc.modeSetConfig.numDisplays = 0;
-            ohc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
-            ohc.flags.activeChanged = NV_TRUE;
-            ohc.flags.displaysChanged = NV_TRUE;
-        }
-    }
 }
 
 class NVNvkmsDeviceRef {
@@ -268,6 +266,11 @@ public:
     }
 
     struct NvKmsKapiDevice *get() const { return _dev; }
+    struct NvKmsKapiDevice *detach() {
+        auto *dev = _dev;
+        _dev = nullptr;
+        return dev;
+    }
 
     NVNvkmsDeviceRef(const NVNvkmsDeviceRef &) = delete;
     NVNvkmsDeviceRef &operator=(const NVNvkmsDeviceRef &) = delete;
@@ -284,7 +287,7 @@ struct NVProbeTopologyScratch {
     struct NvKmsKapiStaticDisplayInfo si;
     struct NvKmsKapiStaticDisplayInfo chosenStatic;
     struct NvKmsKapiDisplayMode kapiMode;
-    NvKmsKapiDisplay displays[16];
+    NvKmsKapiDisplay displays[NV_DPY_ID_MAX_DPYS_IN_LIST];
     NvKmsKapiConnector otherConnectors[NVKMS_KAPI_MAX_HEADS];
 };
 
@@ -334,6 +337,29 @@ static bool connectorsIncompatible(const NVRMOpenAdapter *adapter, NvKmsKapiConn
     return false;
 }
 
+static IODeviceMemory *allocOfflineRange(NVRMOpenAdapter *adapter) {
+    constexpr uint64_t bytes = 65536ULL;
+    constexpr uint32_t flags = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_CPU_VISIBLE | NVRM_MEM_FLAG_CONTIGUOUS;
+    NVRMMemoryDesc desc {};
+    NVRMMemoryHandle *mem = nullptr;
+    if (NVRMOpenRegistry::rmMemoryAlloc(adapter, bytes, flags, &mem, &desc) != kIOReturnSuccess || !mem) {
+        return nullptr;
+    }
+    uint64_t base = 0, length = 0;
+    if (desc.sizeBytes >= bytes &&
+        NVRMOpenRegistry::lookupKernelMappingPhys(desc.kernelCpuAddr, &base, &length, true) &&
+        base == desc.bar1BusAddr &&
+        scanoutRangeFits(adapter->info.bar1PhysAddr, adapter->info.bar1Length, base, length, bytes)) {
+        memset(desc.kernelCpuAddr, 0, bytes);
+        __asm__ volatile("sfence" ::: "memory");
+        if (auto *range = makeScanoutRange(adapter, base, bytes, nullptr, nullptr, mem)) {
+            return range;
+        }
+    }
+    NVRMOpenRegistry::rmMemoryRelease(adapter, mem);
+    return nullptr;
+}
+
 NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *adapter, uint32_t headIndex) {
     if (adapter == nullptr || headIndex >= NVKMS_KAPI_MAX_HEADS) {
         return nullptr;
@@ -366,12 +392,11 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
 }
 
 void NVDADisplayFramebuffer::free() {
-    if (_offlineVramMem != nullptr && _adapter != nullptr) {
-        NVRMOpenRegistry::rmMemoryRelease(_adapter, _offlineVramMem);
-        _offlineVramMem = nullptr;
+    OSSafeReleaseNULL(_bootRange);
+    if (_offlineRange) {
+        OSSafeReleaseNULL(_offlineRange);
+        NVRMOpenRegistry::drainScanoutBackings(_adapter, nullptr, false);
     }
-    _offlineVramPhys = 0;
-    _offlineVramSize = 0;
     if (_gammaCache != nullptr) {
         IOFree(_gammaCache, sizeof(uint16_t) * 3U * kMaxGammaEntries);
         _gammaCache = nullptr;
@@ -410,43 +435,32 @@ bool NVDADisplayFramebuffer::start(IOService *provider) {
         setProperty(kIOFBDependentIDKey, provider->getRegistryEntryID(), 64);
         setProperty(kIOFBDependentIndexKey, static_cast<uint64_t>(_headIndex), 32);
     }
-    if (_adapter && !_offlineVramMem) {
-        // Dedicated immutable 64 KiB BAR1 backing keeps getVRAMRange() valid across mode changes without PAT aliasing.
-        NVRMMemoryDesc desc {};
-        NVRMMemoryHandle *mem = nullptr;
-        const uint32_t memFlags = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_CPU_VISIBLE | NVRM_MEM_FLAG_CONTIGUOUS;
-        if (NVRMOpenRegistry::rmMemoryAlloc(_adapter, kOfflineVramBytes, memFlags, &mem, &desc) == kIOReturnSuccess &&
-            mem &&
-            desc.bar1BusAddr != 0 &&
-            desc.sizeBytes != 0) {
-            _offlineVramMem = mem;
-            _offlineVramPhys = static_cast<IOPhysicalAddress>(desc.bar1BusAddr);
-            _offlineVramSize = desc.sizeBytes;
-        } else if (mem) {
-            NVRMOpenRegistry::rmMemoryRelease(_adapter, mem);
-        }
-    }
-
     // Detect UEFI boot console ownership independently of NVKMS mode count so head 0 reports isConsoleDevice().
     if (_headIndex == 0 && _adapter != nullptr) {
         PE_Video consoleInfo {};
         if (NVRMOpenRegistry::adapterOwnsBootConsole(_adapter, &consoleInfo)) {
             _ownsBootConsole = true;
+            const uint64_t pitch = consoleInfo.v_rowBytes;
+            const uint64_t height = consoleInfo.v_height;
+            if (consoleInfo.v_width <= UINT16_MAX &&
+                height <= UINT16_MAX &&
+                consoleInfo.v_depth == 32 &&
+                pitch >= 4ULL * consoleInfo.v_width &&
+                pitch <= UINT32_MAX) {
+                const uint64_t bytes = pitch * height;
+                const uint64_t base = consoleInfo.v_baseAddr;
+                if (!(bytes & PAGE_MASK) &&
+                    scanoutRangeFits(_adapter->info.bar1PhysAddr, _adapter->info.bar1Length, base, bytes, bytes)) {
+                    _bootRange = IODeviceMemory::withRange(base, bytes);
+                }
+            }
         }
     }
 
+    _offlineRange = allocOfflineRange(_adapter);
     refreshDisplayState(0, false);
 
-    if (!super::start(provider)) {
-        if (_offlineVramMem && _adapter) {
-            NVRMOpenRegistry::rmMemoryRelease(_adapter, _offlineVramMem);
-            _offlineVramMem = nullptr;
-            _offlineVramPhys = 0;
-            _offlineVramSize = 0;
-        }
-        return false;
-    }
-    return true;
+    return super::start(provider);
 }
 
 void NVDADisplayFramebuffer::stop(IOService *provider) {
@@ -454,98 +468,179 @@ void NVDADisplayFramebuffer::stop(IOService *provider) {
     {
         NVScopedLock fbGuard(_fbLock);
         unregisterVblankLocked();
-        if (_vblLock != nullptr) {
-            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
-            _vblIntr.proc = nullptr;
-            _vblIntr.target = nullptr;
-            _vblIntr.ref = nullptr;
-            _vblIntr.enabled = false;
-            IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+        for (auto &slot : _vblIntr) {
+            clearVblankSlotLocked(slot);
         }
         _connectIntr.proc = nullptr;
         _connectIntr.target = nullptr;
         _connectIntr.ref = nullptr;
         _connectIntr.enabled = false;
-        disableNvkmsHeadLocked(&td);
+        disableNvkmsHeadLocked(td);
     }
     releaseHeadTeardownHandles(td);
 
-    // Let IOFramebuffer and accelerator tear down any fVramMap before freeing _offlineVramMem.
     super::stop(provider);
-    NVRMMemoryHandle *dropMem = nullptr;
+    fFrameBuffer = nullptr;
+    OSSafeReleaseNULL(fVramMap);
+    OSSafeReleaseNULL(userAccessRanges);
+    IODeviceMemory *offline = nullptr;
+    IODeviceMemory *boot = nullptr;
     {
         NVScopedLock fbGuard(_fbLock);
-        dropMem = _offlineVramMem;
-        _offlineVramMem = nullptr;
-        _offlineVramPhys = 0;
-        _offlineVramSize = 0;
+        boot = _bootRange;
+        _bootRange = nullptr;
+        offline = _offlineRange;
+        _offlineRange = nullptr;
     }
-    if (dropMem && _adapter) {
-        NVRMOpenRegistry::rmMemoryRelease(_adapter, dropMem);
-    }
+    OSSafeReleaseNULL(boot);
+    OSSafeReleaseNULL(offline);
+    NVNvkmsDeviceRef devRef(_adapter);
+    NVRMOpenRegistry::drainScanoutBackings(_adapter, devRef.get(), false);
 }
 
-void NVDADisplayFramebuffer::dispatchVblankInterrupt(uint64_t timestamp) {
-    if (_vblLock == nullptr) {
+void NVDADisplayFramebuffer::dispatchVblankInterrupt() {
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
+    if (_vblDraining) {
+        IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
         return;
     }
-    IOFBInterruptProc proc = nullptr;
-    OSObject *target = nullptr;
-    void *ref = nullptr;
+    ++_vblDispatchInFlight;
+    IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+    for (auto &slot : _vblIntr) {
+        s = IOSimpleLockLockDisableInterrupt(_vblLock);
+        const auto proc = slot.enabled ? slot.proc : nullptr;
+        OSObject *target = slot.target;
+        void *ref = slot.ref;
+        if (proc) {
+            ++slot.inFlight;
+        }
+        IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+        if (proc) {
+            proc(target, ref);
+            s = IOSimpleLockLockDisableInterrupt(_vblLock);
+            const bool drained = --slot.inFlight == 0U && !slot.proc;
+            IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+            if (drained) {
+                thread_wakeup(&slot.inFlight);
+            }
+        }
+    }
+    s = IOSimpleLockLockDisableInterrupt(_vblLock);
+    const bool drained = --_vblDispatchInFlight == 0U && _vblDraining;
+    IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+    if (drained) {
+        thread_wakeup(&_vblDispatchInFlight);
+    }
+}
+
+void NVDADisplayFramebuffer::nvkmsVblankCallback(NvU64 clientData, NvU64) {
+    auto *self = reinterpret_cast<NVDADisplayFramebuffer *>(static_cast<uintptr_t>(clientData));
+    if (self) {
+        self->dispatchVblankInterrupt();
+    }
+}
+
+void NVDADisplayFramebuffer::rmVblankCallback(void *parm1, void *) {
+    auto *self = static_cast<NVDADisplayFramebuffer *>(parm1);
+    if (self) {
+        self->dispatchVblankInterrupt();
+    }
+}
+
+void NVDADisplayFramebuffer::clearVblankSlotLocked(NVDisplayInterruptSlot &slot) {
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
+    slot.proc = nullptr;
+    slot.enabled = false;
+    // An interrupt can already hold the caller's raw target and refCon.
+    while (slot.inFlight) {
+        assert_wait(&slot.inFlight, THREAD_UNINT);
+        IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+        thread_block(THREAD_CONTINUE_NULL);
+        s = IOSimpleLockLockDisableInterrupt(_vblLock);
+    }
+    slot.target = nullptr;
+    slot.ref = nullptr;
+    IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+}
+
+IOReturn NVDADisplayFramebuffer::syncRmVblankRoutingLocked() {
+    if (_vblankHandle || !_adapter) {
+        return kIOReturnSuccess;
+    }
+    bool subscribed = false;
     bool enabled = false;
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
-    proc = _vblIntr.proc;
-    target = _vblIntr.target;
-    ref = _vblIntr.ref;
-    enabled = _vblIntr.enabled;
+    for (const auto &slot : _vblIntr) {
+        if (slot.proc) {
+            subscribed = true;
+            enabled |= slot.enabled;
+        }
+    }
     IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
-    if (enabled && proc != nullptr) {
-        proc(target, ref);
-    }
-    if (_adapter != nullptr) {
-        NVRMOpenRegistry::nvkmsNotifyHeadEvent(_adapter, _headIndex, NVRM_DISPLAY_EVENT_VBLANK, timestamp);
-    }
-}
 
-void NVDADisplayFramebuffer::nvkmsVblankCallback(NvU64 clientData, NvU64 timestamp) {
-    auto *self = reinterpret_cast<NVDADisplayFramebuffer *>(static_cast<uintptr_t>(clientData));
-    if (self != nullptr) {
-        self->dispatchVblankInterrupt(timestamp);
+    // RM addresses a hardware head. A subscription can precede the first committed modeset.
+    NVNvkmsDeviceRef devRef(_adapter);
+    uint32_t hwHead = NV_INVALID_HEAD;
+    if (subscribed && !_dpmsOff && devRef.get() && !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+        hwHead = NVRMOpenRegistry::getNvkmsPrimaryHwHead(devRef.get(), _headIndex);
     }
-}
-
-void NVDADisplayFramebuffer::rmVblankCallback(void *parm1, void *parm2) {
-    (void)parm2;
-    auto *self = static_cast<NVDADisplayFramebuffer *>(parm1);
-    if (self != nullptr) {
-        uint64_t nowNs = 0;
-        clock_get_uptime(&nowNs);
-        self->dispatchVblankInterrupt(nowNs);
+    if (_rmVblankHandle && (_rmVblankHwHead != hwHead || hwHead >= _adapter->numHwHeads)) {
+        unregisterVblankLocked();
     }
+    if (hwHead >= _adapter->numHwHeads) {
+        return kIOReturnSuccess;
+    }
+    const bool binding = !_rmVblankHandle;
+    if (binding) {
+        const IOReturn rc = NVRMOpenRegistry::rmRegisterVblankCallback(
+            _adapter, hwHead, &NVDADisplayFramebuffer::rmVblankCallback, this, nullptr, &_rmVblankHandle);
+        if (rc != kIOReturnSuccess) {
+            NVRM_LOG("head[%u]: RM VBL registration failed on hardware head %u (0x%x)", _headIndex, hwHead, rc);
+            return rc;
+        }
+        _rmVblankHwHead = hwHead;
+        NVRM_DBG("head[%u]: RM VBL on hardware head %u", _headIndex, hwHead);
+    }
+    // A modeset may disarm the hardware interrupt without changing the head assignment.
+    const IOReturn rc = NVRMOpenRegistry::rmSetVblankNotification(_adapter, _rmVblankHandle, enabled);
+    if (rc != kIOReturnSuccess) {
+        NVRM_LOG("head[%u]: RM VBL notification failed (0x%x)", _headIndex, rc);
+        if (binding) {
+            unregisterVblankLocked();
+        }
+    }
+    return rc;
 }
 
 void NVDADisplayFramebuffer::unregisterVblankLocked() {
-    struct NvKmsKapiVblankIntrCallback *handle = _vblIntr.vblankHandle;
-    _vblIntr.vblankHandle = nullptr;
-    const NvHandle rmHandle = _vblIntr.rmVblankHandle;
-    _vblIntr.rmVblankHandle = 0;
-    if (_vblLock != nullptr) {
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
-        _vblIntr.enabled = false;
-        IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
-    }
-    if (handle != nullptr && _adapter != nullptr) {
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
+    _vblDraining = true;
+    IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+    if (_vblankHandle && _adapter) {
         NVNvkmsDeviceRef devRef(_adapter);
-        struct NvKmsKapiDevice *dev = devRef.get();
-        if (dev != nullptr &&
+        auto *dev = devRef.get();
+        if (dev &&
             !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE) &&
-            _adapter->nvkmsKapiTable.unregisterVblankIntrCallback != nullptr) {
-            _adapter->nvkmsKapiTable.unregisterVblankIntrCallback(dev, _headIndex, handle);
+            _adapter->nvkmsKapiTable.unregisterVblankIntrCallback) {
+            _adapter->nvkmsKapiTable.unregisterVblankIntrCallback(dev, _headIndex, _vblankHandle);
         }
+        _vblankHandle = nullptr;
     }
-    if (rmHandle != 0 && _adapter != nullptr) {
-        NVRMOpenRegistry::rmUnregisterVblankCallback(_adapter, rmHandle);
+    if (_rmVblankHandle && _adapter) {
+        NVRMOpenRegistry::rmUnregisterVblankCallback(_adapter, _rmVblankHandle);
+        _rmVblankHandle = 0;
+        _rmVblankHwHead = NV_INVALID_HEAD;
     }
+    // A dispatch can be between slots even when neither slot has an outstanding callback.
+    s = IOSimpleLockLockDisableInterrupt(_vblLock);
+    while (_vblDispatchInFlight) {
+        assert_wait(&_vblDispatchInFlight, THREAD_UNINT);
+        IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+        thread_block(THREAD_CONTINUE_NULL);
+        s = IOSimpleLockLockDisableInterrupt(_vblLock);
+    }
+    _vblDraining = false;
+    IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
 }
 
 bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDisplay,
@@ -593,25 +688,9 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
             }
         }
 
-        NvU32 numDisplays = 0;
-        if (!kapi.getDisplays(dev, &numDisplays, nullptr) || numDisplays == 0) {
-            _adapter->headAssignedDisplay[_headIndex] = 0;
-            for (uint32_t p = 0; p < _adapter->physicalPortCount; ++p) {
-                NVRMPhysicalPortEntry &pe = _adapter->physicalPorts[p];
-                if (pe.boundHead == static_cast<int32_t>(_headIndex)) {
-                    pe.boundHead = -1;
-                    pe.connected = false;
-                    pe.connectedDisplay = 0;
-                    pe.activeSignalFormat = NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
-                }
-            }
-            probed = true;
-            break;
-        }
-        if (numDisplays > 16U) {
-            numDisplays = 16U;
-        }
-        if (!kapi.getDisplays(dev, &numDisplays, scratch->displays)) {
+        // A growing list can return success with only a new count. Fetch the entire ID space in one call.
+        NvU32 numDisplays = NV_DPY_ID_MAX_DPYS_IN_LIST;
+        if (!kapi.getDisplays(dev, &numDisplays, scratch->displays) || numDisplays > NV_DPY_ID_MAX_DPYS_IN_LIST) {
             break;
         }
 
@@ -696,8 +775,6 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
             outSnap->displayHandle = chosenDisplay;
             outSnap->connectorHandle = scratch->chosenStatic.connectorHandle;
             outSnap->vrrSupported = (scratch->dyn.vrrSupported != NV_FALSE);
-            outSnap->maxWidth = scratch->dyn.maxWidthInPixels;
-            outSnap->maxHeight = scratch->dyn.maxHeightInPixels;
             if (scratch->dyn.edid.bufferSize > 0) {
                 outSnap->edidLength = (scratch->dyn.edid.bufferSize <= NVKMS_KAPI_EDID_BUFFER_SIZE)
                                           ? scratch->dyn.edid.bufferSize
@@ -748,8 +825,7 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
                         // NVKMS refreshRate is in milli-Hz; convert to 16.16 fixed-point Hz.
                         const uint64_t hz16_16 =
                             (static_cast<uint64_t>(scratch->kapiMode.timings.refreshRate) << 16) / 1000ULL;
-                        m.refreshHz16_16 = (hz16_16 != 0) ? static_cast<uint32_t>(hz16_16) : (60U << 16);
-                        m.pixelClockHz = scratch->kapiMode.timings.pixelClockHz;
+                        m.refreshHz16_16 = static_cast<uint32_t>(hz16_16);
                         m.strideBytes = alignPitch256(m.width, 4U);
                         m.hasKapiMode = true;
                         m.preferred = (preferred != NV_FALSE);
@@ -761,16 +837,6 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
                     }
                 }
             }
-            NVRM_DBG("head[%u]: display=0x%x port=%u fmt=%u edid=%uB modes=%u vrr=%u max=%ux%u",
-                     _headIndex,
-                     outSnap->displayHandle,
-                     outSnap->portId,
-                     static_cast<uint32_t>(outSnap->signalFormat),
-                     outSnap->edidLength,
-                     outSnap->modeCount,
-                     outSnap->vrrSupported ? 1U : 0U,
-                     outSnap->maxWidth,
-                     outSnap->maxHeight);
         } else {
             _adapter->headAssignedDisplay[_headIndex] = 0;
             for (uint32_t p = 0; p < _adapter->physicalPortCount; ++p) {
@@ -820,23 +886,26 @@ void NVDADisplayFramebuffer::applyTopologySnapshot(const NVDisplayTopologySnapsh
     _usingBootConsoleFallback = false;
 
     // Fall back to UEFI boot console geometry on head 0 only if NVKMS found no modes on a console-owning GPU.
-    if (_modeCount == 0 && _ownsBootConsole && _adapter != nullptr) {
+    if (_modeCount == 0 &&
+        _bootRange &&
+        _adapter != nullptr &&
+        !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE)) {
         PE_Video consoleInfo {};
-        if (NVRMOpenRegistry::adapterOwnsBootConsole(_adapter, &consoleInfo)) {
+        if (NVRMOpenRegistry::adapterOwnsBootConsole(_adapter, &consoleInfo) &&
+            consoleInfo.v_baseAddr == _bootRange->getPhysicalSegment(0, nullptr) &&
+            consoleInfo.v_width <= UINT16_MAX &&
+            consoleInfo.v_height <= UINT16_MAX &&
+            consoleInfo.v_depth == 32 &&
+            consoleInfo.v_rowBytes >= 4ULL * consoleInfo.v_width &&
+            consoleInfo.v_rowBytes <= UINT32_MAX &&
+            consoleInfo.v_rowBytes * consoleInfo.v_height == _bootRange->getLength()) {
             _usingBootConsoleFallback = true;
-            _vramPhysBase = static_cast<IOPhysicalAddress>(consoleInfo.v_baseAddr);
-            _vramApertureSz =
-                static_cast<uint64_t>(consoleInfo.v_height) * static_cast<uint64_t>(consoleInfo.v_rowBytes);
-
             NVDisplayModeEntry &m = _modes[_modeCount++];
             memset(&m, 0, sizeof(m));
             m.modeId = 1;
             m.width = static_cast<uint32_t>(consoleInfo.v_width);
             m.height = static_cast<uint32_t>(consoleInfo.v_height);
-            m.refreshHz16_16 = (60U << 16);
-            m.pixelClockHz = m.width * m.height * 60U;
-            m.strideBytes = (consoleInfo.v_rowBytes != 0) ? static_cast<uint32_t>(consoleInfo.v_rowBytes)
-                                                          : alignPitch256(m.width, 4U);
+            m.strideBytes = static_cast<uint32_t>(consoleInfo.v_rowBytes);
             m.preferred = true;
         }
     }
@@ -856,8 +925,6 @@ void NVDADisplayFramebuffer::applyTopologySnapshot(const NVDisplayTopologySnapsh
         _currentModeId = nextMode;
     } else {
         _currentModeId = kOfflineModeId;
-        _vramPhysBase = 0;
-        _vramApertureSz = 0;
     }
 
     if (_adapter != nullptr && _headIndex < NVKMS_KAPI_MAX_HEADS) {
@@ -888,7 +955,7 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     }
 
     const bool probed = probeTopologyFromNvkms(filterDisplay, snap);
-    if (!probed) {
+    if (!probed && (notifyListeners || !_bootRange)) {
         IOFree(snap, sizeof(NVDisplayTopologySnapshot));
         return;
     }
@@ -906,7 +973,7 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
         NVScopedLock fbGuard(_fbLock);
         applyTopologySnapshot(*snap, &changed);
         if (!_connected && !_usingBootConsoleFallback) {
-            disableNvkmsHeadLocked(&td);
+            disableNvkmsHeadLocked(td);
         }
         proc = _connectIntr.proc;
         target = _connectIntr.target;
@@ -974,13 +1041,16 @@ void NVDADisplayFramebuffer::handleSystemWake() {
     }
     // nvKmsResume does not restore modes or re-probe HDMI; re-probe all displays and restore active mode.
     refreshDisplayState(0, true, true);
+    NVHeadTeardownHandles td {};
     NVScopedLock fbGuard(_fbLock);
     if (!_dpmsOff && _connected && _currentModeId != kOfflineModeId) {
         const NVDisplayModeEntry *m = findModeLocked(_currentModeId);
         if (m != nullptr) {
-            (void)applyNvkmsMode(*m, _currentDepth);
+            (void)applyNvkmsMode(*m, _currentDepth, td);
         }
     }
+    fbGuard.unlock();
+    releaseHeadTeardownHandles(td);
 }
 
 bool NVDADisplayFramebuffer::isDisplayConnected() const {
@@ -1014,7 +1084,8 @@ bool NVDADisplayFramebuffer::copyAgdcLinkInfo(IODisplayModeID *outModeId,
                                               struct NvKmsKapiDisplayModeTimings *outTimings,
                                               NvKmsKapiDisplay *outDisplayHandle,
                                               uint32_t *outColorBpc,
-                                              bool *outHdrEnabled) {
+                                              bool *outHdrEnabled,
+                                              uint16_t *outEncoding) {
     if (_fbLock == nullptr) {
         return false;
     }
@@ -1038,6 +1109,14 @@ bool NVDADisplayFramebuffer::copyAgdcLinkInfo(IODisplayModeID *outModeId,
         if (m != nullptr && m->hasKapiMode) {
             *outTimings = m->kapiMode.timings;
         }
+        // The detailed timing table can be replaced while the previous mode is still scanning out.
+        if (_adapter && _headIndex < NVKMS_KAPI_MAX_HEADS) {
+            NVScopedLock flipGuard(_adapter->displayFlipLock);
+            const auto &head = _adapter->heads[_headIndex];
+            if (head.modeActive && !head.dpmsOff && head.activeDisplay == _displayHandle) {
+                *outTimings = head.activeMode.timings;
+            }
+        }
     }
     if (outDisplayHandle != nullptr) {
         *outDisplayHandle = _displayHandle;
@@ -1047,6 +1126,9 @@ bool NVDADisplayFramebuffer::copyAgdcLinkInfo(IODisplayModeID *outModeId,
     }
     if (outHdrEnabled != nullptr) {
         *outHdrEnabled = _hdrEnabled;
+    }
+    if (outEncoding) {
+        *outEncoding = _pixelEncoding;
     }
     return online;
 }
@@ -1062,50 +1144,6 @@ bool NVDADisplayFramebuffer::copyEdidBlock(uint32_t blockIndex, uint8_t outBlock
     }
     memcpy(outBlock, _edidData + offset, 128U);
     return true;
-}
-
-IOReturn NVDADisplayFramebuffer::applyAgdcHdrSdp(uint32_t sdpType, const uint8_t *payload, uint32_t length) {
-    if (sdpType != 1U) {
-        return kIOReturnUnsupported;
-    }
-    if (_fbLock == nullptr) {
-        return kIOReturnNotReady;
-    }
-    NVScopedLock fbGuard(_fbLock);
-    if (payload == nullptr || length < 12U) {
-        _hdrEnabled = false;
-        _hdrEotf = NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
-        memset(&_hdrMeta, 0, sizeof(_hdrMeta));
-        return commitHdrUpdate();
-    }
-
-    if (payload[0] == 1U) {
-        const uint8_t eotf = payload[1];
-        if (eotf == 2U) {
-            _hdrEnabled = true;
-            _hdrEotf = NVKMS_INFOFRAME_EOTF_ST2084;
-        } else if (eotf == 3U) {
-            _hdrEnabled = true;
-            _hdrEotf = NVKMS_INFOFRAME_EOTF_HLG;
-        } else {
-            _hdrEnabled = false;
-            _hdrEotf = NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
-            memset(&_hdrMeta, 0, sizeof(_hdrMeta));
-        }
-    }
-    if (payload[2] == 1U) {
-        _hdrMeta.maxDisplayMasteringLuminance =
-            static_cast<NvU16>(static_cast<uint16_t>(payload[3]) | (static_cast<uint16_t>(payload[4]) << 8));
-    }
-    if (payload[5] == 1U) {
-        _hdrMeta.maxCLL =
-            static_cast<NvU16>(static_cast<uint16_t>(payload[6]) | (static_cast<uint16_t>(payload[7]) << 8));
-    }
-    if (payload[8] == 1U) {
-        _hdrMeta.maxFALL =
-            static_cast<NvU16>(static_cast<uint16_t>(payload[9]) | (static_cast<uint16_t>(payload[10]) << 8));
-    }
-    return commitHdrUpdate();
 }
 
 const NVDADisplayFramebuffer::NVDetailedModeEntry *NVDADisplayFramebuffer::findDetailedModeLocked(
@@ -1135,22 +1173,36 @@ const NVDisplayModeEntry *NVDADisplayFramebuffer::findModeLocked(IODisplayModeID
     return (dm != nullptr) ? &dm->mode : nullptr;
 }
 
-void NVDADisplayFramebuffer::disableNvkmsHeadLocked(NVHeadTeardownHandles *outTd) {
+void NVDADisplayFramebuffer::NVHeadTeardownHandles::detachLayers(NVRMHeadDisplayState &head) {
+    for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
+        activeCachedSurf[i] = head.activeCachedSurf[i];
+        retireCachedSurf[i] = head.retireCachedSurf[i];
+        head.activeCachedSurf[i] = nullptr;
+        head.retireCachedSurf[i] = nullptr;
+        head.layerCscActive[i] = false;
+        head.layerFmtSwapActive[i] = false;
+        head.layerWasFp16[i] = false;
+        writeIdentityCscMatrix(&head.layerCscMatrix[i]);
+    }
+}
+
+bool NVDADisplayFramebuffer::disableNvkmsHeadLocked(NVHeadTeardownHandles &td) {
     if (_adapter == nullptr || _headIndex >= _adapter->numHwHeads) {
-        return;
+        return false;
     }
     NVNvkmsDeviceRef devRef(_adapter);
     struct NvKmsKapiDevice *dev = devRef.get();
     NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
     const struct NvKmsKapiFunctionsTable &kapi = _adapter->nvkmsKapiTable;
-
     {
         NVScopedLock flipGuard(_adapter->displayFlipLock);
-        if (dev != nullptr &&
-            head.modeActive &&
-            !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE) &&
-            kapi.applyModeSetConfig != nullptr &&
-            _adapter->displayFlipScratch != nullptr) {
+        if (head.modeActive && !head.dpmsOff) {
+            if (dev == nullptr ||
+                __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE) ||
+                kapi.applyModeSetConfig == nullptr ||
+                _adapter->displayFlipScratch == nullptr) {
+                return false;
+            }
             NVRMDisplayFlipScratch *scratch = _adapter->displayFlipScratch;
             memset(scratch, 0, sizeof(*scratch));
             scratch->cfg.headsMask = (1U << _headIndex);
@@ -1161,37 +1213,18 @@ void NVDADisplayFramebuffer::disableNvkmsHeadLocked(NVHeadTeardownHandles *outTd
             hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
             hc.flags.activeChanged = NV_TRUE;
             hc.flags.displaysChanged = NV_TRUE;
-            (void)kapi.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE);
-        }
-        if (outTd != nullptr) {
-            outTd->dev = dev;
-            outTd->retireSurf = head.retireSurf;
-            outTd->retireMem = head.retireMem;
-            outTd->flipSurf = head.flipSurf;
-            outTd->flipMem = head.flipMem;
-            outTd->scanoutSurf = head.scanoutSurf;
-            outTd->scanoutMapCpu = head.scanoutMapCpu;
-            outTd->scanoutMem = head.scanoutMem;
-            for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-                outTd->activeCachedSurf[i] = head.activeCachedSurf[i];
-                outTd->retireCachedSurf[i] = head.retireCachedSurf[i];
+            if (!kapi.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE) ||
+                scratch->reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
+                return false;
             }
+            head.flip.quiesce();
         }
-        head.retireSurf = nullptr;
-        head.retireMem = nullptr;
-        head.flipSurf = nullptr;
-        head.flipMem = nullptr;
+        td.dev = devRef.detach();
+        td.scanoutSurf = head.scanoutSurf;
+        td.scanoutRange = head.scanoutRange;
         head.scanoutSurf = nullptr;
-        head.scanoutMapCpu = nullptr;
-        head.scanoutMem = nullptr;
-        for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-            head.activeCachedSurf[i] = nullptr;
-            head.retireCachedSurf[i] = nullptr;
-            head.layerCscActive[i] = false;
-            head.layerFmtSwapActive[i] = false;
-            head.layerWasFp16[i] = false;
-            writeIdentityCscMatrix(&head.layerCscMatrix[i]);
-        }
+        head.scanoutRange = nullptr;
+        td.detachLayers(head);
         head.activeDisplay = 0;
         head.activeScanoutWidth = 0U;
         head.activeScanoutHeight = 0U;
@@ -1199,15 +1232,19 @@ void NVDADisplayFramebuffer::disableNvkmsHeadLocked(NVHeadTeardownHandles *outTd
         head.colorBpc = 0U;
         head.modeActive = false;
         head.dpmsOff = false;
-        __atomic_store_n(&head.flipPending, 0U, __ATOMIC_RELEASE);
+        td.sequence = head.flip.submitted;
+        td.notify = true;
     }
-    _vramPhysBase = 0;
-    _vramApertureSz = 0;
+    (void)syncRmVblankRoutingLocked();
+    return true;
 }
 
 void NVDADisplayFramebuffer::releaseHeadTeardownHandles(const NVHeadTeardownHandles &td) {
-    if (_adapter == nullptr) {
+    if (!_adapter) {
         return;
+    }
+    if (td.notify) {
+        NVRMOpenRegistry::nvkmsNotifyHeadEvent(_adapter, _headIndex, NVRM_DISPLAY_EVENT_MODESET, td.sequence);
     }
     for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
         if (td.retireCachedSurf[i] != nullptr) {
@@ -1217,89 +1254,69 @@ void NVDADisplayFramebuffer::releaseHeadTeardownHandles(const NVHeadTeardownHand
             NVRMOpenRegistry::nvkmsDisplaySurfaceDestroy(_adapter, td.activeCachedSurf[i]);
         }
     }
-    if (td.dev == nullptr) {
-        return;
-    }
-    if (td.retireSurf == nullptr &&
-        td.retireMem == nullptr &&
-        td.flipSurf == nullptr &&
-        td.flipMem == nullptr &&
-        td.scanoutSurf == nullptr &&
-        td.scanoutMapCpu == nullptr &&
-        td.scanoutMem == nullptr) {
-        return;
-    }
-    NVNvkmsDeviceRef devRef(_adapter);
-    struct NvKmsKapiDevice *dev = devRef.get();
-    if (dev == nullptr || dev != td.dev) {
+    auto *dev = td.dev;
+    if (!dev) {
+        if (td.scanoutRange) {
+            td.scanoutRange->release();
+        }
         return;
     }
     const struct NvKmsKapiFunctionsTable &kapi = _adapter->nvkmsKapiTable;
-    if (td.retireSurf != nullptr && kapi.destroySurface != nullptr) {
-        kapi.destroySurface(dev, td.retireSurf);
-    }
-    if (td.retireMem != nullptr && kapi.freeMemory != nullptr) {
-        kapi.freeMemory(dev, td.retireMem);
-    }
-    if (td.flipSurf != nullptr && kapi.destroySurface != nullptr) {
-        kapi.destroySurface(dev, td.flipSurf);
-    }
-    if (td.flipMem != nullptr && kapi.freeMemory != nullptr) {
-        kapi.freeMemory(dev, td.flipMem);
-    }
     if (td.scanoutSurf != nullptr && kapi.destroySurface != nullptr) {
         kapi.destroySurface(dev, td.scanoutSurf);
     }
-    if (td.scanoutMapCpu != nullptr && td.scanoutMem != nullptr && kapi.unmapMemory != nullptr) {
-        kapi.unmapMemory(dev, td.scanoutMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, td.scanoutMapCpu);
+    if (td.scanoutRange) {
+        td.scanoutRange->release();
     }
-    if (td.scanoutMem != nullptr && kapi.freeMemory != nullptr) {
-        kapi.freeMemory(dev, td.scanoutMem);
-    }
+    NVRMOpenRegistry::drainScanoutBackings(_adapter, dev, false);
+    NVRMOpenRegistry::releaseNvkmsDevice(_adapter);
 }
 
-IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry, IOIndex depth) {
-    if (_adapter == nullptr ||
-        _headIndex >= _adapter->numHwHeads ||
-        __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE) ||
-        _adapter->displayFlipScratch == nullptr ||
-        !entry.hasKapiMode ||
-        _displayHandle == 0) {
-        return kIOReturnSuccess;
+IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
+                                                IOIndex depth,
+                                                NVHeadTeardownHandles &td) {
+    if (!_adapter || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+        return kIOReturnNotReady;
     }
-
+    if (!entry.hasKapiMode) {
+        // Firmware can only keep its original 32-bit scanout until the first real modeset.
+        const bool available = _usingBootConsoleFallback &&
+                               _bootRange &&
+                               depth == 0 &&
+                               !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE);
+        return available ? kIOReturnSuccess : kIOReturnUnsupported;
+    }
     NVNvkmsDeviceRef devRef(_adapter);
     struct NvKmsKapiDevice *dev = devRef.get();
-    if (dev == nullptr) {
-        return kIOReturnSuccess;
+    if (!dev || _headIndex >= _adapter->numHwHeads || !_adapter->displayFlipScratch || !_displayHandle) {
+        return kIOReturnNotReady;
     }
 
     const struct NvKmsKapiFunctionsTable &kapi = _adapter->nvkmsKapiTable;
-    if (kapi.allocateMemory == nullptr || kapi.createSurface == nullptr || kapi.applyModeSetConfig == nullptr) {
-        return kIOReturnSuccess;
+    if (!kapi.allocateMemory ||
+        !kapi.freeMemory ||
+        !kapi.createSurface ||
+        !kapi.destroySurface ||
+        !kapi.mapMemory ||
+        !kapi.unmapMemory ||
+        !kapi.applyModeSetConfig) {
+        return kIOReturnUnsupported;
     }
-
-    struct NvKmsKapiMemory *newMem = nullptr;
+    IODeviceMemory *newRange = nullptr;
     struct NvKmsKapiSurface *newSurf = nullptr;
-    void *newMapCpu = nullptr;
-    uint64_t newBar1Phys = 0;
-    uint64_t newBar1Len = 0;
-    const IOReturn allocRc = allocAndMapScanoutSurface(
-        _adapter, dev, entry.width, entry.height, depth, &newMem, &newSurf, &newMapCpu, &newBar1Phys, &newBar1Len);
+    const IOReturn allocRc =
+        allocAndMapScanoutSurface(_adapter, dev, entry.width, entry.height, depth, &newRange, &newSurf);
     if (allocRc != kIOReturnSuccess) {
         return allocRc;
     }
 
-    struct NvKmsKapiSurface *oldSurf = nullptr;
-    struct NvKmsKapiMemory *oldMem = nullptr;
-    void *oldMapCpu = nullptr;
-    NVRMDisplaySurfaceHandle *dropActive[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
-    NVRMDisplaySurfaceHandle *dropRetire[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
+    td.dev = devRef.detach();
     bool needDisableConsole = false;
     NvBool ok = NV_FALSE;
-    // Legacy kIOFBSystemAperture 30-bit depth packs A2B10G10R10 natively; keep FMT identity.
-    const bool swapRb = false;
+    // The framebuffer's 30-bit red mask occupies the blue field of A2B10G10R10.
+    const bool swapRb = depth == 1;
 
+    uint64_t quiescedSeq = 0;
     bool aborted = false;
     {
         NVScopedLock flipGuard(_adapter->displayFlipLock);
@@ -1312,13 +1329,9 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
             NVRMDisplayFlipScratch *scratch = _adapter->displayFlipScratch;
             memset(scratch, 0, sizeof(*scratch));
 
-            // The first committed modeset after grabOwnership() must describe all heads so inactive heads stay shut
-            // down cleanly.
-            if (!_adapter->firstModesetCommitted) {
-                populatePreservedHeadsForModeset(_adapter, _headIndex, scratch);
-            } else {
-                scratch->cfg.headsMask = (1U << _headIndex);
-            }
+            // The first commit claims every head, with zero displays on all peers.
+            scratch->cfg.headsMask =
+                _adapter->firstModesetCommitted ? (1U << _headIndex) : (1U << _adapter->numHwHeads) - 1U;
 
             NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
             struct NvKmsKapiHeadRequestedConfig &hc = scratch->cfg.headRequestedConfig[_headIndex];
@@ -1351,47 +1364,27 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
                 hc.flags.colorBpcChanged = NV_TRUE;
             }
 
-            if (_gammaLoaded && _gammaCache != nullptr) {
-                if (_gammaDirty || !head.olutEnabled || head.olutSurf[head.olutSlot] == nullptr) {
-                    struct NvKmsKapiSurface *olutSurf = nullptr;
-                    uint32_t vssSegs = 0U;
-                    uint32_t lutEntries = 0U;
-                    const uint16_t *r = _gammaCache;
-                    const uint16_t *g = _gammaCache + kMaxGammaEntries;
-                    const uint16_t *b = _gammaCache + (2U * kMaxGammaEntries);
-                    if (NVRMOpenRegistry::nvkmsUploadLutSurface(_adapter,
-                                                                _headIndex,
-                                                                true,
-                                                                r,
-                                                                g,
-                                                                b,
-                                                                _gammaCount,
-                                                                16U,
-                                                                true,
-                                                                &olutSurf,
-                                                                &vssSegs,
-                                                                &lutEntries)) {
-                        _gammaDirty = false;
-                    }
+            head.configureAux(hc, true);
+            if (_gammaDirty) {
+                auto &olut = hc.modeSetConfig.olut;
+                if (!NVRMOpenRegistry::nvkmsUploadLutSurface(_adapter,
+                                                             _headIndex,
+                                                             true,
+                                                             _gammaCache,
+                                                             _gammaCache + kMaxGammaEntries,
+                                                             _gammaCache + 2U * kMaxGammaEntries,
+                                                             _gammaCount,
+                                                             16U,
+                                                             true,
+                                                             &olut.lutSurface,
+                                                             &olut.vssSegments,
+                                                             &olut.lutEntries)) {
+                    td.scanoutSurf = newSurf;
+                    td.scanoutRange = newRange;
+                    return kIOReturnIOError;
                 }
-                if (head.olutEnabled && head.olutSurf[head.olutSlot] != nullptr) {
-                    hc.modeSetConfig.olut.enabled = NV_TRUE;
-                    hc.modeSetConfig.olut.lutSurface = head.olutSurf[head.olutSlot];
-                    hc.modeSetConfig.olut.offset = 0;
-                    hc.modeSetConfig.olut.vssSegments = head.olutVssSegments;
-                    hc.modeSetConfig.olut.lutEntries = head.olutEntries;
-                    hc.flags.olutChanged = NV_TRUE;
-                }
-            }
-
-            if (head.cursorValid && head.cursorVisible && head.cursorSurf[head.cursorSlot] != nullptr) {
-                hc.cursorRequestedConfig.surface = head.cursorSurf[head.cursorSlot];
-                hc.cursorRequestedConfig.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA;
-                hc.cursorRequestedConfig.compParams.surfaceAlpha = 0U;
-                hc.cursorRequestedConfig.dstX = clampToS16(head.cursorX);
-                hc.cursorRequestedConfig.dstY = clampToS16(head.cursorY);
-                hc.cursorRequestedConfig.flags.surfaceChanged = NV_TRUE;
-                hc.cursorRequestedConfig.flags.dstXYChanged = NV_TRUE;
+                olut.enabled = NV_TRUE;
+                hc.flags.olutChanged = NV_TRUE;
             }
 
             struct NvKmsKapiLayerRequestedConfig &primary = hc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
@@ -1432,31 +1425,24 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
                 primary.flags.ilutChanged = NV_TRUE;
             }
 
-            ok = kapi.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE);
+            ok = kapi.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE) &&
+                 scratch->reply.flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
             if (ok) {
+                head.acceptPresentation(hc);
+                head.cursor = head.requestedCursor;
+                _gammaDirty = false;
                 _adapter->firstModesetCommitted = true;
-                if (!_adapter->consoleDisabled) {
-                    _adapter->consoleDisabled = true;
-                    needDisableConsole = true;
-                }
-                oldSurf = head.scanoutSurf;
-                oldMem = head.scanoutMem;
-                oldMapCpu = head.scanoutMapCpu;
-                for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-                    dropActive[i] = head.activeCachedSurf[i];
-                    dropRetire[i] = head.retireCachedSurf[i];
-                    head.activeCachedSurf[i] = nullptr;
-                    head.retireCachedSurf[i] = nullptr;
-                    head.layerCscActive[i] = false;
-                    writeIdentityCscMatrix(&head.layerCscMatrix[i]);
-                    head.layerFmtSwapActive[i] = (i == NVKMS_KAPI_LAYER_PRIMARY_IDX) && swapRb;
-                    head.layerWasFp16[i] = (i == NVKMS_KAPI_LAYER_PRIMARY_IDX) && (depth == 2);
-                }
+                needDisableConsole = !__atomic_exchange_n(&_adapter->consoleDisabled, true, __ATOMIC_ACQ_REL);
+                head.flip.quiesce();
+                td.scanoutSurf = head.scanoutSurf;
+                td.scanoutRange = head.scanoutRange;
+                td.detachLayers(head);
+                head.layerFmtSwapActive[NVKMS_KAPI_LAYER_PRIMARY_IDX] = swapRb;
+                head.layerWasFp16[NVKMS_KAPI_LAYER_PRIMARY_IDX] = depth == 2;
                 head.activeDisplay = _displayHandle;
                 head.activeMode = entry.kapiMode;
                 head.scanoutSurf = newSurf;
-                head.scanoutMem = newMem;
-                head.scanoutMapCpu = newMapCpu;
+                head.scanoutRange = newRange;
                 head.activeScanoutWidth = entry.width;
                 head.activeScanoutHeight = entry.height;
                 head.activeScanoutSwapRB = swapRb;
@@ -1468,7 +1454,7 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
                 head.colorimetry = hc.modeSetConfig.colorimetry;
                 head.modeActive = true;
                 head.dpmsOff = false;
-                __atomic_store_n(&head.flipPending, 0U, __ATOMIC_RELEASE);
+                quiescedSeq = head.flip.submitted;
             }
         }
     }
@@ -1480,67 +1466,51 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
                  entry.height,
                  depth,
                  aborted ? "ABORTED" : "FAILED");
-        if (kapi.destroySurface != nullptr) {
-            kapi.destroySurface(dev, newSurf);
-        }
-        if (newMapCpu != nullptr && kapi.unmapMemory != nullptr) {
-            kapi.unmapMemory(dev, newMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, newMapCpu);
-        }
-        if (kapi.freeMemory != nullptr) {
-            kapi.freeMemory(dev, newMem);
-        }
+        td.scanoutSurf = newSurf;
+        td.scanoutRange = newRange;
         return aborted ? kIOReturnNotReady : kIOReturnIOError;
     }
-
-    for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-        if (dropRetire[i] != nullptr) {
-            NVRMOpenRegistry::nvkmsDisplaySurfaceDestroy(_adapter, dropRetire[i]);
-        }
-        if (dropActive[i] != nullptr) {
-            NVRMOpenRegistry::nvkmsDisplaySurfaceDestroy(_adapter, dropActive[i]);
-        }
-    }
-    if (oldSurf != nullptr && kapi.destroySurface != nullptr) {
-        kapi.destroySurface(dev, oldSurf);
-    }
-    if (oldMapCpu != nullptr && oldMem != nullptr && kapi.unmapMemory != nullptr) {
-        kapi.unmapMemory(dev, oldMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, oldMapCpu);
-    }
-    if (oldMem != nullptr && kapi.freeMemory != nullptr) {
-        kapi.freeMemory(dev, oldMem);
-    }
+    td.notify = true;
+    td.sequence = quiescedSeq;
 
     if (needDisableConsole && kapi.framebufferConsoleDisabled != nullptr) {
         kapi.framebufferConsoleDisabled(dev);
     }
-    devRef.release();
 
     _dpmsOff = false;
-    if (newBar1Phys != 0 && newBar1Len != 0) {
-        _vramPhysBase = static_cast<IOPhysicalAddress>(newBar1Phys);
-        _vramApertureSz = newBar1Len;
-    } else {
-        _vramPhysBase = 0;
-        _vramApertureSz = 0;
-    }
-    NVRM_DBG("head[%u]: modeset %ux%u depth=%d ok bar1Off=0x%llx",
-             _headIndex,
-             entry.width,
-             entry.height,
-             depth,
-             (newBar1Phys >= _adapter->info.bar1PhysAddr) ? (newBar1Phys - _adapter->info.bar1PhysAddr) : 0ULL);
-
-    int64_t bpcVal = 8;
-    if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
-            _adapter, _displayHandle, NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC, &bpcVal) &&
-        bpcVal >= 6 &&
-        bpcVal <= 16) {
-        _colorBpc = static_cast<uint32_t>(bpcVal);
-    }
+    (void)syncRmVblankRoutingLocked();
+    refreshLinkColor();
     return kIOReturnSuccess;
 }
 
-IOReturn NVDADisplayFramebuffer::applyNvkmsDpms(bool dpmsOff) {
+void NVDADisplayFramebuffer::refreshLinkColor() {
+    int64_t format = 0;
+    if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
+            _adapter, _displayHandle, NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT, &format)) {
+        switch (format) {
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB:
+            _pixelEncoding = kIOPixelEncodingRGB444;
+            break;
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422:
+            _pixelEncoding = kIOPixelEncodingYCbCr422;
+            break;
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444:
+            _pixelEncoding = kIOPixelEncodingYCbCr444;
+            break;
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420:
+            _pixelEncoding = kIOPixelEncodingYCbCr420;
+            break;
+        }
+    }
+    int64_t bpcVal = 0;
+    if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
+            _adapter, _displayHandle, NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC, &bpcVal) &&
+        (bpcVal == 6 || bpcVal == 8 || bpcVal == 10 || bpcVal == 12)) {
+        _colorBpc = static_cast<uint32_t>(bpcVal);
+    }
+}
+
+IOReturn NVDADisplayFramebuffer::applyNvkmsDpms(bool dpmsOff, NVHeadTeardownHandles &td) {
     if (_adapter == nullptr ||
         _headIndex >= _adapter->numHwHeads ||
         _adapter->displayFlipScratch == nullptr ||
@@ -1557,14 +1527,13 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsDpms(bool dpmsOff) {
             const NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
             alreadyActive = head.modeActive && !head.dpmsOff && head.activeDisplay == _displayHandle;
         }
-        _dpmsOff = false;
         if (alreadyActive) {
+            _dpmsOff = false;
             return kIOReturnSuccess;
         }
-        NVRM_DBG("head[%u]: dpms wake", _headIndex);
         const NVDisplayModeEntry *cur = findModeLocked(_currentModeId);
         if (cur != nullptr) {
-            return applyNvkmsMode(*cur, _currentDepth);
+            return applyNvkmsMode(*cur, _currentDepth, td);
         }
         return kIOReturnSuccess;
     }
@@ -1585,7 +1554,6 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsDpms(bool dpmsOff) {
         _dpmsOff = true;
         return kIOReturnSuccess;
     }
-    NVRM_DBG("head[%u]: dpms off", _headIndex);
     NVRMDisplayFlipScratch *scratch = _adapter->displayFlipScratch;
     memset(scratch, 0, sizeof(*scratch));
     scratch->cfg.headsMask = (1U << _headIndex);
@@ -1597,89 +1565,23 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsDpms(bool dpmsOff) {
     hc.modeSetConfig.mode = head.activeMode;
     hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
     hc.flags.activeChanged = NV_TRUE;
-    (void)_adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE);
+    if (!_adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE) ||
+        scratch->reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
+        return kIOReturnIOError;
+    }
+    head.flip.quiesce();
+    td.detachLayers(head);
+    td.sequence = head.flip.submitted;
+    td.notify = true;
+    td.dev = devRef.detach();
     head.dpmsOff = true;
     _dpmsOff = true;
-    __atomic_store_n(&head.flipPending, 0U, __ATOMIC_RELEASE);
+    flipGuard.unlock();
+    (void)syncRmVblankRoutingLocked();
     return kIOReturnSuccess;
 }
 
-void NVDADisplayFramebuffer::updateScanoutBar1MappingLocked(bool mapNow) {
-    if (_adapter == nullptr || _headIndex >= _adapter->numHwHeads) {
-        return;
-    }
-    NVNvkmsDeviceRef devRef(_adapter);
-    struct NvKmsKapiDevice *dev = devRef.get();
-    if (dev == nullptr) {
-        return;
-    }
-
-    const struct NvKmsKapiFunctionsTable &kapi = _adapter->nvkmsKapiTable;
-    NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
-
-    if (!mapNow) {
-        void *oldMapCpu = nullptr;
-        struct NvKmsKapiMemory *mem = nullptr;
-        {
-            NVScopedLock flipGuard(_adapter->displayFlipLock);
-            oldMapCpu = head.scanoutMapCpu;
-            mem = head.scanoutMem;
-            head.scanoutMapCpu = nullptr;
-        }
-        if (oldMapCpu != nullptr && mem != nullptr && kapi.unmapMemory != nullptr) {
-            kapi.unmapMemory(dev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, oldMapCpu);
-        }
-        if (!_usingBootConsoleFallback) {
-            _vramPhysBase = 0;
-            _vramApertureSz = 0;
-        }
-        return;
-    }
-
-    struct NvKmsKapiMemory *mem = nullptr;
-    {
-        NVScopedLock flipGuard(_adapter->displayFlipLock);
-        if (head.modeActive && head.scanoutMem != nullptr && head.scanoutMapCpu == nullptr) {
-            mem = head.scanoutMem;
-        }
-    }
-    if (mem == nullptr || kapi.mapMemory == nullptr) {
-        return;
-    }
-
-    void *newMapCpu = nullptr;
-    uint64_t newBar1Phys = 0;
-    uint64_t newBar1Len = 0;
-    if (kapi.mapMemory(dev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &newMapCpu) && newMapCpu != nullptr) {
-        if (!NVRMOpenRegistry::lookupKernelMappingPhys(newMapCpu, &newBar1Phys, &newBar1Len) ||
-            newBar1Len == 0ULL ||
-            newBar1Phys < _adapter->info.bar1PhysAddr ||
-            newBar1Len > _adapter->info.bar1Length ||
-            (newBar1Phys - _adapter->info.bar1PhysAddr) > (_adapter->info.bar1Length - newBar1Len)) {
-            if (kapi.unmapMemory != nullptr) {
-                kapi.unmapMemory(dev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, newMapCpu);
-            }
-            return;
-        }
-        {
-            NVScopedLock flipGuard(_adapter->displayFlipLock);
-            if (head.scanoutMem == mem && head.scanoutMapCpu == nullptr) {
-                head.scanoutMapCpu = newMapCpu;
-                newMapCpu = nullptr;
-            }
-        }
-        if (newMapCpu != nullptr) {
-            if (kapi.unmapMemory != nullptr) {
-                kapi.unmapMemory(dev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, newMapCpu);
-            }
-            return;
-        }
-        _vramPhysBase = static_cast<IOPhysicalAddress>(newBar1Phys);
-        _vramApertureSz = newBar1Len;
-    }
-}
-
-IOReturn NVDADisplayFramebuffer::commitCursorUpdate(bool surfaceChanged, bool posChanged) {
+IOReturn NVDADisplayFramebuffer::commitOlutUpdate() {
     if (_adapter == nullptr ||
         _headIndex >= _adapter->numHwHeads ||
         _adapter->displayFlipScratch == nullptr ||
@@ -1701,93 +1603,33 @@ IOReturn NVDADisplayFramebuffer::commitCursorUpdate(bool surfaceChanged, bool po
     if (!head.modeActive || head.dpmsOff || head.activeDisplay == 0) {
         return kIOReturnSuccess;
     }
-    NVRMDisplayFlipScratch *scratch = _adapter->displayFlipScratch;
-    memset(scratch, 0, sizeof(*scratch));
-    scratch->cfg.headsMask = (1U << _headIndex);
-    struct NvKmsKapiHeadRequestedConfig &hc = scratch->cfg.headRequestedConfig[_headIndex];
-    initHeadLayerCscDefaults(hc, &head);
-    hc.modeSetConfig.bActive = NV_TRUE;
-    hc.modeSetConfig.numDisplays = 1;
-    hc.modeSetConfig.displays[0] = head.activeDisplay;
-    hc.modeSetConfig.mode = head.activeMode;
-    hc.modeSetConfig.vrrEnabled = head.vrrEnabled ? NV_TRUE : NV_FALSE;
-    hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
-    hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
-
-    struct NvKmsKapiCursorRequestedConfig &cc = hc.cursorRequestedConfig;
-    cc.surface = (head.cursorVisible && head.cursorValid) ? head.cursorSurf[head.cursorSlot] : nullptr;
-    cc.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA;
-    cc.compParams.surfaceAlpha = 0U;
-    cc.dstX = clampToS16(head.cursorX);
-    cc.dstY = clampToS16(head.cursorY);
-    cc.flags.surfaceChanged = surfaceChanged ? NV_TRUE : NV_FALSE;
-    cc.flags.dstXYChanged = posChanged ? NV_TRUE : NV_FALSE;
-
-    const NvBool ok = _adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE);
-    return ok ? kIOReturnSuccess : kIOReturnIOError;
-}
-
-IOReturn NVDADisplayFramebuffer::commitOlutUpdate(bool enabled) {
-    if (_adapter == nullptr ||
-        _headIndex >= _adapter->numHwHeads ||
-        _adapter->displayFlipScratch == nullptr ||
-        _adapter->nvkmsKapiTable.applyModeSetConfig == nullptr) {
-        return kIOReturnSuccess;
-    }
-    NVNvkmsDeviceRef devRef(_adapter);
-    struct NvKmsKapiDevice *dev = devRef.get();
-    if (dev == nullptr) {
-        return kIOReturnSuccess;
-    }
-    NVScopedLock flipGuard(_adapter->displayFlipLock);
-    if (!_adapter->nvkmsKapiReady ||
-        _adapter->nvkmsKapiDevice != dev ||
-        __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
-        return kIOReturnSuccess;
-    }
-    NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
-    if (!head.modeActive || head.dpmsOff || head.activeDisplay == 0) {
-        return kIOReturnSuccess;
-    }
-    struct NvKmsKapiSurface *olutSurf = nullptr;
-    uint32_t vssSegs = 0U;
-    uint32_t lutEntries = 0U;
+    _gammaDirty = false;
+    decltype(head.pendingOlut) lut {};
     const uint16_t *r = _gammaCache;
     const uint16_t *g = _gammaCache + kMaxGammaEntries;
-    const uint16_t *b = _gammaCache + (2U * kMaxGammaEntries);
-    if (!NVRMOpenRegistry::nvkmsUploadLutSurface(
-            _adapter, _headIndex, true, r, g, b, _gammaCount, 16U, enabled, &olutSurf, &vssSegs, &lutEntries)) {
+    const uint16_t *b = _gammaCache + 2U * kMaxGammaEntries;
+    if (!NVRMOpenRegistry::nvkmsUploadLutSurface(_adapter,
+                                                 _headIndex,
+                                                 true,
+                                                 r,
+                                                 g,
+                                                 b,
+                                                 _gammaCount,
+                                                 16U,
+                                                 true,
+                                                 &lut.lutSurface,
+                                                 &lut.vssSegments,
+                                                 &lut.lutEntries)) {
         return kIOReturnUnsupported;
     }
-
-    NVRMDisplayFlipScratch *scratch = _adapter->displayFlipScratch;
-    memset(scratch, 0, sizeof(*scratch));
-    scratch->cfg.headsMask = (1U << _headIndex);
-    struct NvKmsKapiHeadRequestedConfig &hc = scratch->cfg.headRequestedConfig[_headIndex];
-    initHeadLayerCscDefaults(hc, &head);
-    hc.modeSetConfig.bActive = NV_TRUE;
-    hc.modeSetConfig.numDisplays = 1;
-    hc.modeSetConfig.displays[0] = head.activeDisplay;
-    hc.modeSetConfig.mode = head.activeMode;
-    hc.modeSetConfig.vrrEnabled = head.vrrEnabled ? NV_TRUE : NV_FALSE;
-    hc.modeSetConfig.olut.enabled = (enabled && olutSurf != nullptr) ? NV_TRUE : NV_FALSE;
-    hc.modeSetConfig.olut.lutSurface = olutSurf;
-    hc.modeSetConfig.olut.offset = 0;
-    hc.modeSetConfig.olut.vssSegments = vssSegs;
-    hc.modeSetConfig.olut.lutEntries = lutEntries;
-    hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
-    hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
-    hc.flags.olutChanged = NV_TRUE;
-    hc.flags.olutFpNormScaleChanged = NV_TRUE;
-
-    const NvBool ok = _adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE);
-    if (ok) {
-        _gammaDirty = false;
-    }
-    return ok ? kIOReturnSuccess : kIOReturnIOError;
+    lut.enabled = NV_TRUE;
+    head.pendingOlut = lut;
+    return NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, dev);
 }
 
-IOReturn NVDADisplayFramebuffer::commitHdrUpdate() {
+IOReturn NVDADisplayFramebuffer::commitHdrUpdate(bool enabled,
+                                                 NvKmsInfoFrameEOTF eotf,
+                                                 const NvKmsHDRStaticMetadata &metadata) {
     if (_adapter == nullptr ||
         _headIndex >= _adapter->numHwHeads ||
         _adapter->displayFlipScratch == nullptr ||
@@ -1806,14 +1648,15 @@ IOReturn NVDADisplayFramebuffer::commitHdrUpdate() {
         return kIOReturnSuccess;
     }
     NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
-    head.hdrEnabled = _hdrEnabled;
-    head.hdrEotf = _hdrEotf;
-    head.hdrMeta = _hdrMeta;
     if (!head.modeActive || head.dpmsOff || head.activeDisplay == 0) {
         return kIOReturnSuccess;
     }
 
-    const uint32_t desiredBpc = (_hdrEnabled && _signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP)
+    // An HDR modeset reconstructs the legacy primary. Do not displace an accelerated plane behind its pipe.
+    if (head.flip.busy() || head.activeCachedSurf[0] || head.activeCachedSurf[1]) {
+        return kIOReturnBusy;
+    }
+    const uint32_t desiredBpc = (enabled && _signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP)
                                     ? NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10
                                     : NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
     const bool bpcChanged = (desiredBpc != head.colorBpc);
@@ -1831,31 +1674,17 @@ IOReturn NVDADisplayFramebuffer::commitHdrUpdate() {
     hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
     hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
     hc.modeSetConfig.colorBpc = desiredBpc;
-    hc.modeSetConfig.hdrInfoFrame.enabled = _hdrEnabled ? NV_TRUE : NV_FALSE;
-    hc.modeSetConfig.hdrInfoFrame.eotf = _hdrEotf;
-    hc.modeSetConfig.hdrInfoFrame.staticMetadata = _hdrMeta;
-    hc.modeSetConfig.colorimetry = _hdrEnabled ? NVKMS_OUTPUT_COLORIMETRY_BT2100 : NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+    hc.modeSetConfig.hdrInfoFrame.enabled = enabled ? NV_TRUE : NV_FALSE;
+    hc.modeSetConfig.hdrInfoFrame.eotf = eotf;
+    hc.modeSetConfig.hdrInfoFrame.staticMetadata = metadata;
+    hc.modeSetConfig.colorimetry = enabled ? NVKMS_OUTPUT_COLORIMETRY_BT2100 : NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
     hc.flags.hdrInfoFrameChanged = NV_TRUE;
     hc.flags.colorimetryChanged = NV_TRUE;
     hc.flags.colorBpcChanged = bpcChanged ? NV_TRUE : NV_FALSE;
     hc.flags.olutFpNormScaleChanged = NV_TRUE;
 
-    // Populate complete head state so a KmsSetMode fallback preserves scanout, OLUT, cursor, and CSC.
-    if (head.olutEnabled && head.olutSurf[head.olutSlot] != nullptr) {
-        hc.modeSetConfig.olut.enabled = NV_TRUE;
-        hc.modeSetConfig.olut.lutSurface = head.olutSurf[head.olutSlot];
-        hc.modeSetConfig.olut.offset = 0;
-        hc.modeSetConfig.olut.vssSegments = head.olutVssSegments;
-        hc.modeSetConfig.olut.lutEntries = head.olutEntries;
-    }
-    if (head.cursorValid && head.cursorVisible && head.cursorSurf[head.cursorSlot] != nullptr) {
-        hc.cursorRequestedConfig.surface = head.cursorSurf[head.cursorSlot];
-        hc.cursorRequestedConfig.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA;
-        hc.cursorRequestedConfig.compParams.surfaceAlpha = 0U;
-        hc.cursorRequestedConfig.dstX = clampToS16(head.cursorX);
-        hc.cursorRequestedConfig.dstY = clampToS16(head.cursorY);
-    }
-    struct NvKmsKapiSurface *primarySurf = (head.flipSurf != nullptr) ? head.flipSurf : head.scanoutSurf;
+    head.configureAux(hc, true);
+    struct NvKmsKapiSurface *primarySurf = head.scanoutSurf;
     if (primarySurf != nullptr) {
         struct NvKmsKapiLayerRequestedConfig &primary = hc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
         const uint32_t srcW =
@@ -1892,11 +1721,18 @@ IOReturn NVDADisplayFramebuffer::commitHdrUpdate() {
     }
 
     const NvBool ok = _adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE);
-    if (ok) {
+    if (ok && scratch->reply.flipResult == NV_KMS_FLIP_RESULT_SUCCESS) {
+        head.hdrEnabled = enabled;
+        head.hdrEotf = eotf;
+        head.hdrMeta = metadata;
         head.colorBpc = desiredBpc;
         head.colorimetry = hc.modeSetConfig.colorimetry;
+        flipGuard.unlock();
+        (void)syncRmVblankRoutingLocked();
+        refreshLinkColor();
+        return kIOReturnSuccess;
     }
-    return ok ? kIOReturnSuccess : kIOReturnIOError;
+    return kIOReturnIOError;
 }
 
 void NVDADisplayFramebuffer::publishControllerProperties() {
@@ -2039,12 +1875,13 @@ IOReturn NVDADisplayFramebuffer::enableController() {
             prov->setProperty("IOPMIsPowerManaged", kOSBooleanTrue);
         }
     }
+    NVHeadTeardownHandles td {};
     NVScopedLock fbGuard(_fbLock);
     const NVDisplayModeEntry *cur = findModeLocked(_currentModeId);
-    if (_connected && cur != nullptr) {
-        return applyNvkmsMode(*cur, _currentDepth);
-    }
-    return kIOReturnSuccess;
+    const IOReturn rc = _connected && cur ? applyNvkmsMode(*cur, _currentDepth, td) : kIOReturnSuccess;
+    fbGuard.unlock();
+    releaseHeadTeardownHandles(td);
+    return rc;
 }
 
 bool NVDADisplayFramebuffer::isConsoleDevice() {
@@ -2053,47 +1890,52 @@ bool NVDADisplayFramebuffer::isConsoleDevice() {
 }
 
 IODeviceMemory *NVDADisplayFramebuffer::getApertureRange(IOPixelAperture aperture) {
-    if (aperture != kIOFBSystemAperture) {
+    NVScopedLock fbGuard(_fbLock);
+    if (aperture != kIOFBSystemAperture || (_wsaaState & kIOWSAA_StateMask) == kIOWSAA_Accelerated) {
         return nullptr;
     }
-    bool online = false;
-    IOPhysicalAddress base = 0;
-    uint64_t size = 0;
-    {
-        NVScopedLock fbGuard(_fbLock);
-        online = (_currentModeId != kOfflineModeId) && (_connected || _usingBootConsoleFallback);
-        base = _vramPhysBase;
-        size = _vramApertureSz;
-    }
-    if (!online || base == 0 || size == 0) {
+    return copyScanoutRangeLocked();
+}
+
+IODeviceMemory *NVDADisplayFramebuffer::copyScanoutRangeLocked() {
+    if (_currentModeId == kOfflineModeId || !_adapter) {
         return nullptr;
     }
-    return IODeviceMemory::withRange(base, static_cast<IOByteCount>(size));
+    NVScopedLock flipGuard(_adapter->displayFlipLock);
+    if (_usingBootConsoleFallback &&
+        _bootRange &&
+        !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE) &&
+        _currentDepth == 0) {
+        _bootRange->retain();
+        return _bootRange;
+    }
+    if (!_connected || _usingBootConsoleFallback || _headIndex >= _adapter->numHwHeads) {
+        return nullptr;
+    }
+    const auto &head = _adapter->heads[_headIndex];
+    const auto *mode = findModeLocked(_currentModeId);
+    if (!head.modeActive ||
+        !head.scanoutRange ||
+        head.activeDisplay != _displayHandle ||
+        !mode ||
+        head.activeScanoutWidth != mode->width ||
+        head.activeScanoutHeight != mode->height ||
+        head.scanoutRange->getLength() !=
+            static_cast<uint64_t>(alignPitch256(mode->width, _currentDepth == 2 ? 8U : 4U)) * mode->height) {
+        return nullptr;
+    }
+    head.scanoutRange->retain();
+    return head.scanoutRange;
 }
 
 IODeviceMemory *NVDADisplayFramebuffer::getVRAMRange() {
-    // Return the immutable PCI BAR1 aperture (WC) so fVramMapOffset and kIOFBVRAMMemory cover every active scanout.
-    if (_adapter != nullptr &&
-        _adapter->info.bar1PhysAddr != 0ULL &&
-        _adapter->info.bar1Length != 0ULL &&
-        _adapter->info.bar1Length <= (1ULL << 30)) {
-        return IODeviceMemory::withRange(static_cast<IOPhysicalAddress>(_adapter->info.bar1PhysAddr),
-                                         static_cast<IOByteCount>(_adapter->info.bar1Length));
+    NVScopedLock fbGuard(_fbLock);
+    // Only the offline accelerator match uses a placeholder. Active VRAM and aperture share the same base.
+    if (_currentModeId == kOfflineModeId && !_connected && !_usingBootConsoleFallback && _offlineRange) {
+        _offlineRange->retain();
+        return _offlineRange;
     }
-    if (IODeviceMemory *ap = getApertureRange(kIOFBSystemAperture)) {
-        return ap;
-    }
-    IOPhysicalAddress base = 0;
-    uint64_t size = 0;
-    {
-        NVScopedLock fbGuard(_fbLock);
-        base = _offlineVramPhys;
-        size = _offlineVramSize;
-    }
-    if (base == 0 || size == 0) {
-        return nullptr;
-    }
-    return IODeviceMemory::withRange(base, static_cast<IOByteCount>(size));
+    return copyScanoutRangeLocked();
 }
 
 const char *NVDADisplayFramebuffer::getPixelFormats() { return kNVPixelFormats; }
@@ -2118,6 +1960,15 @@ IOReturn NVDADisplayFramebuffer::getDisplayModes(IODisplayModeID *allDisplayMode
     return kIOReturnSuccess;
 }
 
+static void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInformation *info) {
+    memset(info, 0, sizeof(*info));
+    info->nominalWidth = mode.width;
+    info->nominalHeight = mode.height;
+    info->refreshRate = mode.refreshHz16_16;
+    info->maxDepthIndex = mode.hasKapiMode ? 2 : 0;
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode.preferred ? kDisplayModeDefaultFlag : 0U);
+}
+
 IOReturn NVDADisplayFramebuffer::getInformationForDisplayMode(IODisplayModeID displayMode,
                                                               IODisplayModeInformation *info) {
     if (!info || displayMode == 0 || displayMode == -1) {
@@ -2132,12 +1983,7 @@ IOReturn NVDADisplayFramebuffer::getInformationForDisplayMode(IODisplayModeID di
     if (!m) {
         return kIOReturnBadArgument;
     }
-    memset(info, 0, sizeof(*info));
-    info->nominalWidth = m->width;
-    info->nominalHeight = m->height;
-    info->refreshRate = m->refreshHz16_16;
-    info->maxDepthIndex = 2;
-    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (m->preferred ? kDisplayModeDefaultFlag : 0U);
+    describeDisplayMode(*m, info);
     return kIOReturnSuccess;
 }
 
@@ -2184,6 +2030,9 @@ IOReturn NVDADisplayFramebuffer::getPixelInformation(IODisplayModeID displayMode
         pixelInfo->pixelType = 6; // kIORGBSignedFloatingPointPixels
         pixelInfo->componentCount = 3;
         pixelInfo->bitsPerComponent = 16;
+        pixelInfo->componentMasks[0] = 0x0000FFFF;
+        pixelInfo->componentMasks[3] = 0xFFFF0000;
+        pixelInfo->componentMasks[5] = 0x0000FFFF;
         strlcpy(pixelInfo->pixelFormat, "-16FR16FG16FB16", sizeof(pixelInfo->pixelFormat));
     }
 
@@ -2193,6 +2042,9 @@ IOReturn NVDADisplayFramebuffer::getPixelInformation(IODisplayModeID displayMode
     const NVDisplayModeEntry *m = findModeLocked(displayMode);
     if (!m) {
         return kIOReturnBadArgument;
+    }
+    if (!m->hasKapiMode && depth != 0) {
+        return kIOReturnUnsupported;
     }
     pixelInfo->bytesPerRow = (depth == 0) ? m->strideBytes : alignPitch256(m->width, bppBytes);
     pixelInfo->activeWidth = m->width;
@@ -2227,7 +2079,9 @@ IOReturn NVDADisplayFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOI
             if (_currentModeId == kOfflineModeId && !headActive) {
                 return kIOReturnSuccess;
             }
-            disableNvkmsHeadLocked(&td);
+            if (!disableNvkmsHeadLocked(td)) {
+                return kIOReturnIOError;
+            }
             _currentModeId = kOfflineModeId;
             _currentDepth = 0;
         }
@@ -2239,19 +2093,28 @@ IOReturn NVDADisplayFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOI
     if (!m) {
         return kIOReturnBadArgument;
     }
-    bool headActive = false;
+    bool modeMatches = false;
     if (_adapter != nullptr && _headIndex < NVKMS_KAPI_MAX_HEADS) {
         NVScopedLock flipGuard(_adapter->displayFlipLock);
-        headActive = _adapter->heads[_headIndex].modeActive && !_adapter->heads[_headIndex].dpmsOff;
+        const auto &head = _adapter->heads[_headIndex];
+        modeMatches = head.modeActive &&
+                      !head.dpmsOff &&
+                      head.activeDisplay == _displayHandle &&
+                      head.activeScanoutWidth == m->width &&
+                      head.activeScanoutHeight == m->height &&
+                      !memcmp(&head.activeMode.timings, &m->kapiMode.timings, sizeof(head.activeMode.timings));
     }
-    if (displayMode == _currentModeId && depth == _currentDepth && !_dpmsOff && _vramPhysBase != 0 && headActive) {
+    if (displayMode == _currentModeId && depth == _currentDepth && !_dpmsOff && modeMatches) {
         return kIOReturnSuccess;
     }
-    const IOReturn rc = applyNvkmsMode(*m, depth);
+    NVHeadTeardownHandles td {};
+    const IOReturn rc = applyNvkmsMode(*m, depth, td);
     if (rc == kIOReturnSuccess) {
         _currentModeId = displayMode;
         _currentDepth = depth;
     }
+    fbGuard.unlock();
+    releaseHeadTeardownHandles(td);
     return rc;
 }
 
@@ -2270,63 +2133,119 @@ IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID dis
         return kIOReturnBadArgument;
     }
     NVScopedLock fbGuard(_fbLock);
-    memset(info, 0, sizeof(*info));
+    // The output can be embedded in a packed mode description.
+    void *output = info;
+    IOTimingInformation timing {};
+    timing.appleTimingID = kIOTimingIDInvalid;
     if (displayMode == kOfflineModeId) {
-        // IOGraphicsFamily identifies the offline mode by kIOTimingIDApple_0x0_0hz_Offline.
-        info->appleTimingID = kIOTimingIDApple_0x0_0hz_Offline;
-        return kIOReturnSuccess;
+        timing.appleTimingID = kIOTimingIDApple_0x0_0hz_Offline;
+    } else if (const NVDetailedModeEntry *dm = findDetailedModeLocked(displayMode)) {
+        timing.flags = kIODetailedTimingValid;
+        timing.detailedInfo.v2 = dm->timing;
+    } else {
+        const NVDisplayModeEntry *m = findModeLocked(displayMode);
+        if (!m) {
+            return kIOReturnBadArgument;
+        }
+        if (m->hasKapiMode) {
+            const struct NvKmsKapiDisplayModeTimings &t = m->kapiMode.timings;
+            timing.flags = kIODetailedTimingValid;
+            auto &d = timing.detailedInfo.v2;
+            d.pixelClock = t.pixelClockHz;
+            d.minPixelClock = t.pixelClockHz;
+            d.maxPixelClock = t.pixelClockHz;
+            d.signalConfig = kIODigitalSignal;
+            d.horizontalActive = t.hVisible;
+            d.horizontalBlanking = (t.hTotal > t.hVisible) ? (t.hTotal - t.hVisible) : 0U;
+            d.horizontalSyncOffset = (t.hSyncStart > t.hVisible) ? (t.hSyncStart - t.hVisible) : 0U;
+            d.horizontalSyncPulseWidth = (t.hSyncEnd > t.hSyncStart) ? (t.hSyncEnd - t.hSyncStart) : 0U;
+            d.horizontalSyncConfig = t.flags.hSyncPos ? kIOSyncPositivePolarity : 0U;
+            d.verticalActive = t.vVisible;
+            d.verticalBlanking = (t.vTotal > t.vVisible) ? (t.vTotal - t.vVisible) : 0U;
+            d.verticalSyncOffset = (t.vSyncStart > t.vVisible) ? (t.vSyncStart - t.vVisible) : 0U;
+            d.verticalSyncPulseWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
+            d.verticalSyncConfig = t.flags.vSyncPos ? kIOSyncPositivePolarity : 0U;
+            d.pixelEncoding = _pixelEncoding;
+            d.bitsPerColorComponent = colorBpcToMask(_colorBpc);
+            d.colorimetry = _hdrEnabled ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
+            d.dynamicRange = kIODynamicRangeSDR;
+        }
     }
-    info->appleTimingID = kIOTimingIDInvalid;
-    if (const NVDetailedModeEntry *dm = findDetailedModeLocked(displayMode)) {
-        info->flags = kIODetailedTimingValid;
-        info->detailedInfo.v2 = dm->timing;
-        return kIOReturnSuccess;
-    }
-    const NVDisplayModeEntry *m = findModeLocked(displayMode);
-    if (!m) {
-        return kIOReturnBadArgument;
-    }
-    if (m->hasKapiMode) {
-        const struct NvKmsKapiDisplayModeTimings &t = m->kapiMode.timings;
-        info->flags = kIODetailedTimingValid;
-        IODetailedTimingInformationV2 &d = info->detailedInfo.v2;
-        d.pixelClock = t.pixelClockHz;
-        d.minPixelClock = t.pixelClockHz;
-        d.maxPixelClock = t.pixelClockHz;
-        d.signalConfig = kIODigitalSignal;
-        d.horizontalActive = t.hVisible;
-        d.horizontalBlanking = (t.hTotal > t.hVisible) ? (t.hTotal - t.hVisible) : 0U;
-        d.horizontalSyncOffset = (t.hSyncStart > t.hVisible) ? (t.hSyncStart - t.hVisible) : 0U;
-        d.horizontalSyncPulseWidth = (t.hSyncEnd > t.hSyncStart) ? (t.hSyncEnd - t.hSyncStart) : 0U;
-        d.horizontalSyncConfig = t.flags.hSyncPos ? kIOSyncPositivePolarity : 0U;
-        d.verticalActive = t.vVisible;
-        d.verticalBlanking = (t.vTotal > t.vVisible) ? (t.vTotal - t.vVisible) : 0U;
-        d.verticalSyncOffset = (t.vSyncStart > t.vVisible) ? (t.vSyncStart - t.vVisible) : 0U;
-        d.verticalSyncPulseWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
-        d.verticalSyncConfig = t.flags.vSyncPos ? kIOSyncPositivePolarity : 0U;
-        d.pixelEncoding = kIOPixelEncodingRGB444;
-        d.bitsPerColorComponent = colorBpcToMask(_colorBpc);
-        d.colorimetry = _hdrEnabled ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
-        d.dynamicRange = _hdrEnabled ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
-    }
+    memcpy(output, &timing, sizeof(timing));
     return kIOReturnSuccess;
+}
+
+static bool decodeDetailedMode(const IODetailedTimingInformationV2 &dt, NVDisplayModeEntry &mode) {
+    if (!dt.horizontalActive ||
+        !dt.verticalActive ||
+        !dt.pixelClock ||
+        dt.pixelClock > UINT32_MAX ||
+        static_cast<uint64_t>(dt.horizontalActive) + dt.horizontalBlanking > UINT16_MAX ||
+        static_cast<uint64_t>(dt.verticalActive) + dt.verticalBlanking > UINT16_MAX ||
+        dt.horizontalSyncOffset > dt.horizontalBlanking ||
+        dt.horizontalSyncPulseWidth > dt.horizontalBlanking - dt.horizontalSyncOffset ||
+        dt.verticalSyncOffset > dt.verticalBlanking ||
+        dt.verticalSyncPulseWidth > dt.verticalBlanking - dt.verticalSyncOffset) {
+        return false;
+    }
+    const uint32_t logicalW = (dt.horizontalScaled > 0U) ? dt.horizontalScaled : dt.horizontalActive;
+    const uint32_t logicalH = (dt.verticalScaled > 0U) ? dt.verticalScaled : dt.verticalActive;
+    if (logicalW > UINT16_MAX || logicalH > UINT16_MAX) {
+        return false;
+    }
+    mode.width = logicalW;
+    mode.height = logicalH;
+    mode.strideBytes = alignPitch256(logicalW, 4U);
+    mode.preferred = false;
+    mode.hasKapiMode = true;
+
+    struct NvKmsKapiDisplayModeTimings &t = mode.kapiMode.timings;
+    t.pixelClockHz = static_cast<NvU32>(dt.pixelClock);
+    t.hVisible = dt.horizontalActive;
+    t.hSyncStart = dt.horizontalActive + dt.horizontalSyncOffset;
+    t.hSyncEnd = t.hSyncStart + dt.horizontalSyncPulseWidth;
+    t.hTotal = dt.horizontalActive + dt.horizontalBlanking;
+    t.vVisible = dt.verticalActive;
+    t.vSyncStart = dt.verticalActive + dt.verticalSyncOffset;
+    t.vSyncEnd = t.vSyncStart + dt.verticalSyncPulseWidth;
+    t.vTotal = dt.verticalActive + dt.verticalBlanking;
+    const uint64_t totalPx = static_cast<uint64_t>(t.hTotal) * static_cast<uint64_t>(t.vTotal);
+    const uint64_t refresh = (dt.pixelClock << 16) / totalPx;
+    if (refresh > UINT32_MAX) {
+        return false;
+    }
+    t.refreshRate = static_cast<NvU32>((dt.pixelClock * 1000ULL) / totalPx);
+    mode.refreshHz16_16 = static_cast<uint32_t>(refresh);
+    if ((dt.horizontalSyncConfig & kIOSyncPositivePolarity) != 0U) {
+        t.flags.hSyncPos = 1;
+    } else {
+        t.flags.hSyncNeg = 1;
+    }
+    if ((dt.verticalSyncConfig & kIOSyncPositivePolarity) != 0U) {
+        t.flags.vSyncPos = 1;
+    } else {
+        t.flags.vSyncNeg = 1;
+    }
+    return true;
 }
 
 IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByteCount descripSize) {
     if (description == nullptr) {
         return kIOReturnBadArgument;
     }
-    const IODetailedTimingInformationV2 *dt = nullptr;
-    if (descripSize == sizeof(IODetailedTimingInformationV2)) {
-        dt = static_cast<const IODetailedTimingInformationV2 *>(description);
-    } else if (descripSize == sizeof(IOFBDisplayModeDescription)) {
-        const auto *modeDesc = static_cast<const IOFBDisplayModeDescription *>(description);
-        dt = &modeDesc->timingInfo.detailedInfo.v2;
-    } else {
+    const void *timing = description;
+    if (descripSize == sizeof(IOFBDisplayModeDescription)) {
+        timing = static_cast<const uint8_t *>(description) +
+                 offsetof(IOFBDisplayModeDescription, timingInfo.detailedInfo.v2);
+    } else if (descripSize != sizeof(IODetailedTimingInformationV2)) {
         return kIOReturnBadArgument;
     }
 
-    if (dt->horizontalActive == 0U || dt->verticalActive == 0U || dt->pixelClock == 0ULL) {
+    // A packed display mode can place the 64-bit timing fields at a four-byte boundary.
+    IODetailedTimingInformationV2 dt;
+    memcpy(&dt, timing, sizeof(dt));
+    NVDisplayModeEntry mode {};
+    if (!decodeDetailedMode(dt, mode)) {
         return kIOReturnUnsupportedMode;
     }
 
@@ -2348,33 +2267,15 @@ IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByt
         return kIOReturnUnsupportedMode;
     }
 
-    struct NvKmsKapiDisplayMode mode {};
-    mode.timings.pixelClockHz = static_cast<NvU32>(dt->pixelClock);
-    mode.timings.hVisible = dt->horizontalActive;
-    mode.timings.hSyncStart = dt->horizontalActive + dt->horizontalSyncOffset;
-    mode.timings.hSyncEnd = mode.timings.hSyncStart + dt->horizontalSyncPulseWidth;
-    mode.timings.hTotal = dt->horizontalActive + dt->horizontalBlanking;
-    mode.timings.vVisible = dt->verticalActive;
-    mode.timings.vSyncStart = dt->verticalActive + dt->verticalSyncOffset;
-    mode.timings.vSyncEnd = mode.timings.vSyncStart + dt->verticalSyncPulseWidth;
-    mode.timings.vTotal = dt->verticalActive + dt->verticalBlanking;
-    const uint64_t totalPx = static_cast<uint64_t>(mode.timings.hTotal) * static_cast<uint64_t>(mode.timings.vTotal);
-    if (totalPx > 0ULL) {
-        mode.timings.refreshRate = static_cast<NvU32>((dt->pixelClock * 1000ULL) / totalPx);
+    if (!_adapter->nvkmsKapiTable.validateDisplayMode(dev, dpy, &mode.kapiMode)) {
+        return kIOReturnUnsupportedMode;
     }
-    if ((dt->horizontalSyncConfig & kIOSyncPositivePolarity) != 0U) {
-        mode.timings.flags.hSyncPos = 1;
-    } else {
-        mode.timings.flags.hSyncNeg = 1;
+    if (descripSize == sizeof(IOFBDisplayModeDescription)) {
+        IODisplayModeInformation info {};
+        describeDisplayMode(mode, &info);
+        memcpy(static_cast<uint8_t *>(description) + offsetof(IOFBDisplayModeDescription, info), &info, sizeof(info));
     }
-    if ((dt->verticalSyncConfig & kIOSyncPositivePolarity) != 0U) {
-        mode.timings.flags.vSyncPos = 1;
-    } else {
-        mode.timings.flags.vSyncNeg = 1;
-    }
-
-    const NvBool valid = _adapter->nvkmsKapiTable.validateDisplayMode(dev, dpy, &mode);
-    return valid ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+    return kIOReturnSuccess;
 }
 
 IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
@@ -2410,53 +2311,10 @@ IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
         const IODetailedTimingInformationV2 &dt = dst.timing;
         // Public headers name offset 0 __reservedA[0]; IOGraphicsFamily stores detailedTimingModeID there.
         const auto modeId = static_cast<IODisplayModeID>(dt.__reservedA[0]);
-        if (modeId == 0 ||
-            modeId == -1 ||
-            modeId == kOfflineModeId ||
-            dt.horizontalActive == 0U ||
-            dt.verticalActive == 0U ||
-            dt.pixelClock == 0ULL) {
+        if (modeId == 0 || modeId == -1 || modeId == kOfflineModeId || !decodeDetailedMode(dt, dst.mode)) {
             continue;
         }
-
-        const uint32_t logicalW = (dt.horizontalScaled > 0U) ? dt.horizontalScaled : dt.horizontalActive;
-        const uint32_t logicalH = (dt.verticalScaled > 0U) ? dt.verticalScaled : dt.verticalActive;
         dst.mode.modeId = modeId;
-        dst.mode.width = logicalW;
-        dst.mode.height = logicalH;
-        dst.mode.strideBytes = alignPitch256(logicalW, 4U);
-        dst.mode.pixelClockHz = static_cast<uint32_t>(dt.pixelClock);
-        dst.mode.preferred = false;
-        dst.mode.hasKapiMode = true;
-
-        struct NvKmsKapiDisplayModeTimings &t = dst.mode.kapiMode.timings;
-        t.pixelClockHz = static_cast<NvU32>(dt.pixelClock);
-        t.hVisible = dt.horizontalActive;
-        t.hSyncStart = dt.horizontalActive + dt.horizontalSyncOffset;
-        t.hSyncEnd = t.hSyncStart + dt.horizontalSyncPulseWidth;
-        t.hTotal = dt.horizontalActive + dt.horizontalBlanking;
-        t.vVisible = dt.verticalActive;
-        t.vSyncStart = dt.verticalActive + dt.verticalSyncOffset;
-        t.vSyncEnd = t.vSyncStart + dt.verticalSyncPulseWidth;
-        t.vTotal = dt.verticalActive + dt.verticalBlanking;
-        const uint64_t totalPx = static_cast<uint64_t>(t.hTotal) * static_cast<uint64_t>(t.vTotal);
-        if (totalPx > 0ULL) {
-            t.refreshRate = static_cast<NvU32>((dt.pixelClock * 1000ULL) / totalPx);
-            dst.mode.refreshHz16_16 = static_cast<uint32_t>((dt.pixelClock << 16) / totalPx);
-        } else {
-            t.refreshRate = 60000U;
-            dst.mode.refreshHz16_16 = (60U << 16);
-        }
-        if ((dt.horizontalSyncConfig & kIOSyncPositivePolarity) != 0U) {
-            t.flags.hSyncPos = 1;
-        } else {
-            t.flags.hSyncNeg = 1;
-        }
-        if ((dt.verticalSyncConfig & kIOSyncPositivePolarity) != 0U) {
-            t.flags.vSyncPos = 1;
-        } else {
-            t.flags.vSyncNeg = 1;
-        }
         ++_detailedModeCount;
     }
     return kIOReturnSuccess;
@@ -2508,15 +2366,8 @@ IOReturn NVDADisplayFramebuffer::getAttribute(IOSelect attribute, uintptr_t *val
 IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
     switch (attribute) {
     case kIOWindowServerActiveAttribute: {
-        const uint32_t state = static_cast<uint32_t>(value) & kIOWSAA_StateMask;
         NVScopedLock fbGuard(_fbLock);
         _wsaaState = static_cast<uint32_t>(value);
-        if (state == kIOWSAA_Accelerated) {
-            _wsaaAccelerated = true;
-        } else if (state == kIOWSAA_From_Accelerated || state == kIOWSAA_Unaccelerated) {
-            _wsaaAccelerated = false;
-            updateScanoutBar1MappingLocked(true);
-        }
         return kIOReturnSuccess;
     }
 
@@ -2533,27 +2384,29 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
     case kIOFBHDRMetaDataAttribute: {
         NVScopedLock fbGuard(_fbLock);
         const auto *hdr = reinterpret_cast<const IOFBHDRMetaData *>(value);
-        if (hdr == nullptr) {
-            _hdrEnabled = false;
-            _hdrEotf = NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
-            memset(&_hdrMeta, 0, sizeof(_hdrMeta));
-        } else {
-            _hdrEnabled = true;
-            _hdrEotf = NVKMS_INFOFRAME_EOTF_ST2084;
-            _hdrMeta.displayPrimaries[0].x = hdr->v1.displayPrimary_X0;
-            _hdrMeta.displayPrimaries[0].y = hdr->v1.displayPrimary_Y0;
-            _hdrMeta.displayPrimaries[1].x = hdr->v1.displayPrimary_X1;
-            _hdrMeta.displayPrimaries[1].y = hdr->v1.displayPrimary_Y1;
-            _hdrMeta.displayPrimaries[2].x = hdr->v1.displayPrimary_X2;
-            _hdrMeta.displayPrimaries[2].y = hdr->v1.displayPrimary_Y2;
-            _hdrMeta.whitePoint.x = hdr->v1.displayPrimary_X;
-            _hdrMeta.whitePoint.y = hdr->v1.displayPrimary_Y;
-            _hdrMeta.maxDisplayMasteringLuminance = hdr->v1.desiredLuminance_Max;
-            _hdrMeta.minDisplayMasteringLuminance = hdr->v1.desiredLuminance_Min;
-            _hdrMeta.maxCLL = hdr->v1.desiredLightLevel_Max;
-            _hdrMeta.maxFALL = hdr->v1.desiredLightLevel_Avg;
+        NvKmsHDRStaticMetadata metadata {};
+        const auto eotf = hdr ? NVKMS_INFOFRAME_EOTF_ST2084 : NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
+        if (hdr) {
+            metadata.displayPrimaries[0].x = hdr->v1.displayPrimary_X0;
+            metadata.displayPrimaries[0].y = hdr->v1.displayPrimary_Y0;
+            metadata.displayPrimaries[1].x = hdr->v1.displayPrimary_X1;
+            metadata.displayPrimaries[1].y = hdr->v1.displayPrimary_Y1;
+            metadata.displayPrimaries[2].x = hdr->v1.displayPrimary_X2;
+            metadata.displayPrimaries[2].y = hdr->v1.displayPrimary_Y2;
+            metadata.whitePoint.x = hdr->v1.displayPrimary_X;
+            metadata.whitePoint.y = hdr->v1.displayPrimary_Y;
+            metadata.maxDisplayMasteringLuminance = hdr->v1.desiredLuminance_Max;
+            metadata.minDisplayMasteringLuminance = hdr->v1.desiredLuminance_Min;
+            metadata.maxCLL = hdr->v1.desiredLightLevel_Max;
+            metadata.maxFALL = hdr->v1.desiredLightLevel_Avg;
         }
-        return commitHdrUpdate();
+        const IOReturn rc = commitHdrUpdate(hdr != nullptr, eotf, metadata);
+        if (rc == kIOReturnSuccess) {
+            _hdrEnabled = hdr != nullptr;
+            _hdrEotf = eotf;
+            _hdrMeta = metadata;
+        }
+        return rc;
     }
 
     case kIOPowerAttribute: {
@@ -2574,36 +2427,27 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
         if (wasOn && !wantOn) {
             (void)handleEvent(kIOFBNotifyWillPowerOff, nullptr);
             (void)handleEvent(kIOFBNotifyWillPowerOff, reinterpret_cast<void *>(1));
-            {
-                NVScopedLock fbGuard(_fbLock);
-                _powerState = newState;
-                (void)applyNvkmsDpms(true);
-            }
-        } else if (!wasOn && wantOn) {
-            {
-                NVScopedLock fbGuard(_fbLock);
-                _powerState = newState;
-                (void)applyNvkmsDpms(false);
-            }
-            (void)handleEvent(kIOFBNotifyDidPowerOn, reinterpret_cast<void *>(1));
-        } else {
+        }
+        IOReturn result = kIOReturnSuccess;
+        NVHeadTeardownHandles td {};
+        {
             NVScopedLock fbGuard(_fbLock);
-            _powerState = newState;
+            if (wasOn != wantOn) {
+                result = applyNvkmsDpms(!wantOn, td);
+            }
+            if (result == kIOReturnSuccess) {
+                _powerState = newState;
+            }
         }
-        return kIOReturnSuccess;
+        releaseHeadTeardownHandles(td);
+        if (wasOn != wantOn && (result == kIOReturnSuccess ? wantOn : wasOn)) {
+            (void)handleEvent(kIOFBNotifyDidPowerOn, reinterpret_cast<void *>(1));
+        }
+        return result;
     }
 
-    case kIOSystemPowerAttribute: {
-        if (value == 0U) {
-            (void)handleEvent(kIOFBNotifyWillSleep, nullptr);
-            (void)handleEvent(kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
-        } else {
-            (void)handleEvent(kIOFBNotifyWillWake, reinterpret_cast<void *>(1));
-            (void)handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
-        }
-        return kIOReturnSuccess;
-    }
-
+    // System shutdown and restart messages are not display power-state transitions.
+    case kIOSystemPowerAttribute:
     case kIOVRAMSaveAttribute:
         return kIOReturnSuccess;
 
@@ -2613,6 +2457,9 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
 }
 
 IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value) {
+    static constexpr uintptr_t kModeRGB = 0x01U;
+    static constexpr uintptr_t kModeYCbCr422 = 0x10U;
+    static constexpr uintptr_t kModeYCbCr444 = 0x100U;
     if (connectIndex != 0) {
         return kIOReturnBadArgument;
     }
@@ -2635,31 +2482,36 @@ IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex,
         return kIOReturnSuccess;
     case kConnectionColorModesSupported:
         if (value) {
-            *value = 0x00000111U; // RGB | YCbCr422 | YCbCr444
+            *value = kModeRGB | kModeYCbCr422 | kModeYCbCr444;
         }
         return kIOReturnSuccess;
     case kConnectionColorMode:
+    case kConnectionControllerColorDepth: {
+        NVScopedLock fbGuard(_fbLock);
+        // The legacy connection selectors have no representation for 4:2:0.
+        if (_pixelEncoding == kIOPixelEncodingYCbCr420) {
+            return kIOReturnUnsupported;
+        }
         if (value) {
-            *value = 0x00000001U; // RGB
+            if (attribute == kConnectionColorMode) {
+                *value = _pixelEncoding == kIOPixelEncodingYCbCr422   ? kModeYCbCr422
+                         : _pixelEncoding == kIOPixelEncodingYCbCr444 ? kModeYCbCr444
+                                                                      : kModeRGB;
+            } else {
+                *value = connectionDepthMask(_pixelEncoding, _colorBpc);
+            }
         }
         return kIOReturnSuccess;
+    }
     case kConnectionColorDepthsSupported:
     case kConnectionControllerDepthsSupported:
         if (value) {
+            NVScopedLock fbGuard(_fbLock);
             *value = kIODisplayRGBColorComponentBits8 |
                      kIODisplayRGBColorComponentBits10 |
                      kIODisplayRGBColorComponentBits12;
-        }
-        return kIOReturnSuccess;
-    case kConnectionControllerColorDepth:
-        if (value) {
-            NVScopedLock fbGuard(_fbLock);
-            if (_colorBpc >= 12U) {
-                *value = kIODisplayRGBColorComponentBits12;
-            } else if (_colorBpc >= 10U) {
-                *value = kIODisplayRGBColorComponentBits10;
-            } else {
-                *value = kIODisplayRGBColorComponentBits8;
+            if (_pixelEncoding != kIOPixelEncodingYCbCr420) {
+                *value |= connectionDepthMask(_pixelEncoding, _colorBpc);
             }
         }
         return kIOReturnSuccess;
@@ -2685,7 +2537,11 @@ IOReturn NVDADisplayFramebuffer::setAttributeForConnection(IOIndex connectIndex,
     switch (attribute) {
     case kConnectionPower: {
         NVScopedLock fbGuard(_fbLock);
-        return applyNvkmsDpms(value == kIODisplayPowerStateOff);
+        NVHeadTeardownHandles td {};
+        const IOReturn rc = applyNvkmsDpms(value == kIODisplayPowerStateOff, td);
+        fbGuard.unlock();
+        releaseHeadTeardownHandles(td);
+        return rc;
     }
     case kConnectionProbe:
         refreshDisplayState(0, true, true);
@@ -3007,9 +2863,8 @@ IOReturn NVDADisplayFramebuffer::setGammaTable(
     }
 
     _gammaCount = dataCount;
-    _gammaLoaded = true;
     _gammaDirty = true;
-    return commitOlutUpdate(true);
+    return commitOlutUpdate();
 }
 
 IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
@@ -3020,11 +2875,10 @@ IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
         _adapter->nvkmsResInfo == nullptr) {
         return kIOReturnUnsupported;
     }
-    const uint32_t maxCursor = _adapter->nvkmsResInfo->caps.maxCursorSizeInPixels;
-    if (maxCursor == 0U) {
+    const uint32_t cursorDim = _adapter->nvkmsResInfo->caps.maxCursorSizeInPixels;
+    if (cursorDim != 256U) {
         return kIOReturnUnsupported;
     }
-    const uint32_t cursorDim = (maxCursor >= 256U) ? 256U : ((maxCursor >= 64U) ? 64U : maxCursor);
 
     IOHardwareCursorDescriptor desc {};
     desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
@@ -3039,11 +2893,7 @@ IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
     info.majorVersion = kHardwareCursorInfoMajorVersion;
     info.minorVersion = kHardwareCursorInfoMinorVersion;
 
-    // IOFramebuffer probes hardware cursor support with cursorImage == NULL; always call convertCursorImage().
-    if (cursorImage == nullptr) {
-        return convertCursorImage(nullptr, &desc, &info) ? kIOReturnSuccess : kIOReturnUnsupported;
-    }
-
+    // IOFramebuffer also passes a null image for frame zero. The converter distinguishes the probe.
     const size_t stagingBytes = static_cast<size_t>(cursorDim) * static_cast<size_t>(cursorDim) * 4U;
     auto *staging = static_cast<uint8_t *>(IOMallocZero(stagingBytes));
     if (staging == nullptr) {
@@ -3056,8 +2906,12 @@ IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
         return kIOReturnUnsupported;
     }
 
-    const uint32_t srcW = (info.cursorWidth > 0U && info.cursorWidth <= cursorDim) ? info.cursorWidth : cursorDim;
-    const uint32_t srcH = (info.cursorHeight > 0U && info.cursorHeight <= cursorDim) ? info.cursorHeight : cursorDim;
+    const uint32_t srcW = info.cursorWidth;
+    const uint32_t srcH = info.cursorHeight;
+    if (!srcW || srcW > cursorDim || !srcH || srcH > cursorDim) {
+        IOFree(staging, stagingBytes);
+        return kIOReturnBadArgument;
+    }
     const uint32_t pitchBytes = alignPitch256(cursorDim, 4U);
     const uint64_t allocBytes = (static_cast<uint64_t>(pitchBytes) * cursorDim + 4095ULL) & ~4095ULL;
 
@@ -3075,15 +2929,16 @@ IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
 
     NVScopedLock fbGuard(_fbLock);
     NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
-    uint32_t nextSlot = 0U;
-    bool needAlloc = false;
-    void *slotCpu = nullptr;
-    {
-        NVScopedLock flipGuard(_adapter->displayFlipLock);
-        nextSlot = head.cursorSlot ^ 1U;
-        needAlloc = (head.cursorSurf[nextSlot] == nullptr);
-        slotCpu = head.cursorCpu[nextSlot];
+    NVScopedLock flipGuard(_adapter->displayFlipLock);
+    if (!_adapter->displayFlipScratch ||
+        _adapter->nvkmsKapiDevice != dev ||
+        __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+        IOFree(staging, stagingBytes);
+        return kIOReturnNotReady;
     }
+    const uint32_t nextSlot = head.nextCursorSlot();
+    const bool needAlloc = head.cursorSurf[nextSlot] == nullptr;
+    void *slotCpu = head.cursorCpu[nextSlot];
 
     struct NvKmsKapiMemory *newMem = nullptr;
     struct NvKmsKapiSurface *newSurf = nullptr;
@@ -3140,51 +2995,33 @@ IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
     __asm__ __volatile__("sfence" ::: "memory");
     IOFree(staging, stagingBytes);
 
-    bool visible = false;
-    {
-        NVScopedLock flipGuard(_adapter->displayFlipLock);
-        if (needAlloc) {
-            head.cursorMem[nextSlot] = newMem;
-            head.cursorCpu[nextSlot] = newCpu;
-            head.cursorSurf[nextSlot] = newSurf;
-        }
-        head.cursorSize = cursorDim;
-        head.cursorSlot = nextSlot;
-        head.cursorValid = true;
-        visible = head.cursorVisible;
+    if (needAlloc) {
+        head.cursorMem[nextSlot] = newMem;
+        head.cursorCpu[nextSlot] = newCpu;
+        head.cursorSurf[nextSlot] = newSurf;
     }
-
-    if (visible) {
-        const IOReturn rc = commitCursorUpdate(true, false);
-        if (rc != kIOReturnSuccess) {
-            NVScopedLock flipGuard(_adapter->displayFlipLock);
-            head.cursorValid = false;
-        }
-        return rc;
-    }
-    return kIOReturnSuccess;
+    head.requestedCursor.slot = nextSlot;
+    head.requestedCursor.valid = true;
+    return NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, dev);
 }
 
 IOReturn NVDADisplayFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible) {
-    if (_adapter == nullptr || _headIndex >= _adapter->numHwHeads) {
+    if (!_adapter || _headIndex >= _adapter->numHwHeads || !_adapter->displayFlipScratch) {
         return kIOReturnUnsupported;
     }
     NVScopedLock fbGuard(_fbLock);
-    NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
-    bool visChanged = false;
-    bool posChanged = false;
-    {
-        NVScopedLock flipGuard(_adapter->displayFlipLock);
-        visChanged = (head.cursorVisible != visible);
-        posChanged = (head.cursorX != x) || (head.cursorY != y);
-        head.cursorX = x;
-        head.cursorY = y;
-        head.cursorVisible = visible;
+    NVNvkmsDeviceRef devRef(_adapter);
+    NVScopedLock flipGuard(_adapter->displayFlipLock);
+    if (!devRef.get() ||
+        _adapter->nvkmsKapiDevice != devRef.get() ||
+        __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+        return kIOReturnNotReady;
     }
-    if (!visChanged && !posChanged) {
-        return kIOReturnSuccess;
-    }
-    return commitCursorUpdate(visChanged, posChanged || visChanged);
+    auto &cursor = _adapter->heads[_headIndex].requestedCursor;
+    cursor.x = clampToS16(x);
+    cursor.y = clampToS16(y);
+    cursor.visible = visible;
+    return NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, devRef.get());
 }
 
 IOReturn NVDADisplayFramebuffer::registerForInterruptType(
@@ -3197,41 +3034,46 @@ IOReturn NVDADisplayFramebuffer::registerForInterruptType(
         if (!_adapter || _headIndex >= _adapter->numHwHeads) {
             return kIOReturnUnsupported;
         }
-        unregisterVblankLocked();
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
-        _vblIntr.type = interruptType;
-        _vblIntr.proc = proc;
-        _vblIntr.target = target;
-        _vblIntr.ref = ref;
-        _vblIntr.enabled = true;
-        IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
-        if (!_adapter->vblankRgIntrUnsupported && _adapter->nvkmsKapiTable.registerVblankIntrCallback != nullptr) {
-            NVNvkmsDeviceRef devRef(_adapter);
-            struct NvKmsKapiDevice *dev = devRef.get();
-            if (dev != nullptr) {
-                _vblIntr.vblankHandle = _adapter->nvkmsKapiTable.registerVblankIntrCallback(
-                    dev,
-                    _headIndex,
-                    &NVDADisplayFramebuffer::nvkmsVblankCallback,
-                    static_cast<NvU64>(reinterpret_cast<uintptr_t>(this)));
-                if (_vblIntr.vblankHandle == nullptr) {
-                    _adapter->vblankRgIntrUnsupported = true;
+        *interruptRef = nullptr;
+        // IOFramebuffer and IOAccelDisplayPipe toggle independent subscriptions to one hardware source.
+        NVDisplayInterruptSlot *available = nullptr;
+        for (auto &slot : _vblIntr) {
+            if (!slot.proc) {
+                available = &slot;
+                break;
+            }
+        }
+        if (!available) {
+            return kIOReturnNoResources;
+        }
+        if (!_vblIntr[0].proc && !_vblIntr[1].proc) {
+            const auto &kapi = _adapter->nvkmsKapiTable;
+            if (_adapter->info.classes.clsDisplay != NVC570_DISPLAY &&
+                kapi.registerVblankIntrCallback &&
+                kapi.unregisterVblankIntrCallback) {
+                NVNvkmsDeviceRef devRef(_adapter);
+                if (auto *dev = devRef.get()) {
+                    _vblankHandle =
+                        kapi.registerVblankIntrCallback(dev,
+                                                        _headIndex,
+                                                        &NVDADisplayFramebuffer::nvkmsVblankCallback,
+                                                        static_cast<NvU64>(reinterpret_cast<uintptr_t>(this)));
                 }
             }
         }
-        if (_vblIntr.vblankHandle == nullptr) {
-            (void)NVRMOpenRegistry::rmRegisterVblankCallback(_adapter,
-                                                             _headIndex,
-                                                             &NVDADisplayFramebuffer::rmVblankCallback,
-                                                             this,
-                                                             nullptr,
-                                                             &_vblIntr.rmVblankHandle);
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
+        available->type = interruptType;
+        available->proc = proc;
+        available->target = target;
+        available->ref = ref;
+        available->enabled = true;
+        IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+        const IOReturn rc = syncRmVblankRoutingLocked();
+        if (rc != kIOReturnSuccess) {
+            clearVblankSlotLocked(*available);
+            return rc;
         }
-        NVRM_DBG("head[%u]: VBL IRQ registered (%s)",
-                 _headIndex,
-                 (_vblIntr.vblankHandle != nullptr) ? "nvkms-rg"
-                                                    : ((_vblIntr.rmVblankHandle != 0) ? "rm-nv9010" : "none"));
-        *interruptRef = &_vblIntr;
+        *interruptRef = available;
         return kIOReturnSuccess;
     }
     if (interruptType == kIOFBConnectInterruptType) {
@@ -3251,15 +3093,16 @@ IOReturn NVDADisplayFramebuffer::unregisterInterrupt(void *interruptRef) {
         return kIOReturnBadArgument;
     }
     NVScopedLock fbGuard(_fbLock);
-    if (interruptRef == &_vblIntr) {
-        unregisterVblankLocked();
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
-        _vblIntr.proc = nullptr;
-        _vblIntr.target = nullptr;
-        _vblIntr.ref = nullptr;
-        _vblIntr.enabled = false;
-        IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
-        return kIOReturnSuccess;
+    for (auto &slot : _vblIntr) {
+        if (interruptRef == &slot && slot.proc) {
+            clearVblankSlotLocked(slot);
+            if (!_vblIntr[0].proc && !_vblIntr[1].proc) {
+                unregisterVblankLocked();
+            } else {
+                (void)syncRmVblankRoutingLocked();
+            }
+            return kIOReturnSuccess;
+        }
     }
     if (interruptRef == &_connectIntr) {
         _connectIntr.proc = nullptr;
@@ -3276,11 +3119,13 @@ IOReturn NVDADisplayFramebuffer::setInterruptState(void *interruptRef, UInt32 st
         return kIOReturnBadArgument;
     }
     NVScopedLock fbGuard(_fbLock);
-    if (interruptRef == &_vblIntr) {
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
-        _vblIntr.enabled = (state != kDisabledInterruptState);
-        IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
-        return kIOReturnSuccess;
+    for (auto &slot : _vblIntr) {
+        if (interruptRef == &slot && slot.proc) {
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
+            slot.enabled = (state != kDisabledInterruptState);
+            IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
+            return syncRmVblankRoutingLocked();
+        }
     }
     if (interruptRef == &_connectIntr) {
         _connectIntr.enabled = (state != kDisabledInterruptState);
@@ -3348,8 +3193,6 @@ static void fillAgdcDpLinkConfig(NVRMOpenAdapter *adapter,
                 adapter, displayHandle, NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_LINK_RATE_10MHZ, &rate10Mhz) &&
             rate10Mhz > 0) {
             outCfg->curLinkRate = static_cast<uint8_t>(rate10Mhz / 27LL);
-        } else {
-            outCfg->curLinkRate = 0x14U; // HBR2 default
         }
         int64_t linkType = 0;
         if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
@@ -3358,11 +3201,9 @@ static void fillAgdcDpLinkConfig(NVRMOpenAdapter *adapter,
                 outCfg->curLaneCount = 4U;
             } else if (linkType == NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE_DUAL) {
                 outCfg->curLaneCount = 2U;
-            } else {
+            } else if (linkType == NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE_SINGLE) {
                 outCfg->curLaneCount = 1U;
             }
-        } else {
-            outCfg->curLaneCount = 4U;
         }
     }
 }
@@ -3445,20 +3286,23 @@ IOReturn NVDC::handleLinkConfig(void *outBuf, unsigned long *outSize) {
     bool active = false;
     bool isDp = false;
     uint32_t colorBpc = 8U;
+    uint16_t encoding = kIOPixelEncodingRGB444;
     bool hdrEnabled = false;
     struct NvKmsKapiDisplayModeTimings t {};
     const bool online = _adapter->heads[fbIndex].framebuffer->copyAgdcLinkInfo(
-        &modeId, &portId, &active, &isDp, &t, nullptr, &colorBpc, &hdrEnabled);
+        &modeId, &portId, &active, &isDp, &t, nullptr, &colorBpc, &hdrEnabled, &encoding);
 
     memset(lc, 0, sizeof(*lc));
     lc->fbIndex = fbIndex;
-    if (!online || modeId <= 0) {
+    // Detailed timing IDs have the sign bit set.
+    if (!online || modeId == 0 || modeId == -1 || modeId == NVDADisplayFramebuffer::kOfflineModeId) {
         lc->modeID = -1;
         lc->flags = 0x0AULL;
         lc->streamState = 0x80000000U;
     } else {
         lc->modeID = modeId;
-        lc->flags = active ? 0x1DULL : (0x01ULL | 0x04ULL | ((t.hVisible > 0U) ? 0x10ULL : 0ULL));
+        // Display sleep disables the stream without releasing its port association.
+        lc->flags = 0x0DULL | ((active || t.hVisible) ? 0x10ULL : 0ULL);
         lc->pixelClockHz = t.pixelClockHz;
         lc->minPixelClockHz = t.pixelClockHz;
         lc->maxPixelClockHz = t.pixelClockHz;
@@ -3470,7 +3314,7 @@ IOReturn NVDC::handleLinkConfig(void *outBuf, unsigned long *outSize) {
         lc->vBlank = (t.vTotal > t.vVisible) ? (t.vTotal - t.vVisible) : 0U;
         lc->vSyncOffset = (t.vSyncStart > t.vVisible) ? (t.vSyncStart - t.vVisible) : 0U;
         lc->vSyncWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
-        lc->pixelEncoding = kIOPixelEncodingRGB444;
+        lc->pixelEncoding = encoding;
         lc->bitsPerColorComponent = colorBpcToMask(colorBpc);
         lc->colorimetry = hdrEnabled ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
         lc->dynamicRange = hdrEnabled ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
@@ -3507,10 +3351,7 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
     const uint32_t maxH = (_adapter->nvkmsResInfo != nullptr && _adapter->nvkmsResInfo->caps.maxHeightInPixels > 0U)
                               ? _adapter->nvkmsResInfo->caps.maxHeightInPixels
                               : 4320U;
-    const uint32_t maxCursor =
-        (_adapter->nvkmsResInfo != nullptr && _adapter->nvkmsResInfo->caps.maxCursorSizeInPixels > 0U)
-            ? _adapter->nvkmsResInfo->caps.maxCursorSizeInPixels
-            : 256U;
+    const uint32_t maxCursor = _adapter->nvkmsResInfo ? _adapter->nvkmsResInfo->caps.maxCursorSizeInPixels : 0U;
     const uint32_t ilutEntries =
         (_adapter->nvkmsResInfo != nullptr &&
          _adapter->nvkmsResInfo->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.lutEntries > 0U)
@@ -3521,8 +3362,6 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
     static constexpr uint32_t kF32Zero = 0x00000000U;
     static constexpr uint32_t kF32One = 0x3F800000U;
     static constexpr uint32_t kF32NegOne = 0xBF800000U;
-    static constexpr uint32_t kF32PqMin = 0x33000000U;   // 2^-25
-    static constexpr uint32_t kF32PqMax = 0x43000000U;   // 128.0
     static constexpr uint32_t kFmtMaskAll = 0x01070007U; // 8b + 10b + 16F
 
     switch (capType) {
@@ -3566,7 +3405,7 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
     }
 
     case kAGDCExtCapGamma: {
-        ext->count = 2U;
+        ext->count = 1U;
         uint8_t *e0 = ext->entries[0];
         writeU32(e0, 0x00, 0x88005U);
         writeU64(e0, 0x04, 1ULL);
@@ -3574,15 +3413,6 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
         writeU32(e0, 0x20, kF32Zero);
         writeU32(e0, 0x24, kF32One);
         writeU64(e0, 0x28, 256ULL);
-
-        uint8_t *e1 = ext->entries[1];
-        writeU32(e1, 0x00, 0x88005U);
-        writeU64(e1, 0x04, 1ULL);
-        writeU32(e1, 0x10, 1U);
-        writeU64(e1, 0x18, 0x40ULL);
-        writeU32(e1, 0x20, kF32PqMin);
-        writeU32(e1, 0x24, kF32PqMax);
-        writeU64(e1, 0x28, 512ULL);
         break;
     }
 
@@ -3591,7 +3421,7 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
         uint8_t *e = ext->entries[0];
         writeU32(e, 0x00, 0x88005U);
         writeU64(e, 0x04, 1ULL);
-        writeU64(e, 0x0C, 0x1000000000ULL);
+        writeU32(e, 0x10, 0x08U);
         writeU32(e, 0x20, kF32Zero);
         writeU32(e, 0x24, kF32One);
         writeU64(e, 0x28, ilutEntries);
@@ -3599,6 +3429,9 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
     }
 
     case kAGDCExtCapCursor: {
+        if (!maxCursor) {
+            break;
+        }
         ext->count = 1U;
         uint8_t *e = ext->entries[0];
         writeU32(e, 0x00, 0xE5U);
@@ -3775,7 +3608,18 @@ IOReturn NVDC::handleDPStreamConfig(void *outBuf, unsigned long *outSize) {
     if (!found) {
         return kIOReturnNotFound;
     }
-    fillAgdcDpLinkConfig(_adapter, dpy, connected, connected, isDp, &cfg->link);
+    bool active = false;
+    if (connected && dpy != 0) {
+        NVScopedLock flipGuard(_adapter->displayFlipLock);
+        for (uint32_t h = 0; h < _adapter->numHwHeads; ++h) {
+            const auto &head = _adapter->heads[h];
+            if (head.modeActive && !head.dpmsOff && head.activeDisplay == dpy) {
+                active = true;
+                break;
+            }
+        }
+    }
+    fillAgdcDpLinkConfig(_adapter, dpy, connected, active, isDp, &cfg->link);
     *outSize = sizeof(AGDCDPStreamConfig_t);
     return kIOReturnSuccess;
 }
@@ -3812,7 +3656,8 @@ IOReturn NVDC::handleSDPPacket(void *inOutBuf, unsigned long bufSize) {
         _adapter->heads[sdp->fbIndex].framebuffer == nullptr) {
         return kIOReturnBadArgument;
     }
-    return _adapter->heads[sdp->fbIndex].framebuffer->applyAgdcHdrSdp(sdp->type, sdp->payload, sizeof(sdp->payload));
+    // The EDR packet carries backlight and reference-white controls, not CTA HDR metadata.
+    return kIOReturnUnsupported;
 }
 
 IOReturn NVDC::handleVrrCapability(void *outBuf, unsigned long *outSize) {
@@ -3820,9 +3665,7 @@ IOReturn NVDC::handleVrrCapability(void *outBuf, unsigned long *outSize) {
         return kIOReturnBadArgument;
     }
     auto *vrr = static_cast<AGDCVrrCapability_t *>(outBuf);
-    const uint32_t fbIndex = vrr->fbIndex;
     memset(vrr, 0, sizeof(*vrr));
-    vrr->fbIndex = fbIndex;
     for (uint32_t h = 0; h < _adapter->numHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
         NVDADisplayFramebuffer *fb = _adapter->heads[h].framebuffer;
         if (fb != nullptr && fb->isDisplayConnected() && fb->isVrrSupported()) {

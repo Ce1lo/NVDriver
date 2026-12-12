@@ -19,7 +19,6 @@ struct NVDisplayModeEntry {
     uint32_t width;
     uint32_t height;
     uint32_t refreshHz16_16; // 16.16 fixed-point Hz
-    uint32_t pixelClockHz;
     uint32_t strideBytes;
     bool hasKapiMode;
     bool preferred;
@@ -32,8 +31,7 @@ struct NVDisplayInterruptSlot {
     OSObject *target;
     void *ref;
     bool enabled;
-    struct NvKmsKapiVblankIntrCallback *vblankHandle;
-    NvHandle rmVblankHandle;
+    uint32_t inFlight;
 };
 
 struct NVDisplayTopologySnapshot {
@@ -45,8 +43,6 @@ struct NVDisplayTopologySnapshot {
     uint32_t physicalIndex;
     NvKmsConnectorSignalFormat signalFormat;
     NvKmsConnectorType connectorType;
-    uint32_t maxWidth;
-    uint32_t maxHeight;
     uint32_t edidLength;
     uint8_t edidData[NVKMS_KAPI_EDID_BUFFER_SIZE];
     uint32_t modeCount;
@@ -60,8 +56,6 @@ class NVDADisplayFramebuffer : public IOFramebuffer {
 private:
     static constexpr uint32_t kMaxDisplayModes = 64;
     static constexpr uint32_t kMaxDetailedModes = 128;
-    static constexpr IODisplayModeID kOfflineModeId = 0x3000;
-    static constexpr uint64_t kOfflineVramBytes = 65536ULL;
     static constexpr uint32_t kMaxGammaEntries = 1025U;
 
     struct NVDetailedModeEntry {
@@ -71,13 +65,10 @@ private:
 
     NVRMOpenAdapter *_adapter = nullptr;
     IOLock *_fbLock = nullptr;
+    IODeviceMemory *_bootRange = nullptr;
+    IODeviceMemory *_offlineRange = nullptr;
     IOSimpleLock *_vblLock = nullptr;
     uint32_t _headIndex = 0;
-    IOPhysicalAddress _vramPhysBase = 0;
-    uint64_t _vramApertureSz = 0;
-    NVRMMemoryHandle *_offlineVramMem = nullptr;
-    IOPhysicalAddress _offlineVramPhys = 0;
-    uint64_t _offlineVramSize = 0;
     NVDisplayModeEntry *_modes = nullptr;
     uint32_t _modeCount = 0;
     NVDetailedModeEntry *_detailedModes = nullptr;
@@ -97,33 +88,36 @@ private:
     bool _vrrEnabled = false;
     bool _ownsBootConsole = false;
     bool _usingBootConsoleFallback = false;
-    bool _wsaaAccelerated = false;
     bool _dpmsOff = false;
     bool _pmRegistered = false;
     unsigned long _powerState = 2UL;
     uint32_t _wsaaState = 0U;
     uint32_t _colorBpc = 8U;
+    uint16_t _pixelEncoding = kIOPixelEncodingRGB444;
     uint16_t *_gammaCache = nullptr; // 3 * kMaxGammaEntries (R, G, B)
     uint32_t _gammaCount = 0;
-    bool _gammaLoaded = false;
     bool _gammaDirty = false;
     bool _hdrEnabled = false;
     enum NvKmsInfoFrameEOTF _hdrEotf = NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
     struct NvKmsHDRStaticMetadata _hdrMeta {};
-    NVDisplayInterruptSlot _vblIntr {};
+    NVDisplayInterruptSlot _vblIntr[2] {};
+    struct NvKmsKapiVblankIntrCallback *_vblankHandle = nullptr;
+    NvHandle _rmVblankHandle = 0;
+    uint32_t _rmVblankHwHead = NV_INVALID_HEAD;
+    uint32_t _vblDispatchInFlight = 0;
+    bool _vblDraining = false;
     NVDisplayInterruptSlot _connectIntr {};
 
     struct NVHeadTeardownHandles {
+        bool notify = false;
+        uint64_t sequence = 0;
         struct NvKmsKapiDevice *dev = nullptr;
-        struct NvKmsKapiSurface *retireSurf = nullptr;
-        struct NvKmsKapiMemory *retireMem = nullptr;
-        struct NvKmsKapiSurface *flipSurf = nullptr;
-        struct NvKmsKapiMemory *flipMem = nullptr;
         struct NvKmsKapiSurface *scanoutSurf = nullptr;
-        void *scanoutMapCpu = nullptr;
-        struct NvKmsKapiMemory *scanoutMem = nullptr;
+        IODeviceMemory *scanoutRange = nullptr;
         NVRMDisplaySurfaceHandle *activeCachedSurf[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
         NVRMDisplaySurfaceHandle *retireCachedSurf[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
+
+        void detachLayers(NVRMHeadDisplayState &head);
     };
 
     __attribute__((noinline)) bool probeTopologyFromNvkms(NvKmsKapiDisplay filterDisplay,
@@ -132,22 +126,26 @@ private:
     void refreshDisplayState(NvKmsKapiDisplay filterDisplay, bool notifyListeners, bool forceNotify = false);
     const NVDisplayModeEntry *findModeLocked(IODisplayModeID displayMode) const;
     const NVDetailedModeEntry *findDetailedModeLocked(IODisplayModeID displayMode) const;
-    IOReturn applyNvkmsMode(const NVDisplayModeEntry &entry, IOIndex depth);
-    IOReturn applyNvkmsDpms(bool dpmsOff);
-    void updateScanoutBar1MappingLocked(bool mapNow);
-    IOReturn commitCursorUpdate(bool surfaceChanged, bool posChanged);
-    IOReturn commitOlutUpdate(bool enabled);
-    IOReturn commitHdrUpdate();
-    void disableNvkmsHeadLocked(NVHeadTeardownHandles *outTd);
+    IOReturn applyNvkmsMode(const NVDisplayModeEntry &entry, IOIndex depth, NVHeadTeardownHandles &td);
+    IOReturn applyNvkmsDpms(bool dpmsOff, NVHeadTeardownHandles &td);
+    IOReturn commitOlutUpdate();
+    void refreshLinkColor();
+    IOReturn commitHdrUpdate(bool enabled, NvKmsInfoFrameEOTF eotf, const NvKmsHDRStaticMetadata &metadata);
+    bool disableNvkmsHeadLocked(NVHeadTeardownHandles &td);
     void releaseHeadTeardownHandles(const NVHeadTeardownHandles &td);
+    IODeviceMemory *copyScanoutRangeLocked();
+    void clearVblankSlotLocked(NVDisplayInterruptSlot &slot);
+    IOReturn syncRmVblankRoutingLocked();
     void unregisterVblankLocked();
     void publishControllerProperties();
 
-    void dispatchVblankInterrupt(uint64_t timestamp);
+    void dispatchVblankInterrupt();
     static void nvkmsVblankCallback(NvU64 clientData, NvU64 timestamp);
     static void rmVblankCallback(void *parm1, void *parm2);
 
 public:
+    static constexpr IODisplayModeID kOfflineModeId = 0x3000;
+
     static NVDADisplayFramebuffer *withAdapter(NVRMOpenAdapter *adapter, uint32_t headIndex);
 
     void handleHotplugEvent(NvKmsKapiDisplay changedDisplay = 0);
@@ -164,10 +162,10 @@ public:
                           struct NvKmsKapiDisplayModeTimings *outTimings,
                           NvKmsKapiDisplay *outDisplayHandle = nullptr,
                           uint32_t *outColorBpc = nullptr,
-                          bool *outHdrEnabled = nullptr);
+                          bool *outHdrEnabled = nullptr,
+                          uint16_t *outEncoding = nullptr);
     bool copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]);
     NvKmsKapiDisplay getAssignedDisplayHandle() const;
-    IOReturn applyAgdcHdrSdp(uint32_t sdpType, const uint8_t *payload, uint32_t length);
 
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;

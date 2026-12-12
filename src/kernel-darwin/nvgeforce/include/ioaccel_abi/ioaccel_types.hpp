@@ -37,6 +37,7 @@ public:
     size_t getPlaneBytesPerRow(unsigned int plane) const;
     size_t getPlaneOffset(unsigned int plane) const;
     bool isSysMemOnly() const;
+    bool isDisplayable() const;
 };
 
 class IOSurfaceSharedEvent : public OSObject {
@@ -131,12 +132,9 @@ struct IOAccelEvent {
 static_assert(sizeof(IOAccelEvent) == 64, "IOAccelEvent must be 64 bytes");
 
 struct IOAccelDisplayPipeVRRTimeStampInfo {
-    uint64_t timestamp;
-    uint64_t minDuration;
-    uint64_t maxDuration;
-    uint64_t reserved;
+    uint64_t samples[5];
 };
-static_assert(sizeof(IOAccelDisplayPipeVRRTimeStampInfo) == 32, "IOAccelDisplayPipeVRRTimeStampInfo size mismatch");
+static_assert(sizeof(IOAccelDisplayPipeVRRTimeStampInfo) == 40, "IOAccelDisplayPipeVRRTimeStampInfo size mismatch");
 
 struct vendevtCommandRec {
     uint32_t value;

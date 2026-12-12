@@ -224,10 +224,7 @@ static_assert(sizeof(AGDCStreamSetState_t) == 0x0c, "AGDCStreamSetState_t size m
 
 struct __attribute__((packed)) AGDCVrrCapability_t {
     uint32_t vrrCapFlags;
-    uint32_t fbIndex;
-    uint32_t minRefreshMilliHz;
-    uint32_t maxRefreshMilliHz;
-    uint8_t reserved[0x34];
+    uint8_t reserved[0x40];
 };
 static_assert(sizeof(AGDCVrrCapability_t) == 0x44, "AGDCVrrCapability_t size mismatch");
 

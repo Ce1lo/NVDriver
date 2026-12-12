@@ -48,6 +48,7 @@ private:
     void teardownGspRm();
     bool bringupNvkmsAndDisplay();
     void populateConnectorTopology();
+    void stopDisplayClients();
     void teardownNvkmsAndDisplay();
     void publishGpuRegistryProperties();
 

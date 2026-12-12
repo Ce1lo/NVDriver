@@ -424,12 +424,17 @@ void NV_API_CALL os_dbg_breakpoint(void) {}
 void NV_API_CALL os_dbg_set_level(NvU32 new_level) { gDbgLevel = new_level; }
 
 void NV_API_CALL os_dump_stack(void) {
+#ifdef DEBUG
+    if (!NVRMOpenRegistry::gDebugLogging) {
+        return;
+    }
     void *frames[16] {};
     const unsigned int count = OSBacktrace(frames, 16);
     NVRM_LOG("Backtrace (%u frames):", count);
     for (unsigned int i = 0; i < count; ++i) {
         IOLog("  [%u] %p\n", i, frames[i]);
     }
+#endif
 }
 
 void NV_API_CALL os_bug_check(NvU32 bugCode, const char *bugCodeStr) {
@@ -1372,7 +1377,12 @@ int NV_API_CALL nv_dev_vprintf(struct nv_state_t *nv, NV_LOG_LEVEL level, const 
 }
 }
 
-bool NVRMOpenRegistry::lookupKernelMappingPhys(const void *virtualAddr, uint64_t *outPhysAddr, uint64_t *outLength) {
+bool NVRMOpenRegistry::displayWriteCombineAllowed() { return !rm_disable_iomap_wc(); }
+
+bool NVRMOpenRegistry::lookupKernelMappingPhys(const void *virtualAddr,
+                                               uint64_t *outPhysAddr,
+                                               uint64_t *outLength,
+                                               bool requireWC) {
     if (virtualAddr == nullptr || outPhysAddr == nullptr) {
         return false;
     }
@@ -1384,6 +1394,9 @@ bool NVRMOpenRegistry::lookupKernelMappingPhys(const void *virtualAddr, uint64_t
     IOLockLock(mapLock);
     for (NVRMKernelMapping *cur = gKernelMapHead; cur != nullptr; cur = cur->next) {
         if (cur->virtualAddr == virtualAddr) {
+            if (requireWC && (cur->memMap->getMapOptions() & kIOMapCacheMask) != kIOMapWriteCombineCache) {
+                break;
+            }
             *outPhysAddr = cur->physAddr;
             if (outLength != nullptr) {
                 *outLength = cur->length;
