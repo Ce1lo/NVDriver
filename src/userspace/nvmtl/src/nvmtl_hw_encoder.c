@@ -2169,6 +2169,17 @@ bool nvmtl_emit_root_cbuf_graphics(const NVMTLDeviceInfo *dev,
     return true;
 }
 
+uint32_t nvmtl_cbuf_binding_size(const NVMTLDeviceInfo *dev, uint64_t gpu_va, uint32_t size) {
+    const uint32_t alignment = dev && dev->cls_eng3d >= NVMTL_CLS_TURING_3D ? 64u : 256u;
+    if (!gpu_va || (gpu_va & (alignment - 1u)) != 0u) {
+        return 0u;
+    }
+    if (size >= NV_HW_CBUF_MAX_BYTES) {
+        return NV_HW_CBUF_MAX_BYTES;
+    }
+    return (size + alignment - 1u) & ~(alignment - 1u);
+}
+
 bool nvmtl_emit_bind_cbuf_graphics(const NVMTLDeviceInfo *dev,
                                    NVMTLPushBuf *pb,
                                    uint32_t cbuf_index,
@@ -2176,13 +2187,10 @@ bool nvmtl_emit_bind_cbuf_graphics(const NVMTLDeviceInfo *dev,
                                    uint32_t cbuf_size,
                                    uint32_t stage_mask,
                                    bool invalidate_const) {
-    (void)dev;
-    if (!pb || cbuf_gpu_va == 0u || stage_mask == 0u || cbuf_index > 7u || cbuf_size == 0u) {
+    const uint32_t binding_size = nvmtl_cbuf_binding_size(dev, cbuf_gpu_va, cbuf_size);
+    if (!pb || !binding_size || stage_mask == 0u || cbuf_index > 7u) {
         return false;
     }
-
-    const uint32_t aligned_sz = (cbuf_size + 255u) & ~255u;
-    const uint32_t clamped_sz = (aligned_sz > NV_HW_CBUF_MAX_BYTES) ? NV_HW_CBUF_MAX_BYTES : aligned_sz;
 
     struct nv_push p;
     if (!push_begin(pb, 16u, &p)) {
@@ -2190,7 +2198,7 @@ bool nvmtl_emit_bind_cbuf_graphics(const NVMTLDeviceInfo *dev,
     }
 
     P_MTHD(&p, NV9097, SET_CONSTANT_BUFFER_SELECTOR_A);
-    P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_A(&p, clamped_sz);
+    P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_A(&p, binding_size);
     P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_B(&p, (uint32_t)(cbuf_gpu_va >> 32));
     P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_C(&p, (uint32_t)(cbuf_gpu_va & 0xffffffffu));
 

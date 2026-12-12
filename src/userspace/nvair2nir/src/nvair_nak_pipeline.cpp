@@ -1075,7 +1075,7 @@ static NVAirStatus compute_archive_key(NVAirCompiler *compiler,
                                        bool is_metallib,
                                        const NVAirCompileOptions *options,
                                        uint8_t out_key[32],
-                                       bool legacy_archive) {
+                                       uint32_t archive_version) {
     if (!compiler || !payload || payload_size < 4 || !out_key) {
         return NVAIR_ERR_INVALID_ARG;
     }
@@ -1107,19 +1107,22 @@ static NVAirStatus compute_archive_key(NVAirCompiler *compiler,
         bc = target->bitcode_ptr;
         bc_size = target->bitcode_size;
     }
-    if (legacy_archive) {
-        if (options && options->num_linked_functions) {
+    if (archive_version) {
+        if (options && (options->num_linked_functions || options->nonuniform_dispatch)) {
             return NVAIR_ERR_INVALID_ARG;
         }
         nvair::AirModule module;
         std::string error;
         if (nvair::parse_llvm_bitcode(bc, bc_size, module, error) != NVAIR_OK ||
-            nvair::uses_air_texture_operations(module)) {
+            (archive_version == 1u && nvair::uses_air_texture_operations(module)) ||
+            std::any_of(module.metadata.begin(), module.metadata.end(), [](const auto &md) {
+                return md.str == "air.dispatch_threads_per_threadgroup";
+            })) {
             return NVAIR_ERR_INVALID_ARG;
         }
     }
     nvair::compute_compile_cache_key(
-        compiler->dev.sm, compiler->dev.chipset, bc, bc_size, options, out_key, legacy_archive);
+        compiler->dev.sm, compiler->dev.chipset, bc, bc_size, options, out_key, archive_version);
     return NVAIR_OK;
 }
 
@@ -1129,7 +1132,7 @@ NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
                                     bool is_metallib,
                                     const NVAirCompileOptions *options,
                                     uint8_t out_key[32]) {
-    return compute_archive_key(compiler, payload, payload_size, is_metallib, options, out_key, false);
+    return compute_archive_key(compiler, payload, payload_size, is_metallib, options, out_key, 0u);
 }
 
 NVAirStatus nvair_compute_compatible_archive_key(NVAirCompiler *compiler,
@@ -1138,7 +1141,16 @@ NVAirStatus nvair_compute_compatible_archive_key(NVAirCompiler *compiler,
                                                  bool is_metallib,
                                                  const NVAirCompileOptions *options,
                                                  uint8_t out_key[32]) {
-    return compute_archive_key(compiler, payload, payload_size, is_metallib, options, out_key, true);
+    return compute_archive_key(compiler, payload, payload_size, is_metallib, options, out_key, 1u);
+}
+
+NVAirStatus nvair_compute_v2_archive_key(NVAirCompiler *compiler,
+                                         const void *payload,
+                                         size_t payload_size,
+                                         bool is_metallib,
+                                         const NVAirCompileOptions *options,
+                                         uint8_t out_key[32]) {
+    return compute_archive_key(compiler, payload, payload_size, is_metallib, options, out_key, 2u);
 }
 
 NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,

@@ -314,8 +314,14 @@ typedef struct NVMTLRootCbuf {
     uint32_t grid_threads[4];
     uint32_t grid_groups[4];
     uint32_t tg_threads[4];
-    uint32_t base_draw[4];
-    uint32_t sample_locs[4];
+    union {
+        uint32_t base_draw[4];
+        uint32_t group_origin[4];
+    };
+    union {
+        uint32_t sample_locs[4];
+        uint32_t dispatch_tg[4];
+    };
     uint32_t sample_masks[4];
     uint64_t printf_buf;
     uint64_t rodata_va;
@@ -722,6 +728,8 @@ bool nvmtl_emit_bind_root_cbuf_graphics(const NVMTLDeviceInfo *dev,
                                         NVMTLPushBuf *pb,
                                         uint64_t cbuf_gpu_va,
                                         uint32_t stage_mask);
+
+uint32_t nvmtl_cbuf_binding_size(const NVMTLDeviceInfo *dev, uint64_t gpu_va, uint32_t size);
 
 bool nvmtl_emit_bind_cbuf_graphics(const NVMTLDeviceInfo *dev,
                                    NVMTLPushBuf *pb,

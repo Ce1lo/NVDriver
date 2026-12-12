@@ -303,6 +303,8 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             desc.semantic = ArgSemantic::ThreadgroupsPerGrid;
         } else if (tag == "air.threads_per_threadgroup") {
             desc.semantic = ArgSemantic::ThreadsPerThreadgroup;
+        } else if (tag == "air.dispatch_threads_per_threadgroup") {
+            desc.semantic = ArgSemantic::DispatchThreadsPerThreadgroup;
         } else if (tag == "air.threads_per_simdgroup") {
             desc.semantic = ArgSemantic::ThreadsPerSimdgroup;
         } else if (tag == "air.simdgroups_per_threadgroup") {

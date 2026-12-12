@@ -47,6 +47,9 @@ extern "C" {
 #define NV_ROOT_CBUF_BASE_DRAW_OFFSET 0x470u
 #define NV_ROOT_CBUF_SAMPLE_LOCS_OFFSET 0x480u
 #define NV_ROOT_CBUF_SAMPLE_MASKS_OFFSET 0x490u
+// Direct compute and graphics share the same root size and never consume each other's stage data.
+#define NV_ROOT_CBUF_GROUP_ORIGIN_OFFSET NV_ROOT_CBUF_BASE_DRAW_OFFSET
+#define NV_ROOT_CBUF_DISPATCH_TG_OFFSET NV_ROOT_CBUF_SAMPLE_LOCS_OFFSET
 #define NV_ROOT_CBUF_PRINTF_BUF_OFFSET 0x4A0u
 #define NV_ROOT_CBUF_RODATA_VA_OFFSET 0x4A8u
 #define NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET 0x4C0u
@@ -251,6 +254,7 @@ typedef struct NVAirCompileOptions {
     bool dump_asm;
     bool dump_nir;
     bool skip_cache;
+    bool nonuniform_dispatch;
     const char *cache_dir;
 } NVAirCompileOptions;
 
@@ -500,6 +504,12 @@ NVAIR_API NVAirStatus nvair_compute_compatible_archive_key(NVAirCompiler *compil
                                                            bool is_metallib,
                                                            const NVAirCompileOptions *options,
                                                            uint8_t out_key[32]);
+NVAIR_API NVAirStatus nvair_compute_v2_archive_key(NVAirCompiler *compiler,
+                                                   const void *payload,
+                                                   size_t payload_size,
+                                                   bool is_metallib,
+                                                   const NVAirCompileOptions *options,
+                                                   uint8_t out_key[32]);
 
 NVAIR_API NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
                                              const uint8_t key[32],

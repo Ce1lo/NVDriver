@@ -362,10 +362,10 @@ void compute_compile_cache_key(uint8_t sm,
                                size_t bitcode_size,
                                const NVAirCompileOptions *opts,
                                uint8_t out_key[32],
-                               bool legacy_archive) {
+                               uint32_t archive_version) {
     Sha256Ctx ctx;
     sha256_init(ctx);
-    const uint32_t revision = legacy_archive ? kCacheFormatVersion : 40u;
+    const uint32_t revision = archive_version == 1u ? kCacheFormatVersion : (archive_version == 2u ? 40u : 41u);
     sha256_update(ctx, &revision, sizeof(revision));
     sha256_update(ctx, &sm, sizeof(sm));
     sha256_update(ctx, &chipset, sizeof(chipset));
@@ -383,7 +383,8 @@ void compute_compile_cache_key(uint8_t sm,
                               (opts->dump_asm ? 4u : 0u) |
                               (opts->disable_tensor_cores ? 8u : 0u) |
                               (opts->disable_hw_cbufs ? 16u : 0u) |
-                              (opts->disable_smem_scratch ? 32u : 0u);
+                              (opts->disable_smem_scratch ? 32u : 0u) |
+                              (opts->nonuniform_dispatch ? 64u : 0u);
         sha256_update(ctx, &flags, sizeof(flags));
         auto hash_fconsts = [&](const NVAirFunctionConstant *fcs, uint32_t count) {
             if (!fcs || count == 0u) {

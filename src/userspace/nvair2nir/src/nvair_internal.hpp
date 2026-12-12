@@ -296,6 +296,7 @@ enum class ArgSemantic : uint8_t {
     ThreadsPerGrid,
     ThreadgroupsPerGrid,
     ThreadsPerThreadgroup,
+    DispatchThreadsPerThreadgroup,
     ThreadsPerSimdgroup,
     SimdgroupsPerThreadgroup,
     FrontFacing,
@@ -467,7 +468,7 @@ void compute_compile_cache_key(uint8_t sm,
                                size_t bitcode_size,
                                const NVAirCompileOptions *opts,
                                uint8_t out_key[32],
-                               bool legacy_archive = false);
+                               uint32_t archive_version = 0);
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec);
 

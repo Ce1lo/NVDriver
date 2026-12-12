@@ -799,6 +799,47 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
     }
 }
 
+struct NVMTLCbufBinding {
+    uint64_t va;
+    uint32_t size;
+};
+
+template <typename Allocate>
+static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
+                                      NVMTLPushBuf *pb,
+                                      const NVMTLRootCbuf &root,
+                                      uint32_t slot,
+                                      uint32_t required,
+                                      Allocate allocate,
+                                      bool &didCopy) {
+    const uint64_t va = slot < NV_ROOT_CBUF_MAX_BUFFERS ? root.buffers[slot] : 0ull;
+    const uint32_t len = slot < NV_ROOT_CBUF_MAX_BUFFERS ? root.buffer_sizes[slot] : 0u;
+    if (va && len) {
+        const uint32_t directSize = nvmtl_cbuf_binding_size(dev.hwInfo, va, len);
+        if (directSize && len >= required) {
+            return {va, directSize};
+        }
+
+        // Reflection bounds every promoted load, including the last dynamically indexed element.
+        const uint32_t span = required ? required : len;
+        const uint32_t bounded = span > NV_HW_CBUF_MAX_BYTES ? NV_HW_CBUF_MAX_BYTES : span;
+        const uint32_t copyBytes = len < bounded ? len : bounded;
+        const uint32_t allocBytes = (bounded + 255u) & ~255u;
+        NVMTLGpuSlabAlloc tmp = allocate(allocBytes);
+        if (tmp.valid && tmp.gpuVa && pb && (tmp.cpuPtr || allocBytes == copyBytes)) {
+            if (allocBytes > copyBytes) {
+                memset(static_cast<uint8_t *>(tmp.cpuPtr) + copyBytes, 0, allocBytes - copyBytes);
+            }
+            if (nvmtl_emit_copy_buffer(dev.hwInfo, pb, va, tmp.gpuVa, copyBytes)) {
+                didCopy = true;
+                return {tmp.gpuVa, allocBytes};
+            }
+        }
+    }
+    const uint32_t size = required >= 4096u ? 4096u : (required + 255u) & ~255u;
+    return {dev.zeroPageGpuVa, size ? size : 256u};
+}
+
 @implementation NVMTLRenderCommandEncoder {
     NVMTLCommandBuffer *_cmdBuf;
     NVMTLDevice *_nvDevice;
@@ -1366,66 +1407,19 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
         return;
     }
     const uint32_t n = hwCbufs->num_cbufs > NV_MAX_HW_CBUFS ? NV_MAX_HW_CBUFS : hwCbufs->num_cbufs;
-    uint64_t bindVas[NV_MAX_HW_CBUFS] {};
-    uint32_t bindSizes[NV_MAX_HW_CBUFS] {};
+    NVMTLCbufBinding bindings[NV_MAX_HW_CBUFS] {};
     bool didCopy = false;
-
+    auto allocate = [&](uint32_t bytes) { return [self allocTempBytes:bytes align:256u]; };
     for (uint32_t k = 0u; k < n; ++k) {
-        const uint32_t slot = hwCbufs->slots[k];
-        const uint32_t req = hwCbufs->max_bytes[k];
-        const uint64_t va = (slot < NV_ROOT_CBUF_MAX_BUFFERS) ? rootCbuf->buffers[slot] : 0ull;
-        const uint32_t len = (slot < NV_ROOT_CBUF_MAX_BUFFERS) ? rootCbuf->buffer_sizes[slot] : 0u;
-        if (va == 0ull || (va == _nvDevice.zeroPageGpuVa && len == 0u)) {
-            uint32_t sz = ((req > 256u ? req : 256u) + 255u) & ~255u;
-            if (sz > 4096u)
-                sz = 4096u;
-            bindVas[k] = _nvDevice.zeroPageGpuVa;
-            bindSizes[k] = sz;
-        } else if ((va & 255ull) == 0ull && (len == 0u || len >= req)) {
-            uint32_t eff = (len > 0u) ? len : req;
-            uint32_t sz = (eff + 255u) & ~255u;
-            if (sz == 0u)
-                sz = 256u;
-            if (sz > NV_HW_CBUF_MAX_BYTES)
-                sz = NV_HW_CBUF_MAX_BYTES;
-            bindVas[k] = va;
-            bindSizes[k] = sz;
-        } else {
-            // Never copy past the bound buffer length; zero-pad any tail required by the shader.
-            uint32_t copyBytes = (len > 0u) ? len : req;
-            if (copyBytes == 0u)
-                copyBytes = 256u;
-            if (copyBytes > NV_HW_CBUF_MAX_BYTES)
-                copyBytes = NV_HW_CBUF_MAX_BYTES;
-            uint32_t needBytes = (req > copyBytes) ? req : copyBytes;
-            if (needBytes > NV_HW_CBUF_MAX_BYTES)
-                needBytes = NV_HW_CBUF_MAX_BYTES;
-            uint32_t allocBytes = (needBytes + 255u) & ~255u;
-            if (allocBytes == 0u)
-                allocBytes = 256u;
-            NVMTLGpuSlabAlloc tmp = [self allocTempBytes:allocBytes align:256u];
-            if (tmp.valid && tmp.gpuVa != 0ull) {
-                if (tmp.cpuPtr && allocBytes > copyBytes) {
-                    memset(static_cast<uint8_t *>(tmp.cpuPtr) + copyBytes, 0, allocBytes - copyBytes);
-                }
-                nvmtl_emit_copy_buffer(_nvDevice.hwInfo, pb, va, tmp.gpuVa, copyBytes);
-                bindVas[k] = tmp.gpuVa;
-                bindSizes[k] = allocBytes;
-                didCopy = true;
-            } else {
-                uint32_t fbSz = ((req > 256u ? req : 256u) + 255u) & ~255u;
-                if (fbSz > 4096u)
-                    fbSz = 4096u;
-                bindVas[k] = _nvDevice.zeroPageGpuVa;
-                bindSizes[k] = fbSz;
-            }
-        }
+        bindings[k] =
+            resolveHwCbuf(_nvDevice, pb, *rootCbuf, hwCbufs->slots[k], hwCbufs->max_bytes[k], allocate, didCopy);
     }
     if (didCopy) {
         nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
     }
     for (uint32_t k = 0u; k < n; ++k) {
-        nvmtl_emit_bind_cbuf_graphics(_nvDevice.hwInfo, pb, 1u + k, bindVas[k], bindSizes[k], stageMask, (k + 1u == n));
+        nvmtl_emit_bind_cbuf_graphics(
+            _nvDevice.hwInfo, pb, 1u + k, bindings[k].va, bindings[k].size, stageMask, (k + 1u == n));
     }
 }
 
@@ -3724,6 +3718,39 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
 
 @end
 
+struct NVMTLDispatchBox {
+    uint32_t origin[3];
+    uint32_t groups[3];
+    uint16_t threads[3];
+};
+
+// Each axis contributes either one run or a run of full groups and one short group.
+static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t grid[3]) {
+    unsigned count = 1;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        const uint32_t width = boxes[0].threads[axis];
+        const uint32_t tail = grid[axis] % width;
+        if (!tail) {
+            continue;
+        }
+        const uint32_t full = grid[axis] / width;
+        for (unsigned i = 0; i < count; ++i) {
+            NVMTLDispatchBox &edge = boxes[full ? count + i : i];
+            if (full) {
+                edge = boxes[i];
+                boxes[i].groups[axis] = full;
+            }
+            edge.origin[axis] = full;
+            edge.groups[axis] = 1;
+            edge.threads[axis] = static_cast<uint16_t>(tail);
+        }
+        if (full) {
+            count *= 2;
+        }
+    }
+    return count;
+}
+
 @implementation NVMTLComputeCommandEncoder {
     NVMTLCommandBuffer *_cmdBuf;
     NVMTLDevice *_nvDevice;
@@ -3910,60 +3937,15 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
     }
     const uint32_t n = res->reflection.num_hw_cbufs > NV_MAX_HW_CBUFS ? NV_MAX_HW_CBUFS : res->reflection.num_hw_cbufs;
     bool didCopy = false;
+    auto allocate = [&](uint32_t bytes) { return [_cmdBuf allocTransientBytes:bytes align:256u]; };
     for (uint32_t k = 0u; k < n && qd->num_cbufs < 8u; ++k) {
         const uint32_t slot = res->reflection.hw_cbuf_slots[k];
         const uint32_t req = res->reflection.hw_cbuf_max_bytes[k];
-        const uint64_t va = (slot < NV_ROOT_CBUF_MAX_BUFFERS) ? _cbuf.buffers[slot] : 0ull;
-        const uint32_t len = (slot < NV_ROOT_CBUF_MAX_BUFFERS) ? _cbuf.buffer_sizes[slot] : 0u;
-        uint64_t cbVa = 0ull;
-        uint32_t cbSz = 256u;
-        if (va == 0ull || (va == _nvDevice.zeroPageGpuVa && len == 0u)) {
-            cbVa = _nvDevice.zeroPageGpuVa;
-            cbSz = ((req > 256u ? req : 256u) + 255u) & ~255u;
-            if (cbSz > 4096u)
-                cbSz = 4096u;
-        } else if ((va & 255ull) == 0ull && (len == 0u || len >= req)) {
-            uint32_t eff = (len > 0u) ? len : req;
-            cbVa = va;
-            cbSz = (eff + 255u) & ~255u;
-            if (cbSz == 0u)
-                cbSz = 256u;
-            if (cbSz > NV_HW_CBUF_MAX_BYTES)
-                cbSz = NV_HW_CBUF_MAX_BYTES;
-        } else {
-            // Never copy past the bound buffer length; zero-pad any tail required by the shader.
-            uint32_t copyBytes = (len > 0u) ? len : req;
-            if (copyBytes == 0u)
-                copyBytes = 256u;
-            if (copyBytes > NV_HW_CBUF_MAX_BYTES)
-                copyBytes = NV_HW_CBUF_MAX_BYTES;
-            uint32_t needBytes = (req > copyBytes) ? req : copyBytes;
-            if (needBytes > NV_HW_CBUF_MAX_BYTES)
-                needBytes = NV_HW_CBUF_MAX_BYTES;
-            uint32_t allocBytes = (needBytes + 255u) & ~255u;
-            if (allocBytes == 0u)
-                allocBytes = 256u;
-            NVMTLGpuSlabAlloc tmp = [_cmdBuf allocTransientBytes:allocBytes align:256u];
-            if (tmp.valid && tmp.gpuVa != 0ull && pb) {
-                if (tmp.cpuPtr && allocBytes > copyBytes) {
-                    memset(static_cast<uint8_t *>(tmp.cpuPtr) + copyBytes, 0, allocBytes - copyBytes);
-                }
-                nvmtl_emit_copy_buffer(_nvDevice.hwInfo, pb, va, tmp.gpuVa, copyBytes);
-                cbVa = tmp.gpuVa;
-                cbSz = allocBytes;
-                didCopy = true;
-            } else {
-                uint32_t fbSz = ((req > 256u ? req : 256u) + 255u) & ~255u;
-                if (fbSz > 4096u)
-                    fbSz = 4096u;
-                cbVa = _nvDevice.zeroPageGpuVa;
-                cbSz = fbSz;
-            }
-        }
+        const NVMTLCbufBinding binding = resolveHwCbuf(_nvDevice, pb, _cbuf, slot, req, allocate, didCopy);
         const uint32_t dstIdx = qd->num_cbufs++;
         qd->cbufs[dstIdx].index = 1u + k;
-        qd->cbufs[dstIdx].size = cbSz;
-        qd->cbufs[dstIdx].addr = cbVa;
+        qd->cbufs[dstIdx].size = binding.size;
+        qd->cbufs[dstIdx].addr = binding.va;
     }
     if (didCopy && pb) {
         nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
@@ -4043,6 +4025,8 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
         threadsPerGroup.width == 0u ||
         threadsPerGroup.height == 0u ||
         threadsPerGroup.depth == 0u ||
+        threadsPerGroup.width > 1024u ||
+        threadsPerGroup.height > 1024u ||
         threadsPerGroup.depth > 64u) {
         return;
     }
@@ -4051,10 +4035,18 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
     if (totalTgThreads == 0u || totalTgThreads > 1024u) {
         return;
     }
+    const bool nonuniform = groups.width * threadsPerGroup.width != gridThreads.width ||
+                            groups.height * threadsPerGroup.height != gridThreads.height ||
+                            groups.depth * threadsPerGroup.depth != gridThreads.depth;
+    if (nonuniform && _pipeline.airResult && _pipeline.airResult->reflection.has_fixed_workgroup_size) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
     NVMTLShaderCodeSlice slice {};
     NVMTLBuffer *shBuf = nil;
     const NVMTLComputeBindingSummary *summary = nullptr;
     const NVAirShaderResult *res = [_pipeline airResultForThreadsPerGroup:totalTgThreads
+                                                               nonuniform:nonuniform
                                                              outCodeSlice:&slice
                                                           outShaderBuffer:&shBuf
                                                         outBindingSummary:&summary];
@@ -4178,10 +4170,22 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
     _cbuf.tg_threads[2] = static_cast<uint32_t>(threadsPerGroup.depth);
     _cbuf.tg_threads[3] = 0u;
 
-    NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-    if (!cbSlab.valid || !cbSlab.cpuPtr) {
+    NVMTLDispatchBox boxes[8];
+    boxes[0] = NVMTLDispatchBox {{},
+                                 {_cbuf.grid_groups[0], _cbuf.grid_groups[1], _cbuf.grid_groups[2]},
+                                 {static_cast<uint16_t>(threadsPerGroup.width),
+                                  static_cast<uint16_t>(threadsPerGroup.height),
+                                  static_cast<uint16_t>(threadsPerGroup.depth)}};
+    const unsigned count = nonuniform ? splitDispatchGrid(boxes, _cbuf.grid_threads) : 1u;
+    const uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
+    const uint32_t stride = (qmdBytes + 255u) & ~255u;
+    NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE * count align:256u];
+    NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:stride * (count - 1u) + qmdBytes align:256u];
+    if (!cbSlab.valid || !cbSlab.cpuPtr || !cbSlab.gpuVa || !qmdSlab.valid || !qmdSlab.cpuPtr || !qmdSlab.gpuVa) {
+        [_cmdBuf markComputePipelineError];
         return;
     }
+
     memcpy(cbSlab.cpuPtr, &_cbuf, sizeof(_cbuf));
     if (__builtin_expect(hasWritableMsaaTex, 0)) {
         auto *dstCb = static_cast<NVMTLRootCbuf *>(cbSlab.cpuPtr);
@@ -4201,12 +4205,6 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
                 }
             }
         }
-    }
-
-    const uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
-    NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:256u];
-    if (!qmdSlab.valid || !qmdSlab.cpuPtr) {
-        return;
     }
 
     NVMTLVaRange curHwCbufs[NV_MAX_HW_CBUFS];
@@ -4236,7 +4234,12 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
 
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
     [_cmdBuf ensureSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
-    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:(res->reflection.num_hw_cbufs > 0u) ? 160u : 32u];
+    NVMTLPushBuf *pb =
+        [_cmdBuf ensurePushSpaceDwords:((res->reflection.num_hw_cbufs > 0u) ? 160u : 32u) + 12u * (count - 1u)];
+    if (!pb) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
     const bool hwCbufDirty =
         (nCurHwCbufs > 0u) && (hz->dirtyConstUnknown || hz->dirtyConstBufRanges.overlapsSpan(curHwCbufs, nCurHwCbufs));
     if (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) {
@@ -4291,22 +4294,39 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
     NVAirQmdDesc qd {};
     qd.program_addr = slice.gpuVa;
     qd.smem_size = smemCursor;
-    qd.grid_size[0] = static_cast<uint32_t>(groups.width);
-    qd.grid_size[1] = static_cast<uint32_t>(groups.height);
-    qd.grid_size[2] = static_cast<uint32_t>(groups.depth);
-    qd.local_size[0] = static_cast<uint16_t>(threadsPerGroup.width ? threadsPerGroup.width : 1u);
-    qd.local_size[1] = static_cast<uint16_t>(threadsPerGroup.height ? threadsPerGroup.height : 1u);
-    qd.local_size[2] = static_cast<uint16_t>(threadsPerGroup.depth ? threadsPerGroup.depth : 1u);
     qd.num_cbufs = 1u;
     qd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
     qd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
-    qd.cbufs[0].addr = cbSlab.gpuVa;
     [self populateHwCbufsOnQmd:&qd forResult:res pushBuf:pb];
 
-    if (nvair_fill_qmd(_nvDevice.airCompiler, res, &qd, qmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
-        return;
+    // Prepare every immutable root and QMD before publishing any part of the logical dispatch.
+    for (unsigned i = 0; i < count; ++i) {
+        auto *dstCb = static_cast<NVMTLRootCbuf *>(cbSlab.cpuPtr) + i;
+        if (i != 0u) {
+            memcpy(dstCb, cbSlab.cpuPtr, sizeof(_cbuf));
+        }
+        if (nonuniform) {
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                dstCb->group_origin[axis] = boxes[i].origin[axis];
+                dstCb->dispatch_tg[axis] = _cbuf.tg_threads[axis];
+                dstCb->tg_threads[axis] = boxes[i].threads[axis];
+            }
+        }
+        memcpy(qd.grid_size, boxes[i].groups, sizeof(qd.grid_size));
+        memcpy(qd.local_size, boxes[i].threads, sizeof(qd.local_size));
+        qd.cbufs[0].addr = cbSlab.gpuVa + i * NV_ROOT_CBUF_TOTAL_SIZE;
+        auto *qmd = static_cast<uint8_t *>(qmdSlab.cpuPtr) + i * stride;
+        if (nvair_fill_qmd(_nvDevice.airCompiler, res, &qd, qmd, qmdBytes) != NVAIR_OK) {
+            [_cmdBuf markComputePipelineError];
+            return;
+        }
     }
-    nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, qmdSlab.gpuVa);
+    for (unsigned i = 0; i < count; ++i) {
+        if (!nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, qmdSlab.gpuVa + i * stride)) {
+            [_cmdBuf markComputePipelineError];
+            return;
+        }
+    }
     hz->hasDispatched = true;
 
     auto appendRangesBounded = [](NVMTLRangeSet &dst, const NVMTLVaRange *src, uint32_t n, bool &overflowFlag) {
@@ -4369,10 +4389,14 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
     if (threadsPerThreadgroup.width == 0u || threadsPerThreadgroup.height == 0u || threadsPerThreadgroup.depth == 0u) {
         return;
     }
-    MTLSize groups =
-        MTLSizeMake((threadsPerGrid.width + threadsPerThreadgroup.width - 1u) / threadsPerThreadgroup.width,
-                    (threadsPerGrid.height + threadsPerThreadgroup.height - 1u) / threadsPerThreadgroup.height,
-                    (threadsPerGrid.depth + threadsPerThreadgroup.depth - 1u) / threadsPerThreadgroup.depth);
+    if (threadsPerGrid.width > UINT32_MAX || threadsPerGrid.height > UINT32_MAX || threadsPerGrid.depth > UINT32_MAX) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
+    auto groupsFor = [](NSUInteger n, NSUInteger size) { return n ? (n - 1u) / size + 1u : 0u; };
+    const MTLSize groups = MTLSizeMake(groupsFor(threadsPerGrid.width, threadsPerThreadgroup.width),
+                                       groupsFor(threadsPerGrid.height, threadsPerThreadgroup.height),
+                                       groupsFor(threadsPerGrid.depth, threadsPerThreadgroup.depth));
     [self dispatchGridGroups:groups gridThreads:threadsPerGrid threadsPerGroup:threadsPerThreadgroup];
 }
 
@@ -4407,6 +4431,7 @@ static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
     NVMTLBuffer *targetShBuf = nil;
     const NVMTLComputeBindingSummary *summary = nullptr;
     const NVAirShaderResult *res = [_pipeline airResultForThreadsPerGroup:totalTgThreads
+                                                               nonuniform:NO
                                                              outCodeSlice:&targetSlice
                                                           outShaderBuffer:&targetShBuf
                                                         outBindingSummary:&summary];

@@ -893,6 +893,7 @@ struct NVMTLStageHwCbufs {
 
 - (const NVAirShaderResult *_Nullable)
     airResultForThreadsPerGroup:(NSUInteger)totalThreads
+                     nonuniform:(BOOL)nonuniform
                    outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
                 outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
               outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary;
@@ -908,6 +909,8 @@ struct NVMTLStageHwCbufs {
                                   error:(NSError *_Nullable *_Nullable)error;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                       precompiledResult:(NVAirShaderResult *)result
+                                archive:(NVMTLBinaryArchive *)archive
+                             maxThreads:(uint16_t)maxThreads
                                   label:(nullable NSString *)label
                                   error:(NSError *_Nullable *_Nullable)error;
 - (nullable id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function;
@@ -1096,7 +1099,7 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (NSArray<NSString *> *)archiveFunctionIds;
 - (NSString *)formattedDescription:(NSUInteger)indent;
 - (NVAirShaderResult *_Nullable)copyResultForKey:(const uint8_t[32])key;
-- (NVAirShaderResult *_Nullable)copyResultForName:(NSString *)name;
+- (NVAirShaderResult *_Nullable)copyResultForName:(NSString *)name maxThreads:(uint16_t *)maxThreads;
 @end
 
 @interface NVMTLPipelineLibrary : NSObject

@@ -188,6 +188,22 @@ void AirToNirConverter::populate_entry_args() {
     }
     analyze_hw_cbuf_args(by_arg);
 
+    const bool nonuniform = ep.stage == NVAIR_STAGE_COMPUTE && opts && opts->nonuniform_dispatch;
+    auto dispatchSize = [&]() {
+        if (!nonuniform) {
+            return nir_load_workgroup_size(&b);
+        }
+        return emit_ldc(&b, 3, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_DISPATCH_TG_OFFSET), 4);
+    };
+    auto groupPosition = [&]() {
+        nir_def *group = nir_load_workgroup_id(&b);
+        if (!nonuniform) {
+            return group;
+        }
+        nir_def *origin = emit_ldc(&b, 3, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_GROUP_ORIGIN_OFFSET), 4);
+        return nir_iadd(&b, group, origin);
+    };
+
     std::unordered_map<uint32_t, uint32_t> entry_aspaces;
     for (uint32_t i = 0; i < fn.arg_vals.size(); ++i) {
         const AirArgDesc *ad = by_arg.count(i) ? by_arg[i] : nullptr;
@@ -374,14 +390,20 @@ void AirToNirConverter::populate_entry_args() {
             ptr_addrspace[vid] = kAddrSpaceThreadgroup;
             break;
         }
-        case ArgSemantic::ThreadPosInGrid:
-            arg_def = coerce_bits(&b, resize_vec(&b, nir_load_global_invocation_id(&b, 32), comps), bits, false);
+        case ArgSemantic::ThreadPosInGrid: {
+            // A short edge group starts at the nominal stride but local indices use its physical size.
+            nir_def *position =
+                nonuniform
+                    ? nir_iadd(&b, nir_imul(&b, groupPosition(), dispatchSize()), nir_load_local_invocation_id(&b))
+                    : nir_load_global_invocation_id(&b, 32);
+            arg_def = coerce_bits(&b, resize_vec(&b, position, comps), bits, false);
             break;
+        }
         case ArgSemantic::ThreadPosInThreadgroup:
             arg_def = coerce_bits(&b, resize_vec(&b, nir_load_local_invocation_id(&b), comps), bits, false);
             break;
         case ArgSemantic::ThreadgroupPosInGrid:
-            arg_def = coerce_bits(&b, resize_vec(&b, nir_load_workgroup_id(&b), comps), bits, false);
+            arg_def = coerce_bits(&b, resize_vec(&b, groupPosition(), comps), bits, false);
             break;
         case ArgSemantic::ThreadIndexInThreadgroup:
             arg_def = coerce_bits(&b, nir_load_local_invocation_index(&b), bits, false);
@@ -418,6 +440,9 @@ void AirToNirConverter::populate_entry_args() {
             arg_def = coerce_bits(&b, resize_vec(&b, g, comps), bits, false);
             break;
         }
+        case ArgSemantic::DispatchThreadsPerThreadgroup:
+            arg_def = coerce_bits(&b, resize_vec(&b, dispatchSize(), comps), bits, false);
+            break;
         case ArgSemantic::ThreadsPerThreadgroup: {
             nir_def *g = nir_load_workgroup_size(&b);
             arg_def = coerce_bits(&b, resize_vec(&b, g, comps), bits, false);
