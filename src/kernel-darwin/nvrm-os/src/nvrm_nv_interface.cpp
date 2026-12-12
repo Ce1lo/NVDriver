@@ -504,9 +504,13 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv,
     void *kaddr = bmd->getBytesNoCopy();
     if (zeroed && kaddr != nullptr) {
         memset(kaddr, 0, static_cast<size_t>(totalBytes));
-        if (cache_type == NV_MEMORY_WRITECOMBINED) {
-            os_flush_cpu_write_combine_buffer();
+    }
+    if (kaddr != nullptr && (cache_type == NV_MEMORY_UNCACHED || cache_type == NV_MEMORY_WRITECOMBINED)) {
+        auto *p = static_cast<uint8_t *>(kaddr);
+        for (uint64_t off = 0; off < totalBytes; off += 64ULL) {
+            __asm__ __volatile__("clflush (%0)" : : "r"(p + off) : "memory");
         }
+        __asm__ __volatile__("mfence" ::: "memory");
     }
 
     const uint8_t addrBits = forceDma32 ? 32 : dmaAddressBitsFromMask(rawMask);
@@ -1356,7 +1360,11 @@ void NV_API_CALL nv_get_updated_emu_seg(NvU32 *start, NvU32 *end) {
     (void)end;
 }
 void NV_API_CALL nv_set_gpu_pg_mask(nv_state_t *nv) { (void)nv; }
-void NV_API_CALL nv_trigger_gpu_flr(nv_state_t *nv) { (void)nv; }
+void NV_API_CALL nv_trigger_gpu_flr(nv_state_t *nv) {
+    if (nv != nullptr && nv->handle != nullptr) {
+        os_pci_trigger_flr(nv->handle);
+    }
+}
 NV_STATUS NV_API_CALL nv_dma_import_sgt(nv_dma_device_t *d, struct sg_table *s, struct drm_gem_object *g) {
     (void)d;
     (void)g;

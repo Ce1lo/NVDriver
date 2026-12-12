@@ -20,6 +20,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -74,13 +75,15 @@ struct NVRMAllocHeader {
 static constexpr uint64_t kNVRMAllocMagic = 0x4E56524D414C4C4FULL;
 
 struct NVRMSemaphore {
-    IOLock *lock;
+    IOSimpleLock *lock;
     int32_t count;
+    int32_t waiters;
 };
 
 struct os_wait_queue {
-    IOLock *lock;
+    IOSimpleLock *lock;
     bool signaled;
+    int32_t waiters;
 };
 
 static constexpr uint32_t kWorkQueueCapacity = 256U;
@@ -492,6 +495,9 @@ NV_STATUS NV_API_CALL os_cond_acquire_mutex(void *pMutex) {
     if (pMutex == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
+    if (!nvrmCanSleep()) {
+        return NV_ERR_INVALID_REQUEST;
+    }
     return IOLockTryLock(static_cast<IOLock *>(pMutex)) ? NV_OK : NV_ERR_TIMEOUT_RETRY;
 }
 
@@ -506,12 +512,13 @@ void *NV_API_CALL os_alloc_semaphore(NvU32 initialValue) {
     if (sem == nullptr) {
         return nullptr;
     }
-    sem->lock = IOLockAlloc();
+    sem->lock = IOSimpleLockAlloc();
     if (sem->lock == nullptr) {
         IOFree(sem, sizeof(NVRMSemaphore));
         return nullptr;
     }
     sem->count = static_cast<int32_t>(initialValue);
+    sem->waiters = 0;
     return sem;
 }
 
@@ -521,7 +528,7 @@ void NV_API_CALL os_free_semaphore(void *pSema) {
         return;
     }
     if (sem->lock != nullptr) {
-        IOLockFree(sem->lock);
+        IOSimpleLockFree(sem->lock);
     }
     IOFree(sem, sizeof(NVRMSemaphore));
 }
@@ -531,13 +538,24 @@ NV_STATUS NV_API_CALL os_acquire_semaphore(void *pSema) {
     if (sem == nullptr || sem->lock == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
-    IOLockLock(sem->lock);
-    while (sem->count <= 0) {
-        IOLockSleep(sem->lock, &sem->count, THREAD_UNINT);
+    if (!nvrmCanSleep()) {
+        return NV_ERR_INVALID_REQUEST;
     }
-    sem->count--;
-    IOLockUnlock(sem->lock);
-    return NV_OK;
+    for (;;) {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(sem->lock);
+        if (sem->count > 0) {
+            sem->count--;
+            IOSimpleLockUnlockEnableInterrupt(sem->lock, state);
+            return NV_OK;
+        }
+        sem->waiters++;
+        assert_wait(&sem->count, THREAD_UNINT);
+        IOSimpleLockUnlockEnableInterrupt(sem->lock, state);
+        thread_block(THREAD_CONTINUE_NULL);
+        const IOInterruptState s2 = IOSimpleLockLockDisableInterrupt(sem->lock);
+        sem->waiters--;
+        IOSimpleLockUnlockEnableInterrupt(sem->lock, s2);
+    }
 }
 
 NV_STATUS NV_API_CALL os_cond_acquire_semaphore(void *pSema) {
@@ -545,13 +563,14 @@ NV_STATUS NV_API_CALL os_cond_acquire_semaphore(void *pSema) {
     if (sem == nullptr || sem->lock == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
+    // Called from primary hard ISR (GPU lock trylock); must not take a sleeping mutex.
     NV_STATUS st = NV_ERR_TIMEOUT_RETRY;
-    IOLockLock(sem->lock);
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(sem->lock);
     if (sem->count > 0) {
         sem->count--;
         st = NV_OK;
     }
-    IOLockUnlock(sem->lock);
+    IOSimpleLockUnlockEnableInterrupt(sem->lock, state);
     return st;
 }
 
@@ -560,10 +579,13 @@ NV_STATUS NV_API_CALL os_release_semaphore(void *pSema) {
     if (sem == nullptr || sem->lock == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
-    IOLockLock(sem->lock);
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(sem->lock);
     sem->count++;
-    IOLockWakeup(sem->lock, &sem->count, true);
-    IOLockUnlock(sem->lock);
+    const bool wake = (sem->waiters > 0);
+    IOSimpleLockUnlockEnableInterrupt(sem->lock, state);
+    if (wake) {
+        thread_wakeup_one(&sem->count);
+    }
     return NV_OK;
 }
 
@@ -628,13 +650,14 @@ NV_STATUS NV_API_CALL os_alloc_wait_queue(os_wait_queue **wq) {
         *wq = nullptr;
         return NV_ERR_NO_MEMORY;
     }
-    q->lock = IOLockAlloc();
+    q->lock = IOSimpleLockAlloc();
     if (q->lock == nullptr) {
         IOFree(q, sizeof(os_wait_queue));
         *wq = nullptr;
         return NV_ERR_NO_MEMORY;
     }
     q->signaled = false;
+    q->waiters = 0;
     *wq = q;
     return NV_OK;
 }
@@ -644,43 +667,63 @@ void NV_API_CALL os_free_wait_queue(os_wait_queue *wq) {
         return;
     }
     if (wq->lock != nullptr) {
-        IOLockFree(wq->lock);
+        IOSimpleLockFree(wq->lock);
     }
     IOFree(wq, sizeof(os_wait_queue));
 }
 
 void NV_API_CALL os_wait_uninterruptible(os_wait_queue *wq) {
-    if (wq == nullptr || wq->lock == nullptr) {
+    if (wq == nullptr || wq->lock == nullptr || !nvrmCanSleep()) {
         return;
     }
-    IOLockLock(wq->lock);
-    while (!wq->signaled) {
-        IOLockSleep(wq->lock, &wq->signaled, THREAD_UNINT);
+    for (;;) {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(wq->lock);
+        if (wq->signaled) {
+            wq->signaled = false;
+            IOSimpleLockUnlockEnableInterrupt(wq->lock, state);
+            return;
+        }
+        wq->waiters++;
+        assert_wait(&wq->signaled, THREAD_UNINT);
+        IOSimpleLockUnlockEnableInterrupt(wq->lock, state);
+        thread_block(THREAD_CONTINUE_NULL);
+        const IOInterruptState s2 = IOSimpleLockLockDisableInterrupt(wq->lock);
+        wq->waiters--;
+        IOSimpleLockUnlockEnableInterrupt(wq->lock, s2);
     }
-    wq->signaled = false;
-    IOLockUnlock(wq->lock);
 }
 
 void NV_API_CALL os_wait_interruptible(os_wait_queue *wq) {
-    if (wq == nullptr || wq->lock == nullptr) {
+    if (wq == nullptr || wq->lock == nullptr || !nvrmCanSleep()) {
         return;
     }
-    IOLockLock(wq->lock);
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(wq->lock);
     if (!wq->signaled) {
-        IOLockSleep(wq->lock, &wq->signaled, THREAD_ABORTSAFE);
+        wq->waiters++;
+        assert_wait(&wq->signaled, THREAD_ABORTSAFE);
+        IOSimpleLockUnlockEnableInterrupt(wq->lock, state);
+        thread_block(THREAD_CONTINUE_NULL);
+        const IOInterruptState s2 = IOSimpleLockLockDisableInterrupt(wq->lock);
+        wq->waiters--;
+        wq->signaled = false;
+        IOSimpleLockUnlockEnableInterrupt(wq->lock, s2);
+        return;
     }
     wq->signaled = false;
-    IOLockUnlock(wq->lock);
+    IOSimpleLockUnlockEnableInterrupt(wq->lock, state);
 }
 
 void NV_API_CALL os_wake_up(os_wait_queue *wq) {
     if (wq == nullptr || wq->lock == nullptr) {
         return;
     }
-    IOLockLock(wq->lock);
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(wq->lock);
     wq->signaled = true;
-    IOLockWakeup(wq->lock, &wq->signaled, false);
-    IOLockUnlock(wq->lock);
+    const bool wake = (wq->waiters > 0);
+    IOSimpleLockUnlockEnableInterrupt(wq->lock, state);
+    if (wake) {
+        thread_wakeup(&wq->signaled);
+    }
 }
 
 NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pData) {
@@ -813,7 +856,71 @@ NV_STATUS NV_API_CALL os_pci_write_dword(void *handle, NvU32 offset, NvU32 value
 
 NvBool NV_API_CALL os_pci_remove_supported(void) { return NV_FALSE; }
 void NV_API_CALL os_pci_remove(void *handle) { (void)handle; }
-void NV_API_CALL os_pci_trigger_flr(void *handle) { (void)handle; }
+
+void NV_API_CALL os_pci_trigger_flr(void *handle) {
+    auto *pci = static_cast<IOPCIDevice *>(handle);
+    if (pci == nullptr) {
+        return;
+    }
+
+    UInt8 pcieCap = 0;
+    if (pci->findPCICapability(kIOPCIPCIExpressCapability, &pcieCap) == 0 || pcieCap == 0) {
+        return;
+    }
+
+    // PCIe Device Capabilities (cap + 0x04) bit 28 advertises Function Level Reset support.
+    const UInt32 devCap = pci->configRead32(static_cast<UInt8>(pcieCap + 0x04U));
+    if ((devCap & (1U << 28)) == 0U) {
+        return;
+    }
+
+    if (pci->saveDeviceState() != kIOReturnSuccess) {
+        NVRM_LOG("os_pci_trigger_flr: saveDeviceState failed, skipping FLR");
+        return;
+    }
+
+    const bool canSleep = nvrmCanSleep();
+    pci->setBusMasterEnable(false);
+
+    // Wait up to 100 ms for PCIe Device Status (cap + 0x0A) Transactions Pending (bit 5) to clear.
+    for (uint32_t ms = 0; ms < 100U; ++ms) {
+        const UInt16 devSts = pci->configRead16(static_cast<UInt8>(pcieCap + 0x0AU));
+        if ((devSts & 0x0020U) == 0U) {
+            break;
+        }
+        if (canSleep) {
+            IOSleep(1);
+        } else {
+            IODelay(1000);
+        }
+    }
+
+    // Assert Initiate Function Level Reset (PCIe Device Control cap + 0x08 bit 15).
+    const UInt16 devCtl = pci->configRead16(static_cast<UInt8>(pcieCap + 0x08U));
+    pci->configWrite16(static_cast<UInt8>(pcieCap + 0x08U), static_cast<UInt16>(devCtl | 0x8000U));
+
+    if (canSleep) {
+        IOSleep(100);
+    } else {
+        IODelay(100000);
+    }
+
+    // Poll Vendor ID until Configuration Request Retry Status clears (up to 1000 ms).
+    for (uint32_t ms = 0; ms < 1000U; ++ms) {
+        const UInt16 vid = pci->configRead16(kIOPCIConfigVendorID);
+        if (vid != 0xFFFFU && vid != 0x0000U) {
+            break;
+        }
+        if (canSleep) {
+            IOSleep(1);
+        } else {
+            IODelay(1000);
+        }
+    }
+
+    (void)pci->restoreDeviceState();
+    NVRM_DBG("os_pci_trigger_flr: PCIe FLR completed");
+}
 
 NV_STATUS NV_API_CALL os_enable_pci_req_atomics(void *handle, enum os_pci_req_atomics_type type) {
     (void)handle;
@@ -986,8 +1093,27 @@ NV_STATUS NV_API_CALL os_registry_init(void) {
     }
     return NV_OK;
 }
-void NV_API_CALL os_disable_console_access(void) {}
-void NV_API_CALL os_enable_console_access(void) {}
+static volatile SInt32 gConsoleDisableDepth = 0;
+
+void NV_API_CALL os_disable_console_access(void) {
+    if (OSIncrementAtomic(&gConsoleDisableDepth) == 0) {
+        if (IOPlatformExpert *platform = IOService::getPlatform()) {
+            (void)platform->setConsoleInfo(nullptr, kPEDisableScreen);
+        }
+        os_flush_cpu_write_combine_buffer();
+        IODelay(100);
+    }
+}
+
+void NV_API_CALL os_enable_console_access(void) {
+    if (OSDecrementAtomic(&gConsoleDisableDepth) == 1) {
+        if (!NVRMOpenRegistry::isBootConsoleHandedOff()) {
+            if (IOPlatformExpert *platform = IOService::getPlatform()) {
+                (void)platform->setConsoleInfo(nullptr, kPEEnableScreen);
+            }
+        }
+    }
+}
 NvBool NV_API_CALL os_is_bif_reset_supported(void *handle) {
     (void)handle;
     return NV_FALSE;

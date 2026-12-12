@@ -29,7 +29,6 @@ extern "C" {
 }
 
 struct nvkms_ref_ptr {
-    IOLock *lock;
     void *ptr;
     int32_t refCount;
 };
@@ -129,6 +128,13 @@ static void nvkmsTimerTrampoline(thread_call_param_t p0, thread_call_param_t p1)
             (void)nvkms_dec_ref(refPtr);
         }
         IOLockUnlock(kmsLock);
+    } else {
+        const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(timer->stateLock);
+        struct nvkms_ref_ptr *refPtr = timer->refPtr;
+        IOSimpleLockUnlockEnableInterrupt(timer->stateLock, s0);
+        if (refPtr != nullptr) {
+            (void)nvkms_dec_ref(refPtr);
+        }
     }
 
     const IOInterruptState s1 = IOSimpleLockLockDisableInterrupt(timer->stateLock);
@@ -154,7 +160,7 @@ NvBool nvkms_output_rounding_fix(void) { return NV_TRUE; }
 NvBool nvkms_disable_hdmi_frl(void) { return NV_FALSE; }
 NvBool nvkms_disable_vrr_memclk_switch(void) { return NV_FALSE; }
 NvBool nvkms_hdmi_deepcolor(void) { return NV_TRUE; }
-NvU32 nvkms_max_output_color_bpc(void) { return 10; }
+NvU32 nvkms_max_output_color_bpc(void) { return 12; }
 NvBool nvkms_opportunistic_display_sync(void) { return NV_TRUE; }
 enum NvKmsDebugForceColorSpace nvkms_debug_force_color_space(void) { return NVKMS_DEBUG_FORCE_COLOR_SPACE_NONE; }
 NvBool nvkms_enable_overlay_layers(void) { return NV_TRUE; }
@@ -193,20 +199,319 @@ void nvkms_usleep(NvU64 usec) { os_delay_us(static_cast<NvU32>(usec)); }
 
 NvU64 nvkms_get_usec(void) { return os_get_monotonic_time_ns() / 1000ULL; }
 
-static volatile uintptr_t gKernelCopyinAddr = 0;
-static volatile size_t gKernelCopyinSize = 0;
+struct NVRMKernelCopyinSlot {
+    thread_t thread;
+    uintptr_t addr;
+    size_t size;
+};
+
+static constexpr uint32_t kNVRMMaxCopyinSlots = 8U;
+static IOSimpleLock *gCopyinLock = nullptr;
+static NVRMKernelCopyinSlot gCopyinSlots[kNVRMMaxCopyinSlots] {};
+
+struct NVKMSDeferredTimerItem {
+    nvkms_timer_proc_t *proc;
+    struct nvkms_ref_ptr *refPtr;
+    NvU32 dataU32;
+    NvU64 usec;
+};
+
+static constexpr uint32_t kNVKMSDeferredQueueCap = 512U;
+static IOSimpleLock *gDeferredLock = nullptr;
+static thread_call_t gDeferredCall = nullptr;
+static NVKMSDeferredTimerItem gDeferredRing[kNVKMSDeferredQueueCap] {};
+static uint32_t gDeferredHead = 0;
+static uint32_t gDeferredTail = 0;
+static uint32_t gDeferredCount = 0;
+static bool gDeferredDraining = false;
+static bool gDeferredClosing = false;
+
+static nvkms_timer_handle_t *allocNvkmsTimerCommon(
+    nvkms_timer_proc_t *proc, void *dataPtr, struct nvkms_ref_ptr *refPtr, NvU32 dataU32, NvU64 usec, bool selfFree);
+
+static void nvkmsDeferredTimerWorker(thread_call_param_t p0, thread_call_param_t p1) {
+    (void)p0;
+    (void)p1;
+    if (gDeferredLock == nullptr) {
+        return;
+    }
+
+    for (;;) {
+        NVKMSDeferredTimerItem item {};
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gDeferredLock);
+        if (gDeferredCount == 0U) {
+            gDeferredDraining = false;
+            IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+            return;
+        }
+        item = gDeferredRing[gDeferredHead];
+        gDeferredRing[gDeferredHead] = NVKMSDeferredTimerItem {};
+        gDeferredHead = (gDeferredHead + 1U) % kNVKMSDeferredQueueCap;
+        gDeferredCount--;
+        IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+
+        if (item.usec != 0ULL) {
+            nvkms_timer_handle_t *h =
+                allocNvkmsTimerCommon(item.proc, nullptr, item.refPtr, item.dataU32, item.usec, true);
+            if (h == nullptr && item.refPtr != nullptr) {
+                IOLock *kmsLock = NVRMOpenRegistry::getNvkmsLock();
+                if (kmsLock != nullptr) {
+                    IOLockLock(kmsLock);
+                    (void)nvkms_dec_ref(item.refPtr);
+                    IOLockUnlock(kmsLock);
+                } else {
+                    (void)nvkms_dec_ref(item.refPtr);
+                }
+            }
+            continue;
+        }
+
+        IOLock *kmsLock = NVRMOpenRegistry::getNvkmsLock();
+        if (kmsLock != nullptr) {
+            IOLockLock(kmsLock);
+            if (item.refPtr != nullptr) {
+                void *livePtr = nvkms_dec_ref(item.refPtr);
+                if (livePtr != nullptr && item.proc != nullptr) {
+                    item.proc(livePtr, item.dataU32);
+                }
+            } else if (item.proc != nullptr) {
+                item.proc(nullptr, item.dataU32);
+            }
+            IOLockUnlock(kmsLock);
+        } else if (item.refPtr != nullptr) {
+            (void)nvkms_dec_ref(item.refPtr);
+        }
+    }
+}
 }
 
 namespace NVRMOpenRegistry {
 
+void initKernelKapiCopyin() {
+    if (gCopyinLock == nullptr) {
+        gCopyinLock = IOSimpleLockAlloc();
+    }
+    memset(gCopyinSlots, 0, sizeof(gCopyinSlots));
+
+    if (gDeferredLock == nullptr) {
+        gDeferredLock = IOSimpleLockAlloc();
+    }
+    if (gDeferredCall == nullptr) {
+        gDeferredCall = thread_call_allocate(nvkmsDeferredTimerWorker, nullptr);
+    }
+    memset(gDeferredRing, 0, sizeof(gDeferredRing));
+    gDeferredHead = 0;
+    gDeferredTail = 0;
+    gDeferredCount = 0;
+    gDeferredDraining = false;
+    gDeferredClosing = false;
+}
+
+void shutdownKernelKapiCopyin() {
+    if (gDeferredLock != nullptr) {
+        const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(gDeferredLock);
+        gDeferredClosing = true;
+        IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s0);
+
+        uint32_t waitedMs = 0;
+        while (waitedMs < 5000U) {
+            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gDeferredLock);
+            const bool busy = (gDeferredCount > 0U || gDeferredDraining);
+            IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+            if (!busy) {
+                break;
+            }
+            IOSleep(1);
+            waitedMs++;
+        }
+    }
+    if (gDeferredCall != nullptr) {
+        thread_call_cancel(gDeferredCall);
+        thread_call_free(gDeferredCall);
+        gDeferredCall = nullptr;
+    }
+    if (gDeferredLock != nullptr) {
+        IOSimpleLockFree(gDeferredLock);
+        gDeferredLock = nullptr;
+    }
+    memset(gDeferredRing, 0, sizeof(gDeferredRing));
+    gDeferredHead = 0;
+    gDeferredTail = 0;
+    gDeferredCount = 0;
+    gDeferredDraining = false;
+    gDeferredClosing = false;
+
+    if (gCopyinLock != nullptr) {
+        IOSimpleLockFree(gCopyinLock);
+        gCopyinLock = nullptr;
+    }
+    memset(gCopyinSlots, 0, sizeof(gCopyinSlots));
+}
+
 void setKernelKapiCopyinRange(const void *ptr, size_t len) {
-    __atomic_store_n(&gKernelCopyinSize, len, __ATOMIC_RELAXED);
-    __atomic_store_n(&gKernelCopyinAddr, reinterpret_cast<uintptr_t>(ptr), __ATOMIC_RELEASE);
+    if (gCopyinLock == nullptr) {
+        return;
+    }
+    const thread_t self = current_thread();
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gCopyinLock);
+    int32_t emptyIdx = -1;
+    for (uint32_t i = 0; i < kNVRMMaxCopyinSlots; ++i) {
+        if (gCopyinSlots[i].thread == self) {
+            gCopyinSlots[i].addr = addr;
+            gCopyinSlots[i].size = len;
+            IOSimpleLockUnlockEnableInterrupt(gCopyinLock, s);
+            return;
+        }
+        if (emptyIdx < 0 && gCopyinSlots[i].thread == nullptr) {
+            emptyIdx = static_cast<int32_t>(i);
+        }
+    }
+    if (emptyIdx >= 0) {
+        gCopyinSlots[emptyIdx].thread = self;
+        gCopyinSlots[emptyIdx].addr = addr;
+        gCopyinSlots[emptyIdx].size = len;
+    }
+    IOSimpleLockUnlockEnableInterrupt(gCopyinLock, s);
 }
 
 void clearKernelKapiCopyinRange() {
-    __atomic_store_n(&gKernelCopyinAddr, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&gKernelCopyinSize, 0U, __ATOMIC_RELAXED);
+    if (gCopyinLock == nullptr) {
+        return;
+    }
+    const thread_t self = current_thread();
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gCopyinLock);
+    for (uint32_t i = 0; i < kNVRMMaxCopyinSlots; ++i) {
+        if (gCopyinSlots[i].thread == self) {
+            gCopyinSlots[i].thread = nullptr;
+            gCopyinSlots[i].addr = 0;
+            gCopyinSlots[i].size = 0;
+            break;
+        }
+    }
+    IOSimpleLockUnlockEnableInterrupt(gCopyinLock, s);
+}
+
+bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter) {
+    if (adapter == nullptr || !adapter->nvkmsKapiReady || adapter->nvkmsQueryOpen != nullptr) {
+        return false;
+    }
+    IOLock *kmsLock = getNvkmsLock();
+    if (kmsLock == nullptr) {
+        return false;
+    }
+    auto *popen = static_cast<nvkms_per_open *>(IOMallocZero(sizeof(nvkms_per_open)));
+    if (popen == nullptr) {
+        return false;
+    }
+    auto *allocParams =
+        static_cast<struct NvKmsAllocDeviceParams *>(IOMallocZero(sizeof(struct NvKmsAllocDeviceParams)));
+    if (allocParams == nullptr) {
+        IOFree(popen, sizeof(nvkms_per_open));
+        return false;
+    }
+
+    const char *verStr = adapter->nvkmsKapiTable.versionString;
+    if (verStr != nullptr) {
+        strlcpy(allocParams->request.versionString, verStr, sizeof(allocParams->request.versionString));
+    }
+    allocParams->request.deviceId.rmDeviceId = adapter->rmDeviceInstance;
+    allocParams->request.no3d = NV_TRUE;
+    allocParams->request.enableConsoleHotplugHandling = NV_FALSE;
+
+    bool ok = false;
+    IOLockLock(kmsLock);
+    popen->nvkmsData = nvKmsOpen(0, NVKMS_CLIENT_KERNEL_SPACE, popen);
+    if (popen->nvkmsData != nullptr) {
+        const NvBool ioctlOk = nvKmsIoctl(
+            popen->nvkmsData, NVKMS_IOCTL_ALLOC_DEVICE, reinterpret_cast<NvU64>(allocParams), sizeof(*allocParams));
+        if (ioctlOk &&
+            allocParams->reply.status == NVKMS_ALLOC_DEVICE_STATUS_SUCCESS &&
+            allocParams->reply.numDisps > 0) {
+            adapter->nvkmsQueryOpen = popen;
+            adapter->nvkmsQueryDevHandle = allocParams->reply.deviceHandle;
+            adapter->nvkmsQueryDispHandle = allocParams->reply.dispHandles[0];
+            ok = true;
+        } else {
+            nvKmsClose(popen->nvkmsData);
+            popen->nvkmsData = nullptr;
+        }
+    }
+    IOLockUnlock(kmsLock);
+
+    IOFree(allocParams, sizeof(struct NvKmsAllocDeviceParams));
+    if (!ok) {
+        IOFree(popen, sizeof(nvkms_per_open));
+    }
+    return ok;
+}
+
+void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter) {
+    if (adapter == nullptr || adapter->nvkmsQueryOpen == nullptr) {
+        return;
+    }
+    nvkms_per_open *popen = adapter->nvkmsQueryOpen;
+    const NvKmsDeviceHandle devHandle = adapter->nvkmsQueryDevHandle;
+    adapter->nvkmsQueryOpen = nullptr;
+    adapter->nvkmsQueryDevHandle = 0;
+    adapter->nvkmsQueryDispHandle = 0;
+
+    IOLock *kmsLock = getNvkmsLock();
+    if (kmsLock != nullptr) {
+        IOLockLock(kmsLock);
+        if (popen->nvkmsData != nullptr) {
+            if (devHandle != 0) {
+                struct NvKmsFreeDeviceParams freeParams {};
+                freeParams.request.deviceHandle = devHandle;
+                (void)nvKmsIoctl(popen->nvkmsData,
+                                 NVKMS_IOCTL_FREE_DEVICE,
+                                 reinterpret_cast<NvU64>(&freeParams),
+                                 sizeof(freeParams));
+            }
+            nvKmsClose(popen->nvkmsData);
+            popen->nvkmsData = nullptr;
+        }
+        IOLockUnlock(kmsLock);
+    }
+    IOFree(popen, sizeof(nvkms_per_open));
+}
+
+bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
+                            NvKmsKapiDisplay displayHandle,
+                            enum NvKmsDpyAttribute attribute,
+                            int64_t *outValue) {
+    if (adapter == nullptr ||
+        outValue == nullptr ||
+        displayHandle == 0 ||
+        adapter->nvkmsQueryOpen == nullptr ||
+        adapter->nvkmsQueryDevHandle == 0 ||
+        adapter->nvkmsQueryDispHandle == 0) {
+        return false;
+    }
+    IOLock *kmsLock = getNvkmsLock();
+    if (kmsLock == nullptr) {
+        return false;
+    }
+    struct NvKmsGetDpyAttributeParams params {};
+    params.request.deviceHandle = adapter->nvkmsQueryDevHandle;
+    params.request.dispHandle = adapter->nvkmsQueryDispHandle;
+    params.request.dpyId = nvNvU32ToDpyId(displayHandle);
+    params.request.attribute = attribute;
+
+    NvBool ok = NV_FALSE;
+    IOLockLock(kmsLock);
+    if (adapter->nvkmsQueryOpen != nullptr && adapter->nvkmsQueryOpen->nvkmsData != nullptr) {
+        ok = nvKmsIoctl(adapter->nvkmsQueryOpen->nvkmsData,
+                        NVKMS_IOCTL_GET_DPY_ATTRIBUTE,
+                        reinterpret_cast<NvU64>(&params),
+                        sizeof(params));
+    }
+    IOLockUnlock(kmsLock);
+    if (!ok) {
+        return false;
+    }
+    *outValue = static_cast<int64_t>(params.reply.value);
+    return true;
 }
 
 }
@@ -214,12 +519,23 @@ void clearKernelKapiCopyinRange() {
 extern "C" {
 
 int nvkms_copyin(void *kptr, NvU64 uaddr, size_t n) {
-    const uintptr_t activeAddr = __atomic_load_n(&gKernelCopyinAddr, __ATOMIC_ACQUIRE);
-    if (activeAddr != 0 &&
-        static_cast<uintptr_t>(uaddr) == activeAddr &&
-        n == __atomic_load_n(&gKernelCopyinSize, __ATOMIC_RELAXED)) {
-        memcpy(kptr, reinterpret_cast<const void *>(activeAddr), n);
-        return 0;
+    if (gCopyinLock != nullptr) {
+        const thread_t self = current_thread();
+        uintptr_t activeAddr = 0;
+        size_t activeSize = 0;
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gCopyinLock);
+        for (uint32_t i = 0; i < kNVRMMaxCopyinSlots; ++i) {
+            if (gCopyinSlots[i].thread == self) {
+                activeAddr = gCopyinSlots[i].addr;
+                activeSize = gCopyinSlots[i].size;
+                break;
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(gCopyinLock, s);
+        if (activeAddr != 0 && static_cast<uintptr_t>(uaddr) == activeAddr && n == activeSize) {
+            memcpy(kptr, reinterpret_cast<const void *>(activeAddr), n);
+            return 0;
+        }
     }
     return copyin(static_cast<user_addr_t>(uaddr), kptr, n);
 }
@@ -247,8 +563,16 @@ int nvkms_snprintf(char *str, size_t size, const char *format, ...) {
 int nvkms_vsnprintf(char *str, size_t size, const char *format, va_list ap) { return vsnprintf(str, size, format, ap); }
 
 void nvkms_log(const int level, const char *gpuPrefix, const char *msg) {
-    const char *tag = (level == NVKMS_LOG_LEVEL_ERROR) ? "ERR" : (level == NVKMS_LOG_LEVEL_WARN) ? "WARN" : "INFO";
-    IOLog("NVRMOpen [NVKMS %s]%s%s\n", tag, gpuPrefix != nullptr ? gpuPrefix : " ", msg != nullptr ? msg : "");
+    if (level == NVKMS_LOG_LEVEL_ERROR) {
+        IOLog("NVRMOpen [NVKMS ERR]%s%s\n", gpuPrefix != nullptr ? gpuPrefix : " ", msg != nullptr ? msg : "");
+        return;
+    }
+#ifdef DEBUG
+    if (NVRMOpenRegistry::gDebugLogging) {
+        const char *tag = (level == NVKMS_LOG_LEVEL_WARN) ? "WARN" : "INFO";
+        IOLog("NVRMOpen [NVKMS %s]%s%s\n", tag, gpuPrefix != nullptr ? gpuPrefix : " ", msg != nullptr ? msg : "");
+    }
+#endif
 }
 
 struct nvkms_ref_ptr *nvkms_alloc_ref_ptr(void *ptr) {
@@ -256,13 +580,8 @@ struct nvkms_ref_ptr *nvkms_alloc_ref_ptr(void *ptr) {
     if (rp == nullptr) {
         return nullptr;
     }
-    rp->lock = IOLockAlloc();
-    if (rp->lock == nullptr) {
-        IOFree(rp, sizeof(nvkms_ref_ptr));
-        return nullptr;
-    }
-    rp->ptr = ptr;
-    rp->refCount = 1;
+    __atomic_store_n(&rp->ptr, ptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&rp->refCount, 1, __ATOMIC_RELEASE);
     return rp;
 }
 
@@ -270,35 +589,24 @@ void nvkms_free_ref_ptr(struct nvkms_ref_ptr *ref_ptr) {
     if (ref_ptr == nullptr) {
         return;
     }
-    IOLockLock(ref_ptr->lock);
-    ref_ptr->ptr = nullptr;
-    const int32_t rem = --ref_ptr->refCount;
-    IOLockUnlock(ref_ptr->lock);
-    if (rem <= 0) {
-        IOLockFree(ref_ptr->lock);
-        IOFree(ref_ptr, sizeof(nvkms_ref_ptr));
-    }
+    __atomic_store_n(&ref_ptr->ptr, nullptr, __ATOMIC_RELEASE);
+    (void)nvkms_dec_ref(ref_ptr);
 }
 
 void nvkms_inc_ref(struct nvkms_ref_ptr *ref_ptr) {
     if (ref_ptr == nullptr) {
         return;
     }
-    IOLockLock(ref_ptr->lock);
-    ref_ptr->refCount++;
-    IOLockUnlock(ref_ptr->lock);
+    // Called from primary hard ISR (non-stall / VBlank / completion callbacks); must remain lock-free.
+    __atomic_fetch_add(&ref_ptr->refCount, 1, __ATOMIC_RELAXED);
 }
 
 void *nvkms_dec_ref(struct nvkms_ref_ptr *ref_ptr) {
     if (ref_ptr == nullptr) {
         return nullptr;
     }
-    IOLockLock(ref_ptr->lock);
-    void *ptr = ref_ptr->ptr;
-    const int32_t rem = --ref_ptr->refCount;
-    IOLockUnlock(ref_ptr->lock);
-    if (rem <= 0) {
-        IOLockFree(ref_ptr->lock);
+    void *ptr = __atomic_load_n(&ref_ptr->ptr, __ATOMIC_ACQUIRE);
+    if (__atomic_sub_fetch(&ref_ptr->refCount, 1, __ATOMIC_ACQ_REL) <= 0) {
         IOFree(ref_ptr, sizeof(nvkms_ref_ptr));
     }
     return ptr;
@@ -342,15 +650,49 @@ NvBool nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *proc,
                                       struct nvkms_ref_ptr *ref_ptr,
                                       NvU32 dataU32,
                                       NvU64 usec) {
+    // Invoked from primary hard ISR; enqueue into preallocated ring without heap or lock allocation.
+    if (proc == nullptr || gDeferredLock == nullptr || gDeferredCall == nullptr) {
+        return NV_FALSE;
+    }
+
+    bool needKick = false;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gDeferredLock);
+    if (gDeferredClosing) {
+        IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+        return NV_FALSE;
+    }
+    if (usec == 0ULL && gDeferredCount >= 64U) {
+        const uint32_t prevIdx = (gDeferredTail + kNVKMSDeferredQueueCap - 1U) % kNVKMSDeferredQueueCap;
+        const NVKMSDeferredTimerItem &prev = gDeferredRing[prevIdx];
+        if (prev.proc == proc && prev.refPtr == ref_ptr && prev.dataU32 == dataU32 && prev.usec == 0ULL) {
+            IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+            return NV_TRUE;
+        }
+    }
+    if (gDeferredCount >= kNVKMSDeferredQueueCap) {
+        IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+        return NV_FALSE;
+    }
     if (ref_ptr != nullptr) {
         nvkms_inc_ref(ref_ptr);
     }
-    nvkms_timer_handle_t *h = allocNvkmsTimerCommon(proc, nullptr, ref_ptr, dataU32, usec, true);
-    if (h == nullptr && ref_ptr != nullptr) {
-        nvkms_dec_ref(ref_ptr);
-        return NV_FALSE;
+    NVKMSDeferredTimerItem &slot = gDeferredRing[gDeferredTail];
+    slot.proc = proc;
+    slot.refPtr = ref_ptr;
+    slot.dataU32 = dataU32;
+    slot.usec = usec;
+    gDeferredTail = (gDeferredTail + 1U) % kNVKMSDeferredQueueCap;
+    gDeferredCount++;
+    if (!gDeferredDraining) {
+        gDeferredDraining = true;
+        needKick = true;
     }
-    return (h != nullptr) ? NV_TRUE : NV_FALSE;
+    IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+
+    if (needKick) {
+        thread_call_enter(gDeferredCall);
+    }
+    return NV_TRUE;
 }
 
 void nvkms_free_timer(nvkms_timer_handle_t *handle) {
@@ -411,15 +753,22 @@ NvBool nvkms_open_gpu(NvU32 gpuId, NvBool reset_aware) {
     if (adapter == nullptr) {
         return NV_FALSE;
     }
-    adapter->openRefCount++;
+    __atomic_fetch_add(&adapter->openRefCount, 1U, __ATOMIC_ACQ_REL);
     return NV_TRUE;
 }
 
 void nvkms_close_gpu(NvU32 gpuId, NvBool reset_aware) {
     (void)reset_aware;
     NVRMOpenAdapter *adapter = NVRMOpenRegistry::findByGpuId(gpuId);
-    if (adapter != nullptr && adapter->openRefCount > 0) {
-        adapter->openRefCount--;
+    if (adapter == nullptr) {
+        return;
+    }
+    uint32_t cur = __atomic_load_n(&adapter->openRefCount, __ATOMIC_ACQUIRE);
+    while (cur > 0U) {
+        if (__atomic_compare_exchange_n(
+                &adapter->openRefCount, &cur, cur - 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
     }
 }
 
@@ -472,26 +821,43 @@ void nvkms_close_from_kapi(struct nvkms_per_open *popen) {
     if (popen == nullptr) {
         return;
     }
-    if (popen->eventLock != nullptr && popen->eventCall != nullptr) {
+    if (popen->eventLock != nullptr) {
         const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(popen->eventLock);
         popen->closing = true;
         popen->eventPending = false;
         IOSimpleLockUnlockEnableInterrupt(popen->eventLock, s0);
+    }
 
-        if (thread_call_cancel(popen->eventCall)) {
-            const IOInterruptState s1 = IOSimpleLockLockDisableInterrupt(popen->eventLock);
-            popen->eventRunning = false;
-            IOSimpleLockUnlockEnableInterrupt(popen->eventLock, s1);
-        } else {
-            for (uint32_t waitedMs = 0; waitedMs < 5000U; ++waitedMs) {
+    // Close NVKMS before freeing eventLock/eventCall so no concurrent callback can touch popen.
+    IOLock *kmsLock = NVRMOpenRegistry::getNvkmsLock();
+    if (kmsLock != nullptr) {
+        IOLockLock(kmsLock);
+        if (popen->nvkmsData != nullptr) {
+            nvKmsClose(popen->nvkmsData);
+            popen->nvkmsData = nullptr;
+        }
+        IOLockUnlock(kmsLock);
+    }
+
+    if (popen->eventCall != nullptr) {
+        if (popen->eventLock != nullptr) {
+            if (thread_call_cancel(popen->eventCall)) {
                 const IOInterruptState s1 = IOSimpleLockLockDisableInterrupt(popen->eventLock);
-                const bool running = popen->eventRunning;
+                popen->eventRunning = false;
                 IOSimpleLockUnlockEnableInterrupt(popen->eventLock, s1);
-                if (!running) {
-                    break;
+            } else {
+                for (uint32_t waitedMs = 0; waitedMs < 5000U; ++waitedMs) {
+                    const IOInterruptState s1 = IOSimpleLockLockDisableInterrupt(popen->eventLock);
+                    const bool running = popen->eventRunning;
+                    IOSimpleLockUnlockEnableInterrupt(popen->eventLock, s1);
+                    if (!running) {
+                        break;
+                    }
+                    IOSleep(1);
                 }
-                IOSleep(1);
             }
+        } else {
+            (void)thread_call_cancel(popen->eventCall);
         }
         thread_call_free(popen->eventCall);
         popen->eventCall = nullptr;
@@ -500,24 +866,18 @@ void nvkms_close_from_kapi(struct nvkms_per_open *popen) {
         IOSimpleLockFree(popen->eventLock);
         popen->eventLock = nullptr;
     }
-    IOLock *kmsLock = NVRMOpenRegistry::getNvkmsLock();
-    if (kmsLock != nullptr) {
-        IOLockLock(kmsLock);
-        if (popen->nvkmsData != nullptr) {
-            nvKmsClose(popen->nvkmsData);
-        }
-        IOLockUnlock(kmsLock);
-    }
     IOFree(popen, sizeof(nvkms_per_open));
 }
 
 NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *popen, NvU32 cmd, void *params_address, const size_t params_size) {
     IOLock *kmsLock = NVRMOpenRegistry::getNvkmsLock();
-    if (popen == nullptr || popen->nvkmsData == nullptr || kmsLock == nullptr) {
+    if (popen == nullptr || kmsLock == nullptr) {
         return NV_FALSE;
     }
     IOLockLock(kmsLock);
-    const NvBool ok = nvKmsIoctl(popen->nvkmsData, cmd, reinterpret_cast<NvU64>(params_address), params_size);
+    const NvBool ok = (popen->nvkmsData != nullptr)
+                          ? nvKmsIoctl(popen->nvkmsData, cmd, reinterpret_cast<NvU64>(params_address), params_size)
+                          : NV_FALSE;
     IOLockUnlock(kmsLock);
     return ok;
 }

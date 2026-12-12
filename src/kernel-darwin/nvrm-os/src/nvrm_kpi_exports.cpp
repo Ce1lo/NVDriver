@@ -276,4 +276,64 @@ NVRM_EXPORT IOReturn nvrm_kpi_display_flip(NVRMOpenAdapter *adapter, const NVRMD
 NVRM_EXPORT bool nvrm_kpi_display_is_flip_pending(NVRMOpenAdapter *adapter, uint32_t headIndex) {
     return NVRMOpenRegistry::nvkmsDisplayIsFlipPending(adapter, headIndex);
 }
+
+NVRM_EXPORT IOReturn nvrm_kpi_display_get_head_for_framebuffer(NVRMOpenAdapter *adapter,
+                                                               const void *ioFramebuffer,
+                                                               uint32_t *outHeadIndex) {
+    return NVRMOpenRegistry::nvkmsDisplayGetHeadForFramebuffer(adapter, ioFramebuffer, outHeadIndex);
+}
+
+NVRM_EXPORT IOReturn nvrm_kpi_display_get_head_info(NVRMOpenAdapter *adapter,
+                                                    uint32_t headIndex,
+                                                    NVRMDisplayHeadInfo *outInfo) {
+    return NVRMOpenRegistry::nvkmsDisplayGetHeadInfo(adapter, headIndex, outInfo);
+}
+
+NVRM_EXPORT IOReturn nvrm_kpi_display_surface_create(NVRMOpenAdapter *adapter,
+                                                     const NVRMDisplaySurfaceDesc *desc,
+                                                     NVRMDisplaySurfaceHandle **outSurface) {
+    return NVRMOpenRegistry::nvkmsDisplaySurfaceCreate(adapter, desc, outSurface);
+}
+
+NVRM_EXPORT void nvrm_kpi_display_surface_retain(NVRMDisplaySurfaceHandle *surface) {
+    NVRMOpenRegistry::nvkmsDisplaySurfaceRetain(surface);
+}
+
+NVRM_EXPORT void nvrm_kpi_display_surface_destroy(NVRMOpenAdapter *adapter, NVRMDisplaySurfaceHandle *surface) {
+    NVRMOpenRegistry::nvkmsDisplaySurfaceDestroy(adapter, surface);
+}
+
+NVRM_EXPORT IOReturn nvrm_kpi_display_flip_ex(NVRMOpenAdapter *adapter, const NVRMDisplayFlipRequestEx *req) {
+    return NVRMOpenRegistry::nvkmsDisplayFlipEx(adapter, req);
+}
+
+NVRM_EXPORT uint64_t nvrm_kpi_display_get_completed_flip_seq(NVRMOpenAdapter *adapter, uint32_t headIndex) {
+    return NVRMOpenRegistry::nvkmsDisplayGetCompletedFlipSeq(adapter, headIndex);
+}
+
+NVRM_EXPORT bool nvrm_kpi_display_semaphore_try_init(NVRMOpenAdapter *adapter, uint32_t semIndex) {
+    return NVRMOpenRegistry::nvkmsDisplaySemaphoreTryInit(adapter, semIndex);
+}
+
+NVRM_EXPORT void nvrm_kpi_display_semaphore_signal(NVRMOpenAdapter *adapter, uint32_t semIndex) {
+    NVRMOpenRegistry::nvkmsDisplaySemaphoreSignal(adapter, semIndex);
+}
+
+NVRM_EXPORT void nvrm_kpi_display_semaphore_cancel(NVRMOpenAdapter *adapter, uint32_t semIndex) {
+    NVRMOpenRegistry::nvkmsDisplaySemaphoreCancel(adapter, semIndex);
+}
+
+NVRM_EXPORT IOReturn nvrm_kpi_display_register_head_cb(NVRMOpenAdapter *adapter,
+                                                       uint32_t headIndex,
+                                                       NVRMDisplayHeadEventFn callback,
+                                                       void *context) {
+    return NVRMOpenRegistry::nvkmsDisplayRegisterHeadCb(adapter, headIndex, callback, context);
+}
+
+NVRM_EXPORT void nvrm_kpi_display_unregister_head_cb(NVRMOpenAdapter *adapter,
+                                                     uint32_t headIndex,
+                                                     NVRMDisplayHeadEventFn callback,
+                                                     void *context) {
+    NVRMOpenRegistry::nvkmsDisplayUnregisterHeadCb(adapter, headIndex, callback, context);
+}
 }
