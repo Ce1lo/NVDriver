@@ -2374,6 +2374,36 @@ void NVChannel::restart() {
         return;
     }
     IOLockLock(_ringLock);
+#ifdef DEBUG
+    {
+        const uint32_t preHwGet = (_chanInfo.userdCpuAddr != nullptr) ? _chanInfo.userdCpuAddr[0x22] : 0xDEADU;
+        const uint32_t preHwPut = (_chanInfo.userdCpuAddr != nullptr) ? _chanInfo.userdCpuAddr[0x23] : 0xDEADU;
+        const uint32_t liveTok = (_chanInfo.workSubmitTokenNotif != nullptr) ? *_chanInfo.workSubmitTokenNotif : 0U;
+        uint32_t errCode = 0;
+        const bool hasErr = (_accel != nullptr && _rmChannel != nullptr && _accel->getRmAdapter() != nullptr)
+                                ? nvrm_kpi_channel_get_error(_accel->getRmAdapter(), _rmChannel, &errCode)
+                                : false;
+        uint64_t gpuTs = 0;
+        if (_accel != nullptr && _accel->getRmAdapter() != nullptr) {
+            (void)nvrm_kpi_read_ptimer(_accel->getRmAdapter(), &gpuTs);
+        }
+        NVGFX_LOG("NVChannel::restart pre-reset: stamp=%d eng=%u swPut=%u hwGet=%u hwPut=%u tok=0x%x liveTok=0x%x "
+                  "db=%u stampVal=%u lastStamp=%u err=%u:0x%x ptimer=%llu",
+                  _stampIndex,
+                  _engineType,
+                  _gpPut,
+                  preHwGet,
+                  preHwPut,
+                  _chanInfo.doorbellToken,
+                  liveTok,
+                  (_chanInfo.doorbellCpuAddr != nullptr) ? 1U : 0U,
+                  getCompletedStamp(),
+                  _lastSubmittedStamp,
+                  hasErr ? 1U : 0U,
+                  errCode,
+                  gpuTs);
+    }
+#endif
     uint32_t hwGpGet = 0;
     if (_accel != nullptr && _rmChannel != nullptr && _accel->getRmAdapter() != nullptr) {
         const IOReturn resetRc = nvrm_kpi_channel_reset(_accel->getRmAdapter(), _rmChannel, 0U, &hwGpGet);

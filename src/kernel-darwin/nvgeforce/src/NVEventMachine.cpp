@@ -6,6 +6,7 @@
 //
 
 #include <stdint.h>
+#include <string.h>
 #include <IOKit/IOLib.h>
 
 #include "NVGeForce/NVEventMachine.hpp"
@@ -146,9 +147,12 @@ void NVEventMachine::onHardwareInterrupt(uint32_t engineMask) {
     }
     // Wake waitForStamp/finishEvent waiters lock-free before fence_collector and channel scans.
     signalWaitingStamps();
+    if ((engineMask & NVRM_EVENT_MASK_RC_ERROR) != 0U) {
+        signalAllStamps();
+    }
     _accel->signalStampsUpdated();
     _accel->wakeAllChannels();
-    if ((engineMask & NVRM_EVENT_MASK_RC_ERROR) != 0) {
+    if ((engineMask & NVRM_EVENT_MASK_RC_ERROR) != 0U) {
         _accel->scheduleRcRecovery();
     }
 }

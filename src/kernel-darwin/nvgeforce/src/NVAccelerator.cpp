@@ -60,6 +60,25 @@ static void setDictNumber64(OSDictionary *dict, const char *key, uint64_t value)
     }
 }
 
+static void syncDisplayConnectedMask(NVAccelerator *accel,
+                                     NVRMOpenAdapter *adapter,
+                                     uint8_t *cachedMask,
+                                     NVSharedStatusPage *statusPage,
+                                     bool updateProperty) {
+    if (accel == nullptr || adapter == nullptr || cachedMask == nullptr) {
+        return;
+    }
+    const uint8_t mask = nvrm_kpi_get_display_connected_mask(adapter);
+    const uint8_t prev = __atomic_exchange_n(cachedMask, mask, __ATOMIC_ACQ_REL);
+    if (statusPage != nullptr) {
+        __atomic_store_n(&statusPage->displayConnectedMask, static_cast<uint32_t>(mask), __ATOMIC_RELEASE);
+    }
+    if (updateProperty && mask != prev) {
+        accel->setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(mask), 32);
+        accel->setProperty("GPUDCCDisplayable", (mask != 0U) ? kOSBooleanTrue : kOSBooleanFalse);
+    }
+}
+
 bool NVAccelerator::mapStampMemoryToGpu() {
     if (_stampMem == nullptr || _rmAdapter == nullptr || _stampMemSize == 0) {
         return false;
@@ -602,10 +621,11 @@ bool NVAccelerator::start(IOService *provider) {
     (void)initPagingStageRing();
     setPtimerActive(true);
 
+    applyAcceleratorProperties();
     nvrm_kpi_register_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this);
     nvrm_kpi_register_pm_hooks(
         _rmAdapter, &NVAccelerator::pmPreSuspendCallback, &NVAccelerator::pmPostResumeCallback, this);
-    applyAcceleratorProperties();
+    syncDisplayConnectedMask(this, _rmAdapter, &_gpuInfo.displayConnectedMask, _statusPage, true);
     // Enable the accelerator before publishing so headless GPUs never block in acceleratorWaitEnabled().
     enableAccelerator();
     // IOGraphicsAccelerator2::start() leaves service registration to the concrete subclass.
@@ -3176,11 +3196,10 @@ void NVAccelerator::rmCompletionCallback(void *context, uint32_t engineMask) {
         return;
     }
     if ((engineMask & NVRM_EVENT_MASK_DISPLAY_HOTPLUG) != 0 && self->_rmAdapter != nullptr) {
-        const uint8_t mask = nvrm_kpi_get_display_connected_mask(self->_rmAdapter);
-        self->_gpuInfo.displayConnectedMask = mask;
-        if (self->_statusPage != nullptr) {
-            __atomic_store_n(&self->_statusPage->displayConnectedMask, static_cast<uint32_t>(mask), __ATOMIC_RELEASE);
-        }
+        // DISPLAY_HOTPLUG is dispatched from kernel thread context; skip setProperty if combined with ISR bits.
+        const bool threadOnlyEvent = (engineMask == NVRM_EVENT_MASK_DISPLAY_HOTPLUG);
+        syncDisplayConnectedMask(
+            self, self->_rmAdapter, &self->_gpuInfo.displayConnectedMask, self->_statusPage, threadOnlyEvent);
     }
     if ((engineMask & ~NVRM_EVENT_MASK_DISPLAY_HOTPLUG) != 0 && self->_eventMachine != nullptr) {
         self->_eventMachine->onHardwareInterrupt(engineMask);
@@ -3188,8 +3207,9 @@ void NVAccelerator::rmCompletionCallback(void *context, uint32_t engineMask) {
 }
 
 void NVAccelerator::updateDisplayProperties() {
-    const bool hasDisplay = (_gpuInfo.displayConnectedMask != 0);
-    setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(_gpuInfo.displayConnectedMask), 32);
+    const uint8_t connectedMask = __atomic_load_n(&_gpuInfo.displayConnectedMask, __ATOMIC_ACQUIRE);
+    const bool hasDisplay = (connectedMask != 0U);
+    setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(connectedMask), 32);
     setProperty("GPUDCCDisplayable", hasDisplay ? kOSBooleanTrue : kOSBooleanFalse);
     if (OSDictionary *pipeCaps = OSDictionary::withCapacity(2)) {
         pipeCaps->setObject("DisplayPipeSupported", hasDisplay ? kOSBooleanTrue : kOSBooleanFalse);
@@ -3280,8 +3300,8 @@ void NVAccelerator::populateAccelConfig(IOAccelConfig *config) {
     *reinterpret_cast<uint16_t *>(raw + 0x32) = 16384U;
     raw[0x46] = 1;
     raw[0x47] = 1;
-    // Enable IODMACommand pooling (0x40) and command-queue segment coalescing (0x01).
-    *reinterpret_cast<uint32_t *>(raw + 0x64) |= 0x41U;
+    // Enable IODMACommand pooling (0x40), per-pipe workloop (0x08), WSAA swap-copy (0x02), and coalescing (0x01).
+    *reinterpret_cast<uint32_t *>(raw + 0x64) |= 0x4BU;
     updateDisplayProperties();
 }
 
@@ -3342,6 +3362,7 @@ void NVAccelerator::handlePostResume() {
     }
 
     setPtimerActive(true);
+    syncDisplayConnectedMask(this, _rmAdapter, &_gpuInfo.displayConnectedMask, _statusPage, true);
     forEachActiveChannel([](NVChannel *ch) { ch->resumeFromSleep(); });
     if (_eventMachine != nullptr) {
         _eventMachine->signalWaitingStamps();

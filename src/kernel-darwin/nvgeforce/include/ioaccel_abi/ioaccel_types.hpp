@@ -60,6 +60,7 @@ class IOAccelBlockFencePort2;
 class IOAccelDisplayMachine;
 class IOAccelDisplayPipe;
 class IOAccelDisplayPipeTransaction2;
+class IOAccelDisplayPipeGammaTable2;
 class IOAccelShared2;
 class IOAccelSharedUserClient2;
 class IOAccelResource2;
@@ -128,6 +129,14 @@ struct IOAccelEvent {
     IOAccelEventEntry entries[kIOAccelEventMaxEntries];
 };
 static_assert(sizeof(IOAccelEvent) == 64, "IOAccelEvent must be 64 bytes");
+
+struct IOAccelDisplayPipeVRRTimeStampInfo {
+    uint64_t timestamp;
+    uint64_t minDuration;
+    uint64_t maxDuration;
+    uint64_t reserved;
+};
+static_assert(sizeof(IOAccelDisplayPipeVRRTimeStampInfo) == 32, "IOAccelDisplayPipeVRRTimeStampInfo size mismatch");
 
 struct vendevtCommandRec {
     uint32_t value;

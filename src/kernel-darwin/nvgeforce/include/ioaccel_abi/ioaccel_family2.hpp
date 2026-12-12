@@ -354,6 +354,8 @@ public:
     virtual void _RESERVEDIOAccelEventMachine4();
     virtual void _RESERVEDIOAccelEventMachine5();
 
+    void signalAllStamps();
+
 protected:
     uint8_t _ioaccel_opaque_IOAccelEventMachine2[224];
 };
@@ -474,7 +476,7 @@ public:
     virtual void stop();
     virtual bool displayModeWillChange() = 0;
     virtual bool displayModeDidChange() = 0;
-    virtual bool initFramebufferResource(unsigned int, unsigned int, IOFramebuffer *, IOAccelResource2 *);
+    virtual IOAccelMemory *initFramebufferResource(unsigned int, unsigned int, IOFramebuffer *, IOAccelResource2 *);
     virtual void destroyFramebufferResource(unsigned int, unsigned int, IOFramebuffer *, IOAccelResource2 *);
     virtual void triage(char **, unsigned long long *);
     virtual void _RESERVEDIOAccelDisplayMachine1();
@@ -500,7 +502,7 @@ public:
     virtual void free() APPLE_KEXT_OVERRIDE;
 
     virtual bool init(IOGraphicsAccelerator2 *, IOAccelDisplayMachine *, IOFramebuffer *, unsigned int);
-    virtual bool initFramebufferResource(unsigned int, IOAccelResource2 *);
+    virtual IOAccelMemory *initFramebufferResource(unsigned int, IOAccelResource2 *);
     virtual void destroyFramebufferResource(unsigned int, IOAccelResource2 *);
     virtual void displayModeWillChange();
     virtual void displayModeDidChange();
@@ -513,21 +515,21 @@ public:
     virtual IOReturn performTransaction(IOAccelDisplayPipeTransaction2 *);
     virtual bool isTransactionComplete(IOAccelDisplayPipeTransaction2 *);
     virtual IOReturn submitTransaction(IOAccelDisplayPipeTransaction2 *);
-    virtual void getDisplayModePipeScalerSetup(IOAccelDisplayPipeScaler *);
-    virtual void createWorkLoop();
-    virtual void copyCapabilities();
+    virtual IOReturn getDisplayModePipeScalerSetup(IOAccelDisplayPipeScaler *);
+    virtual IOWorkLoop *createWorkLoop();
+    virtual OSObject *copyCapabilities();
     virtual void beginTransaction(IOAccelEvent *);
     virtual void signalTransactionComplete(IOAccelEvent *);
     virtual void framebufferTerminated();
-    virtual void wsaaEnterDefer(int);
-    virtual void wsaaWillExitDefer(int);
-    virtual void wsaaDidExitDefer(int);
-    virtual void wsaaWillEnterDefer(int);
-    virtual void wsaaDidEnterDefer(int);
+    virtual bool wsaaEnterDefer(int);
+    virtual bool wsaaWillExitDefer(int);
+    virtual bool wsaaDidExitDefer(int);
+    virtual bool wsaaWillEnterDefer(int);
+    virtual bool wsaaDidEnterDefer(int);
     virtual void willPowerOff();
     virtual void didPowerOn();
     virtual void logTransactionTimeoutDiagnosisReport();
-    virtual void getStampIndex() const;
+    virtual int32_t getStampIndex() const;
     virtual void triage(char **, unsigned long long *);
     virtual void _RESERVEDIOAccelDisplayPipe1();
     virtual void _RESERVEDIOAccelDisplayPipe2();
@@ -536,18 +538,56 @@ public:
     virtual void _RESERVEDIOAccelDisplayPipe5();
     virtual void _RESERVEDIOAccelDisplayPipe6();
     virtual void _RESERVEDIOAccelDisplayPipe7();
-    virtual void framebuffer_will_power_off();
-    virtual void framebuffer_did_power_on();
+    virtual bool framebuffer_will_power_off();
+    virtual bool framebuffer_did_power_on();
     virtual void framebuffer_terminated();
 
     IOFramebuffer *getFramebuffer() const;
     unsigned int getFramebufferIndex() const;
     void completeTransaction(IOAccelDisplayPipeTransaction2 *txn);
+    void signalTransactionInterrupt(void *param);
+    void signalVBLInterrupt(void *param);
+    void reportVRRStampInfo(IOAccelDisplayPipeVRRTimeStampInfo *info);
 
 protected:
     uint8_t _ioaccel_opaque_IOAccelDisplayPipe[656];
 };
 static_assert(sizeof(IOAccelDisplayPipe) == 792, "ABI sizeof mismatch for IOAccelDisplayPipe");
+
+class IOAccelDisplayPipeGammaTable2 : public OSObject {
+    OSDeclareDefaultStructors(IOAccelDisplayPipeGammaTable2);
+
+public:
+    virtual void free() APPLE_KEXT_OVERRIDE;
+
+    uint32_t getTableCount() const;
+
+    // Read IEEE-754 float bits directly without SSE/XMM instructions in kernel context.
+    bool readEntryBits(uint32_t index, uint32_t *outR, uint32_t *outG, uint32_t *outB) const {
+        const auto *data = *reinterpret_cast<const uint8_t *const *>(reinterpret_cast<const uint8_t *>(this) + 0x10);
+        if (data == nullptr) {
+            return false;
+        }
+        const uint32_t count = *reinterpret_cast<const uint32_t *>(data);
+        if (index >= count) {
+            return false;
+        }
+        const uint8_t *entry = data + 0x10 + (static_cast<size_t>(index) * 0x10);
+        if (outR != nullptr) {
+            *outR = *reinterpret_cast<const uint32_t *>(entry + 0x0);
+        }
+        if (outG != nullptr) {
+            *outG = *reinterpret_cast<const uint32_t *>(entry + 0x4);
+        }
+        if (outB != nullptr) {
+            *outB = *reinterpret_cast<const uint32_t *>(entry + 0x8);
+        }
+        return true;
+    }
+
+protected:
+    uint8_t _ioaccel_opaque_IOAccelDisplayPipeGammaTable2[16];
+};
 
 class IOAccelDisplayPipeTransaction2 : public OSObject {
     OSDeclareDefaultStructors(IOAccelDisplayPipeTransaction2);
@@ -568,6 +608,59 @@ public:
     uint32_t getTransactionID() const;
     uint64_t getTransactionDirtyBits() const;
     uint32_t getTransactionOptions() const;
+    uint32_t getPlaneTransactionOptions(unsigned int plane) const;
+    uint64_t getTimeStamp() const;
+    IOAccelDisplayPipeGammaTable2 *getPipePreGammaTable() const;
+    IOAccelDisplayPipeGammaTable2 *getPipePostGammaTable() const;
+    IOAccelDisplayPipeGammaTable2 *getPlaneGammaTable(unsigned int plane) const;
+
+    // Read IEEE-754 float bits directly from transaction storage to avoid XMM/SSE usage in kernel mode.
+    bool readPlaneSrcRectBits(unsigned int plane, uint32_t outBits[4]) const {
+        if (plane >= 2U || outBits == nullptr) {
+            return false;
+        }
+        const auto *data = *reinterpret_cast<const uint8_t *const *>(reinterpret_cast<const uint8_t *>(this) + 0x38);
+        if (data == nullptr) {
+            return false;
+        }
+        const auto *src = reinterpret_cast<const uint32_t *>(data + 0x48 + (static_cast<size_t>(plane) * 0x70));
+        outBits[0] = src[0];
+        outBits[1] = src[1];
+        outBits[2] = src[2];
+        outBits[3] = src[3];
+        return true;
+    }
+
+    bool readPlaneDstRectBits(unsigned int plane, uint32_t outBits[4]) const {
+        if (plane >= 2U || outBits == nullptr) {
+            return false;
+        }
+        const auto *data = *reinterpret_cast<const uint8_t *const *>(reinterpret_cast<const uint8_t *>(this) + 0x38);
+        if (data == nullptr) {
+            return false;
+        }
+        const auto *dst = reinterpret_cast<const uint32_t *>(data + 0x58 + (static_cast<size_t>(plane) * 0x70));
+        outBits[0] = dst[0];
+        outBits[1] = dst[1];
+        outBits[2] = dst[2];
+        outBits[3] = dst[3];
+        return true;
+    }
+
+    bool readPipeColorMatrixBits(uint32_t outBits[12]) const {
+        if (outBits == nullptr) {
+            return false;
+        }
+        const auto *data = *reinterpret_cast<const uint8_t *const *>(reinterpret_cast<const uint8_t *>(this) + 0x38);
+        if (data == nullptr) {
+            return false;
+        }
+        const auto *mat = reinterpret_cast<const uint32_t *>(data + 0x108);
+        for (uint32_t i = 0; i < 12U; ++i) {
+            outBits[i] = mat[i];
+        }
+        return true;
+    }
 
 protected:
     uint8_t _ioaccel_opaque_IOAccelDisplayPipeTransaction2[424];

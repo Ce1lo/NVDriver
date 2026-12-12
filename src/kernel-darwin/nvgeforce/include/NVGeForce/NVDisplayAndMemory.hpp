@@ -40,6 +40,7 @@ private:
     struct NVDisplayScanoutPin {
         IOAccelResource2 *res;
         NVRMMemoryHandle *rmMem;
+        NVRMDisplaySurfaceHandle *surf;
         bool preparedSysMem;
     };
 
@@ -47,11 +48,24 @@ private:
     IOFramebuffer *_fb = nullptr;
     IOLock *_flipLock = nullptr;
     uint32_t _pipeIndex = 0;
-    NVDisplayScanoutPin _activePin {};
-    NVDisplayScanoutPin _retirePin {};
+    uint32_t _headIndex = 0;
+    int32_t _displayStampIndex = -1;
+    bool _callbackRegistered = false;
+    bool _txnIntrEnabled = false;
+    bool _vblIntrEnabled = false;
+    bool _poweredOff = false;
+#ifdef DEBUG
+    bool _loggedFirstTxn = false;
+#endif
+    volatile uint64_t _activeTxnSeq = 0;
+    NVDisplayScanoutPin _activePins[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
+    NVDisplayScanoutPin _retirePins[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
+    NVRMDisplayLayerFlip _activeLayerState[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
 
     void releaseScanoutPin(NVDisplayScanoutPin &pin);
-    IOReturn executeTransaction(IOAccelDisplayPipeTransaction2 *txn, bool commit);
+    void unregisterHeadCallback();
+    IOReturn executeTransaction(IOAccelDisplayPipeTransaction2 *txn, bool commit, uint64_t *outFlipSeq);
+    static void headEventCallback(void *context, uint32_t headIndex, uint32_t eventType, uint64_t data);
 
 public:
     virtual bool init(IOGraphicsAccelerator2 *accel,
@@ -59,7 +73,20 @@ public:
                       IOFramebuffer *fb,
                       unsigned int pipeIndex) APPLE_KEXT_OVERRIDE;
     virtual void free() APPLE_KEXT_OVERRIDE;
-    virtual bool initFramebufferResource(unsigned int width, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
+    virtual IOAccelMemory *initFramebufferResource(unsigned int bufferIndex, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
+    virtual void destroyFramebufferResource(unsigned int bufferIndex, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
+    virtual void displayModeWillChange() APPLE_KEXT_OVERRIDE;
+    virtual void displayModeDidChange() APPLE_KEXT_OVERRIDE;
+    virtual void enableVBLInterrupt() APPLE_KEXT_OVERRIDE;
+    virtual void disableVBLInterrupt() APPLE_KEXT_OVERRIDE;
+    virtual void enableTransactionInterrupt() APPLE_KEXT_OVERRIDE;
+    virtual void disableTransactionInterrupt() APPLE_KEXT_OVERRIDE;
+    virtual void beginTransaction(IOAccelEvent *ev) APPLE_KEXT_OVERRIDE;
+    virtual void signalTransactionComplete(IOAccelEvent *ev) APPLE_KEXT_OVERRIDE;
+    virtual int32_t getStampIndex() const APPLE_KEXT_OVERRIDE;
+    virtual void framebufferTerminated() APPLE_KEXT_OVERRIDE;
+    virtual void willPowerOff() APPLE_KEXT_OVERRIDE;
+    virtual void didPowerOn() APPLE_KEXT_OVERRIDE;
     virtual IOReturn validateTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     virtual IOReturn performTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     virtual bool isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
@@ -120,6 +147,8 @@ static constexpr uint32_t kNVResFlagDepthZ32FS8 = (1U << 6);
 static constexpr uint32_t kNVResFlagStencilS8 = (1U << 7);
 static constexpr uint32_t kNVResFlagStatusPage = (1U << 8);
 static constexpr uint32_t kNVResFlagLegacyAnonymousBuffer = (1U << 9);
+static constexpr uint32_t kNVResFlagBlockLinear = (1U << 10);
+static constexpr uint32_t kNVResFlagScanout = (1U << 11);
 
 static constexpr uint32_t kNVTexMaxMipLevels = 16U;
 
@@ -303,6 +332,11 @@ public:
     uint32_t getHeight() const { return _height; }
     uint32_t getPitch() const { return _pitch; }
     uint32_t getLinearPitch() const;
+    void setFramebufferGeometry(uint32_t width, uint32_t height, uint32_t pitch) {
+        _width = width;
+        _height = height;
+        _pitch = pitch;
+    }
     const NVTexLinearShadowInfo *getLinearShadowInfo() const { return _linearShadowInfo; }
     bool hasLinearShadow() const { return _linearShadowInfo != nullptr; }
     IOReturn allocVramBacking(uint64_t sizeBytes, uint32_t width, uint32_t height, uint32_t pitch);
@@ -418,6 +452,15 @@ private:
     bool _subAllocHasEv = false;
     bool _freeing {false};
     IOAccelEvent _subAllocZeroEv {};
+    NVRMDisplaySurfaceHandle *_displaySurf = nullptr;
+    uint32_t _displaySurfW = 0;
+    uint32_t _displaySurfH = 0;
+    uint32_t _displaySurfFmt = 0;
+    uint32_t _displaySurfPitch0 = 0;
+    uint32_t _displaySurfPitch1 = 0;
+    uint32_t _displaySurfOff1 = 0;
+    uint8_t _displaySurfBlockLinear = 0;
+    uint8_t _displaySurfYLog2 = 0;
 
 public:
     static NVVidMemory *withAccelerator(NVAccelerator *accel);
@@ -425,6 +468,7 @@ public:
     NVRMMemoryHandle *getRmMemory() const { return _rmMem; }
     NVRMMemoryHandle *retainRmMemory();
     NVRMMemoryHandle *retainRmMemoryWithOffset(uint64_t *outSubOffset);
+    NVRMDisplaySurfaceHandle *acquireDisplaySurface(const NVRMDisplaySurfaceDesc &desc);
     const NVRMMemoryDesc &getRmMemoryDesc() const { return _rmMemDesc; }
     bool isBar1CpuVisible() const { return (_nvResFlags & kNVResFlagBar1CpuVisible) != 0; }
     uint64_t getRmSubOffset() const { return _rmSubOffset; }
