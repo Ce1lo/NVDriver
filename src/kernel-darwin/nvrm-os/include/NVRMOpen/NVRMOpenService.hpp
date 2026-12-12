@@ -16,7 +16,8 @@
 
 #include "NVRMOpenInternal.hpp"
 
-class NVDisplayFramebuffer;
+class NVDADisplayFramebuffer;
+class NVDC;
 
 class NVRMOpen : public IOService {
     OSDeclareDefaultStructors(NVRMOpen);
@@ -25,7 +26,8 @@ class NVRMOpen : public IOService {
 private:
     NVRMOpenAdapter *_adapter = nullptr;
     IOPCIDevice *_pciDevice = nullptr;
-    NVDisplayFramebuffer *_framebuffers[NVKMS_KAPI_MAX_HEADS] {};
+    NVDADisplayFramebuffer *_framebuffers[NVKMS_KAPI_MAX_HEADS] {};
+    NVDC *_agdcService = nullptr;
     uint32_t _fbCount = 0;
     IONotifier *_powerSourceMatchNotifier = nullptr;
     IONotifier *_powerSourceInterestNotifier = nullptr;
@@ -45,6 +47,7 @@ private:
     bool bringupGspRm();
     void teardownGspRm();
     bool bringupNvkmsAndDisplay();
+    void populateConnectorTopology();
     void teardownNvkmsAndDisplay();
     void publishGpuRegistryProperties();
 
@@ -62,6 +65,7 @@ public:
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+    virtual void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
 };
 
 #endif
