@@ -172,15 +172,6 @@ static enum pipe_format mtl_to_pipe_format(uint64_t fmt) {
     case 262:
         return PIPE_FORMAT_X24S8_UINT;
 
-    case 550:
-        return PIPE_FORMAT_B10G10R10A2_UNORM;
-    case 551:
-        return PIPE_FORMAT_B10G10R10A2_UNORM;
-    case 552:
-        return PIPE_FORMAT_B10G10R10A2_UNORM;
-    case 553:
-        return PIPE_FORMAT_B10G10R10A2_UNORM;
-
     default:
         return PIPE_FORMAT_NONE;
     }
@@ -209,10 +200,7 @@ bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pix
     out->block_height = (uint8_t)desc->block.height;
     out->is_depth = util_format_has_depth(desc);
     out->is_stencil = util_format_has_stencil(desc);
-    out->is_srgb = util_format_is_srgb(pf) ||
-                   (mtl_pixel_format == 31u) ||
-                   (mtl_pixel_format == 551u) ||
-                   (mtl_pixel_format == 553u);
+    out->is_srgb = util_format_is_srgb(pf) || (mtl_pixel_format == 31u);
     out->is_compressed = util_format_is_compressed(pf);
     out->is_integer = util_format_is_pure_integer(pf);
 
