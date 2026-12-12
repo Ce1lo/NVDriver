@@ -37,7 +37,7 @@ Supported GSP-RM NVIDIA GPU architectures:
 1. Add kexts to OpenCore `EFI/OC/Kexts` (`Kernel -> Add`) in this exact order:
    1. `Lilu.kext`
    2. `AMFIAnchor.kext`
-   3. `NVDriverAnchor.kext`
+   3. [`NVDriverAnchor.kext`](./assets/NVDriverAnchor.zip)
 2. From the extracted release folder, install the kexts and Metal bundle:
    ```sh
    sudo rm -rf /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle
