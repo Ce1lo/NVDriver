@@ -3211,6 +3211,116 @@ void AirToNirConverter::run_body() {
     }
 }
 
+struct FixedReadState {
+    FixedCbufReads &reads;
+    uint8_t used;
+    bool eligible[NV_ROOT_CBUF_MAX_BUFFERS];
+};
+
+// A constant pointer may escape. Keep its VA intact and promote only proven fixed-offset reads.
+static bool promote_constant_read(nir_builder *b, nir_intrinsic_instr *load, void *data) {
+    if (load->intrinsic != nir_intrinsic_load_global_constant ||
+        nir_intrinsic_access(load) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
+        return false;
+    }
+
+    nir_def *base = load->src[0].ssa;
+    uint64_t offset = 0;
+    if (const nir_alu_instr *add = nir_def_as_alu_or_null(base)) {
+        if (add->op != nir_op_iadd || add->def.bit_size != 64u || !nir_src_is_const(add->src[1].src)) {
+            return false;
+        }
+        offset = nir_alu_src_as_uint(add->src[1]);
+        base = add->src[0].src.ssa;
+    }
+    const uint32_t bytes = load->def.num_components * load->def.bit_size / 8u;
+    if (!bytes ||
+        bytes > 16u ||
+        (bytes & (bytes - 1u)) ||
+        offset > NV_HW_CBUF_MAX_BYTES - bytes ||
+        offset % bytes ||
+        nir_intrinsic_align(load) < bytes ||
+        base->bit_size != 64u ||
+        base->num_components != 1u ||
+        !nir_def_is_intrinsic(base)) {
+        return false;
+    }
+
+    const nir_intrinsic_instr *root = nir_def_as_intrinsic(base);
+    if (root->intrinsic != nir_intrinsic_ldc_nv ||
+        nir_intrinsic_base(root) != 0u ||
+        !nir_src_is_const(root->src[0]) ||
+        nir_src_as_uint(root->src[0]) != NV_ROOT_CBUF_INDEX ||
+        !nir_src_is_const(root->src[1])) {
+        return false;
+    }
+    const uint64_t field = nir_src_as_uint(root->src[1]) - NV_ROOT_CBUF_BUFFERS_OFFSET;
+    if (field % 8u || field / 8u >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return false;
+    }
+    const uint32_t slot = static_cast<uint32_t>(field / 8u);
+    auto &state = *static_cast<FixedReadState *>(data);
+    if (!state.eligible[slot]) {
+        return false;
+    }
+
+    uint8_t &bank = state.reads.bank[slot];
+    if (!bank) {
+        if (state.used == NV_MAX_HW_CBUFS) {
+            return false;
+        }
+        bank = ++state.used;
+    }
+    uint32_t &span = state.reads.span[slot];
+    span = std::max(span, static_cast<uint32_t>(offset) + bytes);
+    b->cursor = nir_before_instr(&load->instr);
+    nir_def *v = emit_ldc(
+        b, load->def.num_components, load->def.bit_size, bank, nir_imm_int(b, static_cast<int>(offset)), bytes);
+    nir_def_replace(&load->def, v);
+    return true;
+}
+
+void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
+    if (refl.num_hw_cbufs >= NV_MAX_HW_CBUFS) {
+        return;
+    }
+    FixedReadState state {*this, refl.num_hw_cbufs, {}};
+    bool seen[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    for (uint32_t i = 0; i < refl.num_hw_cbufs; ++i) {
+        if (refl.hw_cbuf_slots[i] >= NV_ROOT_CBUF_MAX_BUFFERS) {
+            return;
+        }
+        seen[refl.hw_cbuf_slots[i]] = true;
+    }
+    for (uint32_t i = 0; i < refl.num_bindings; ++i) {
+        const NVAirBinding &arg = refl.bindings[i];
+        if (arg.kind != NVAIR_BINDING_BUFFER && arg.kind != NVAIR_BINDING_INDIRECT_BUFFER) {
+            continue;
+        }
+        if (arg.slot >= NV_ROOT_CBUF_MAX_BUFFERS || arg.array_size != 1u) {
+            return;
+        }
+        state.eligible[arg.slot] = !seen[arg.slot] &&
+                                   arg.kind == NVAIR_BINDING_BUFFER &&
+                                   arg.address_space == kAddrSpaceConstant &&
+                                   arg.access == NVAIR_ACCESS_READ;
+        seen[arg.slot] = true;
+    }
+    if (std::find(std::begin(state.eligible), std::end(state.eligible), true) != std::end(state.eligible)) {
+        nir_shader_intrinsics_pass(nir, promote_constant_read, nir_metadata_control_flow, &state);
+    }
+}
+
+void FixedCbufReads::apply(NVAirReflection &refl) const {
+    for (uint32_t slot = 0; slot < NV_ROOT_CBUF_MAX_BUFFERS; ++slot) {
+        if (bank[slot]) {
+            refl.hw_cbuf_slots[bank[slot] - 1u] = static_cast<uint8_t>(slot);
+            refl.hw_cbuf_max_bytes[bank[slot] - 1u] = span[slot];
+            ++refl.num_hw_cbufs;
+        }
+    }
+}
+
 NVAirStatus translate_air_to_nir(const AirModule &mod,
                                  const AirEntryPoint &ep,
                                  const struct nak_compiler *nak,

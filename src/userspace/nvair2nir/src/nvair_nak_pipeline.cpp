@@ -565,7 +565,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         uint32_t max_if_else_tree_size;
         bool allow_smem_scratch;
         uint32_t max_unroll_override;
-        bool sink_to_uses;
+        bool sink_loads_and_copies;
     };
 
     const bool has_loops = nir_has_loops(nir);
@@ -594,6 +594,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
     auto compile_candidate = [&](nir_shader *cand,
                                  const CompilePolicy &pol,
+                                 nvair::FixedCbufReads &reads,
                                  bool capture_nir,
                                  std::string *out_nir_dump,
                                  uint16_t *out_smem_scratch,
@@ -629,6 +630,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
         }
 
+        if (!opts || !opts->disable_hw_cbufs) {
+            reads.lower(cand, refl);
+        }
         if (capture_nir && out_nir_dump) {
             char *s = nir_shader_as_str(cand, nullptr);
             if (s) {
@@ -659,6 +663,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         }
         run_nak_preprocess_preserving_barriers(cand, compiler->nak);
 
+        if (cand->info.stage == MESA_SHADER_COMPUTE && !pol.max_unroll_override) {
+            nvair_opt_strip_mine_reads(cand);
+        }
+
         // Re-run scratch and local-var promotion after nak_preprocess_nir unrolls fixed-count loops.
         bool post_promote = false;
         if (cand->scratch_size > 0u &&
@@ -679,15 +687,17 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             nir_remove_dead_variables(cand, nir_var_function_temp, nullptr);
         }
 
-        if (pol.sink_to_uses) {
-            const nir_move_options sink_opts = static_cast<nir_move_options>(nir_move_const_undef |
-                                                                             nir_move_copies |
-                                                                             nir_move_load_ubo |
-                                                                             nir_move_load_input |
-                                                                             nir_move_comparisons |
-                                                                             nir_move_alu);
-            nir_opt_sink(cand, sink_opts);
+        // Sink address arithmetic after unrolling, keeping loads early on the primary path.
+        nir_move_options sink_opts = nir_move_alu;
+        if (pol.sink_loads_and_copies) {
+            sink_opts = static_cast<nir_move_options>(sink_opts |
+                                                      nir_move_const_undef |
+                                                      nir_move_copies |
+                                                      nir_move_load_ubo |
+                                                      nir_move_load_input |
+                                                      nir_move_comparisons);
         }
+        nir_opt_sink(cand, sink_opts);
 
         if (pol.allow_smem_scratch &&
             cand->info.stage == MESA_SHADER_COMPUTE &&
@@ -781,9 +791,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     std::string nir_dump;
     uint16_t smem_scratch_per_thread = 0u;
     uint32_t stack_accesses = 0u;
+    nvair::FixedCbufReads reads {};
     const CompilePolicy primary_pol {true, 8u, true, 0u, false};
     struct nak_shader_bin *bin = compile_candidate(
-        nir, primary_pol, (opts && opts->dump_nir), &nir_dump, &smem_scratch_per_thread, &stack_accesses);
+        nir, primary_pol, reads, (opts && opts->dump_nir), &nir_dump, &smem_scratch_per_thread, &stack_accesses);
     ralloc_free(nir);
 
     // Multi-generation occupancy and L1I cost model: when register usage exceeds 64 GPRs
@@ -807,7 +818,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 break;
             }
             uint16_t alt_smem_scratch = 0u;
-            struct nak_shader_bin *alt_bin = compile_candidate(cand, tiers[ti], false, nullptr, &alt_smem_scratch);
+            nvair::FixedCbufReads alt_reads {};
+            struct nak_shader_bin *alt_bin =
+                compile_candidate(cand, tiers[ti], alt_reads, false, nullptr, &alt_smem_scratch);
             ralloc_free(cand);
             if (!alt_bin) {
                 continue;
@@ -832,6 +845,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             if (better_occ || fits_l1i || same_occ_tighter) {
                 nak_shader_bin_destroy(bin);
                 bin = alt_bin;
+                reads = alt_reads;
                 smem_scratch_per_thread = alt_smem_scratch;
             } else {
                 nak_shader_bin_destroy(alt_bin);
@@ -864,8 +878,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         if (original_warps < bin->info.max_warps_per_sm) {
             uint32_t split_accesses = 0u;
             uint16_t split_frame = 0u;
-            nak_shader_bin *alt =
-                compile_candidate(backup_nir, primary_pol, false, nullptr, &split_frame, &split_accesses, true);
+            nvair::FixedCbufReads split_reads {};
+            nak_shader_bin *alt = compile_candidate(
+                backup_nir, primary_pol, split_reads, false, nullptr, &split_frame, &split_accesses, true);
             if (alt &&
                 split_frame &&
                 alt->info.slm_size == 0u &&
@@ -873,6 +888,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 alt->code_size <= 32768u &&
                 resident_warps(alt, split_frame) > original_warps) {
                 std::swap(bin, alt);
+                reads = split_reads;
                 smem_scratch_per_thread = split_frame;
 #ifdef DEBUG
                 if (opts && opts->dump_nir) {
@@ -982,6 +998,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     h->pub.nir_str = h->nir_str.empty() ? nullptr : h->nir_str.c_str();
     std::memcpy(h->pub.cache_key, cache_key, 32);
     h->pub.cache_hit = false;
+    reads.apply(refl);
     h->pub.reflection = refl;
 
     if (opts && opts->cache_dir && opts->cache_dir[0] && !opts->skip_cache) {

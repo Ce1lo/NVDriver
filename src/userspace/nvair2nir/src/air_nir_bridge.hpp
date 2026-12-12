@@ -84,6 +84,15 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
                                      uint16_t *out_scratch_per_thread,
                                      bool split_stack,
                                      uint32_t *stack_accesses);
+struct FixedCbufReads {
+    uint8_t bank[NV_ROOT_CBUF_MAX_BUFFERS];
+    uint32_t span[NV_ROOT_CBUF_MAX_BUFFERS];
+
+    void lower(nir_shader *nir, const NVAirReflection &refl);
+    void apply(NVAirReflection &refl) const;
+};
+
+void nvair_opt_strip_mine_reads(nir_shader *nir);
 void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);
 bool nir_has_loops(const nir_shader *nir);
 void split_64bit_phis_to_u32(nir_shader *nir);
