@@ -42,8 +42,10 @@ Add these kexts to OpenCore `EFI/OC/Kexts` (`Kernel -> Add`) in this exact order
 2. `AMFIAnchor.kext`
 3. [`NVDriverAnchor.kext`](./assets/NVDriverAnchor.zip)
 
-- **Online** — Download [NVDriver.command](./NVDriver.command).
-- **Offline** — Extract the Release or Debug ZIP from [GitHub Releases](https://github.com/lzhoang2801/NVDriver/releases/latest). Choose **2 - Offline** when prompted.
+##### Download
+
+- **Online:** Download [NVDriver.command](./NVDriver.command).
+- **Offline:** Extract the Release or Debug ZIP from [GitHub Releases](https://github.com/lzhoang2801/NVDriver/releases/latest). Choose **2 - Offline** when prompted.
 
 ##### Fresh install from Recovery
 
