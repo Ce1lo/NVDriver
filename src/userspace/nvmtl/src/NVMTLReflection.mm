@@ -1559,7 +1559,7 @@ dispatch_data_t reflectionFromBitcode(id bitcode, MTLFunctionType stage) {
     return result;
 }
 
-// Tahoe x86_64 stitching reflection uses a packed argument stream, not AIRR.
+// macOS 26 x86_64 stitching reflection uses a packed argument stream, not AIRR.
 // Only handle visible functions carrying an explicit stitching signature.
 dispatch_data_t stitchingReflectionFromBitcode(id bitcode, NSString *name) {
     dispatch_data_t result = nil;
@@ -1612,6 +1612,10 @@ dispatch_data_t stitchingReflectionFromBitcode(id bitcode, NSString *name) {
                     if (s=="air.float_type") return MTLDataTypeFloat;
                     if (s=="air.half_type") return MTLDataTypeHalf;
                     if (s=="air.int_type") return MTLDataTypeInt;
+                    if (s=="air.uint_type") return MTLDataTypeUInt;
+                    if (s=="air.short_type") return MTLDataTypeShort;
+                    if (s=="air.ushort_type") return MTLDataTypeUShort;
+                    if (s=="air.bool_type") return MTLDataTypeBool;
                     return 0;
                 };
                 if (tag=="air.vector_type" || tag=="air.matrix_type") {
@@ -1622,7 +1626,7 @@ dispatch_data_t stitchingReflectionFromBitcode(id bitcode, NSString *name) {
                     if (cols<2 || cols>4) return false;
                     if (tag=="air.vector_type") dt+=cols-1;
                     else {
-                        if (t.size()<7 || dt==MTLDataTypeInt) return false;
+                        if (t.size()<7 || (dt!=MTLDataTypeFloat && dt!=MTLDataTypeHalf)) return false;
                         unsigned rows=number(t[6]);
                         if (rows<2 || rows>4 || rows!=cols) return false;
                         dt+=4+(cols-2)*3+rows-2;
@@ -1697,6 +1701,11 @@ dispatch_data_t stitchingReflectionFromBitcode(id bitcode, NSString *name) {
             return;
         }
     });
+    if (!result) {
+        // Metal ignores the status and dereferences the data, so describe unsupported types as an empty signature.
+        static constexpr uint32_t kEmpty[] = {0u, 12u, 0u, 0u};
+        result = dispatch_data_create(kEmpty, sizeof(kEmpty), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    }
     return result;
 }
 

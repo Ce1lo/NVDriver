@@ -3509,8 +3509,7 @@ struct NVMTLComputeVariant {
         id bitcode = [function respondsToSelector:@selector(bitcodeData)]
                          ? [static_cast<id<NVMTLFunctionBitcodeSPI>>(function) bitcodeData]
                          : nil;
-        dispatch_data_t signature = stitchingReflectionFromBitcode(bitcode, function.name);
-        completionHandler(signature ? 0ull : 1ull, signature, signature ? nil : @"Unsupported stitching signature");
+        completionHandler(0ull, stitchingReflectionFromBitcode(bitcode, function.name), nil);
         return;
     }
     dispatch_data_t data = embeddedReflection(function);
