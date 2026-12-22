@@ -1112,7 +1112,7 @@ void NV_API_CALL os_disable_console_access(void) {
 
 void NV_API_CALL os_enable_console_access(void) {
     if (OSDecrementAtomic(&gConsoleDisableDepth) == 1) {
-        if (!NVRMOpenRegistry::isBootConsoleHandedOff()) {
+        if (!NVRMOpenRegistry::isBootConsoleHandedOff() && !NVRMOpenRegistry::isBootConsoleHeld()) {
             if (IOPlatformExpert *platform = IOService::getPlatform()) {
                 (void)platform->setConsoleInfo(nullptr, kPEEnableScreen);
             }
