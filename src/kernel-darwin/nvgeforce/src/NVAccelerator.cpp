@@ -1889,7 +1889,7 @@ bool NVAccelerator::allocVramSubAlloc(uint64_t sizeBytes,
         _rmAdapter == nullptr ||
         _pagingChannel == nullptr ||
         sizeBytes == 0 ||
-        sizeBytes > kVramSubAllocMaxBytes ||
+        sizeBytes > NV_VRAM_SUBALLOC_MAX_BYTES ||
         outRmMem == nullptr ||
         outDesc == nullptr ||
         outOffset == nullptr ||
@@ -3155,6 +3155,7 @@ void NVAccelerator::publishPropertyMirror() {
         "NVBar1Length",
         "NVBar1WcRingCap",
         "NVCompressionSupported",
+        "NVZcullInfo",
         "NVChannelResetGen",
         "NVClassGpfifo",
         "NVClassEng3D",
@@ -3249,6 +3250,8 @@ void NVAccelerator::applyAcceleratorProperties() {
     setProperty("NVHasTensorCores", hasTensorCores ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("NVBar1Length", static_cast<uint64_t>(_gpuInfo.bar1Length), 64);
     setProperty("NVBar1WcRingCap", static_cast<uint64_t>(_gpuInfo.bar1WcBudgetBytes), 64);
+    if (_gpuInfo.zcull.subregionCount)
+        setProperty("NVZcullInfo", &_gpuInfo.zcull, sizeof(_gpuInfo.zcull));
     setProperty("NVCompressionSupported", (_gpuInfo.compressionSupported != 0) ? kOSBooleanTrue : kOSBooleanFalse);
     {
         NVScopedLock properties(_propertyLock);

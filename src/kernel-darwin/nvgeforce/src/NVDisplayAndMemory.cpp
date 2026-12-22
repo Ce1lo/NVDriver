@@ -10,10 +10,12 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IORangeAllocator.h>
+#include <nvidia/hwref/turing/tu102/dev_mmu.h>
 #ifdef DEBUG
 #include <pexpert/pexpert.h>
 #endif
 
+#include "../../../NVGpuCapabilities.h"
 #include "NVGeForce/NVDisplayAndMemory.hpp"
 #include "NVGeForce/NVAccelerator.hpp"
 #include "NVGeForce/NVCommandQueue.hpp"
@@ -1724,28 +1726,21 @@ NVChannel *NVTask::acquireFallbackChannel() {
 }
 
 uint64_t NVTask::allocate(IOAccelMemoryMap const *map) {
-    if (map) {
-        auto *mutMap = const_cast<IOAccelMemoryMap *>(map);
-        const bool isFixed = (accelMemMapFlagsHi(map) & 0x40U) != 0;
-        if (!isFixed) {
-            const uint64_t len = map->getLength();
-            uint64_t wantAlign = 0;
-            // Align regardless of initial backing so sysmem <-> vidmem redirects preserve huge/big page alignment.
-            if (len >= kHugePageSizeBytes && (len & kHugePageMask) == 0) {
-                wantAlign = kHugePageSizeBytes;
-            } else if (len >= kBigPageSizeBytes) {
-                wantAlign = kBigPageSizeBytes;
-            }
-            if (wantAlign != 0) {
-                uint64_t &alignField = accelMemMapAlign(mutMap);
-                const uint64_t savedAlign = alignField;
-                if (savedAlign < wantAlign) {
-                    alignField = wantAlign;
-                }
-                const uint64_t addr = super::allocate(map);
-                alignField = savedAlign;
+    static constexpr uint8_t kFixedAddress = 1U << 6;
+    if (map && !(accelMemMapFlagsHi(map) & kFixedAddress)) {
+        const uint64_t len = map->getLength();
+        uint64_t &alignment = accelMemMapAlign(const_cast<IOAccelMemoryMap *>(map));
+        const uint64_t saved = alignment;
+        // Preserve the caller's minimum alignment if the preferred VA range is exhausted.
+        constexpr uint64_t pages[] {kHugePageSizeBytes, kBigPageSizeBytes};
+        for (uint64_t page : pages) {
+            if (saved >= page || len < page || (page == kHugePageSizeBytes && (len & kHugePageMask)))
+                continue;
+            alignment = page;
+            const uint64_t addr = super::allocate(map);
+            alignment = saved;
+            if (addr)
                 return addr;
-            }
         }
     }
     return super::allocate(map);
@@ -1942,6 +1937,7 @@ bool NVResource::initialize(IOAccelNewResourceArgs *args, unsigned long long arg
         if (vendor[0] == kNVResArgsMagic) {
             constexpr uint32_t userFlags = kNVResFlagBar1CpuVisible |
                                            kNVResFlagCompressed |
+                                           kNVResFlagBlockLinear |
                                            kNVResFlagLinearShadow |
                                            kNVResFlagDepthZ16 |
                                            kNVResFlagDepthZ24S8 |
@@ -3452,6 +3448,31 @@ void NVResource::sharedRelease(IOAccelShared2 *shared) {
     super::sharedRelease(shared);
 }
 
+static bool isCompressedKind(uint32_t kind) {
+    switch (kind) {
+    case NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE:
+    case NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC:
+    case NV_MMU_PTE_KIND_Z16_COMPRESSIBLE_DISABLE_PLC:
+    case NV_MMU_PTE_KIND_S8Z24_COMPRESSIBLE_DISABLE_PLC:
+    case NV_MMU_PTE_KIND_ZF32_X24S8_COMPRESSIBLE_DISABLE_PLC:
+    case NV_MMU_PTE_KIND_S8_COMPRESSIBLE_DISABLE_PLC:
+    case NV_MMU_PTE_KIND_Z24S8_COMPRESSIBLE_DISABLE_PLC:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool NVResource::matchesPreparedKind(NVRMVASpaceHandle *vas, uint32_t expectedKind) const {
+    if (!vas || !isCompressedKind(expectedKind) || !accelResPrepCount(this) || _fallenBackToSysMem)
+        return false;
+    auto *memory = OSDynamicCast(NVVidMemory, accelResMemory(this));
+    if (!memory)
+        return false;
+    NVScopedLock guard(memory->_mapLock);
+    return memory->verifiedKindLocked(vas) == expectedKind;
+}
+
 bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned int *outSize) {
     const uint8_t resType = accelResType(this);
     if (resType == 0x04U) {
@@ -3479,23 +3500,22 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
         info.flags |= kNVResInfoFlagBar1Mapped;
     }
 
+    NVMappingSnapshot snapshot;
+    if ((_nvResFlags & kNVResFlagCompressed) && !snapshot.acquire(_migrationActive))
+        return false;
     auto *vidMem = OSDynamicCast(NVVidMemory, accelResMemory(this));
-    if (!vidMem && _savedVidMem) {
+    if (!vidMem && !(_nvResFlags & kNVResFlagCompressed))
         vidMem = _savedVidMem;
-    }
-    if (vidMem != nullptr) {
+    if (vidMem) {
+        NVScopedLock guard(vidMem->_mapLock);
         info.flags |= kNVResInfoFlagVram;
-        if (vidMem->getRmMemory() != nullptr) {
-            info.sizeBytes = vidMem->getLogicalSizeBytes();
-            info.pteKind = vidMem->getPteKind();
-            if (vidMem->isCompressed()) {
+        info.sizeBytes = vidMem->getRmMemory() ? vidMem->getLogicalSizeBytes() : vidMem->getLength();
+        const uint32_t kind = vidMem->verifiedKindLocked(nullptr);
+        if (kind != NV_MMU_PTE_KIND_INVALID && !_fallenBackToSysMem) {
+            info.pteKind = kind;
+            info.flags |= kNVResInfoFlagPteVerified;
+            if (isCompressedKind(kind))
                 info.flags |= kNVResInfoFlagCompressed;
-            }
-        } else {
-            info.sizeBytes = vidMem->getLength();
-            if ((_nvResFlags & kNVResFlagCompressed) != 0) {
-                info.flags |= kNVResInfoFlagCompressed;
-            }
         }
     }
     if (_linearShadowInfo != nullptr) {
@@ -3749,6 +3769,32 @@ bool NVVidMemory::init(
     return true;
 }
 
+bool NVVidMemory::isPrivateAllocation() {
+    constexpr uint32_t excluded =
+        kNVResFlagBar1CpuVisible | kNVResFlagLinearShadow | kNVResFlagStatusPage | kNVResFlagScanout;
+    auto *owner = accelVidMemOwnerRes(this);
+    return !(_nvResFlags & excluded) && owner && !accelDevCacheSurface(owner) && !accelResSysMemory(owner);
+}
+
+IOAccelMemoryMap *NVVidMemory::createMappingInTaskAtAddressLength(IOAccelTask *task,
+                                                                  unsigned int options,
+                                                                  unsigned long long address,
+                                                                  unsigned long long length) {
+    NVExternalMapOperation guard(_accel);
+    auto *map = super::createMappingInTaskAtAddressLength(task, options, address, length);
+    // Publish a verified kind before the first render pass without retaining a submission pin.
+    constexpr uint32_t required = kNVResFlagCompressed | kNVResFlagBlockLinear;
+    if (map &&
+        task &&
+        (_nvResFlags & required) == required &&
+        isPrivateAllocation() &&
+        map->getGPUVirtualAddress() &&
+        map->getLength() == getLength() &&
+        map->prepare())
+        map->complete();
+    return map;
+}
+
 void NVVidMemory::unwire() {
     // Eviction borrows the object until list removal. free() already owns final teardown.
     if (_freeing) {
@@ -3832,6 +3878,31 @@ void NVVidMemory::finishBindingOpLocked() {
     }
 }
 
+bool NVVidMemory::readResetGeneration(uint32_t &generation) const {
+    const auto *base = static_cast<const uint8_t *>(_accel->getStampCpuPtr());
+    if (!base || NVAccelerator::kNVGlobalResetGenOff + sizeof(generation) > _accel->getStampMemSize())
+        return false;
+    generation = __atomic_load_n(reinterpret_cast<const uint32_t *>(base + NVAccelerator::kNVGlobalResetGenOff),
+                                 __ATOMIC_ACQUIRE);
+    return true;
+}
+
+uint32_t NVVidMemory::verifiedKindLocked(NVRMVASpaceHandle *vas) const {
+    // A resource-wide answer is only unambiguous for one live, exclusive task mapping.
+    if (!_rmMem || _retiring || _unwiring || _purgeable || _bindingFault || _bindingOps || _bindingCount != 1)
+        return NV_MMU_PTE_KIND_INVALID;
+    const Binding &binding = _bindings[0];
+    uint32_t generation;
+    if (!binding.map ||
+        !binding.vas ||
+        (vas && (binding.vas != vas || !binding.map->getPrepareCount())) ||
+        binding.kind == NV_MMU_PTE_KIND_INVALID ||
+        !readResetGeneration(generation) ||
+        generation != binding.resetGeneration)
+        return NV_MMU_PTE_KIND_INVALID;
+    return binding.kind;
+}
+
 bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gpuVa, uint64_t length) {
     lockMaps();
     if (!map ||
@@ -3850,11 +3921,28 @@ bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gp
     ++_bindingOps;
     auto *rm = _rmMem;
     const uint64_t offset = _rmSubOffset;
+    constexpr uint32_t excluded = kNVResFlagBar1CpuVisible | kNVResFlagLinearShadow | kNVResFlagScanout;
+    const uint32_t purgeGeneration = _purgeGeneration;
+    const bool candidate = vas &&
+                           !_purgeable &&
+                           (_nvResFlags & kNVResFlagCompressed) &&
+                           !(_nvResFlags & excluded) &&
+                           !isSubAllocated() &&
+                           !offset &&
+                           length == getLength();
     unlockMaps();
 
     auto *adapter = _accel->getRmAdapter();
+    uint32_t generation = 0;
+    const bool verify = candidate && readResetGeneration(generation);
     uint64_t actual = 0;
     const IOReturn result = nvrm_kpi_map_gpu_va(adapter, vas, rm, gpuVa, offset, length, 0, &actual);
+    uint32_t kind = NV_MMU_PTE_KIND_INVALID;
+    if (verify &&
+        result == kIOReturnSuccess &&
+        actual == gpuVa &&
+        nvrm_kpi_query_mapping_kind(adapter, vas, gpuVa, length, &kind) != kIOReturnSuccess)
+        kind = NV_MMU_PTE_KIND_INVALID;
     lockMaps();
     bool accepted = false;
     if (result == kIOReturnSuccess && actual) {
@@ -3872,7 +3960,9 @@ bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gp
         }
         if (actual) {
             nvrm_kpi_vaspace_retain(vas);
-            _bindings[_bindingCount++] = Binding {accepted ? map : nullptr, vas, actual};
+            if (!accepted || purgeGeneration != _purgeGeneration)
+                kind = NV_MMU_PTE_KIND_INVALID;
+            _bindings[_bindingCount++] = Binding {accepted ? map : nullptr, vas, actual, kind, generation};
             if (accepted) {
                 map->_mappedGpuVa = actual;
                 __atomic_store_n(&map->_boundVidObj, this, __ATOMIC_RELEASE);
@@ -3905,7 +3995,7 @@ bool NVVidMemory::unbindTask(NVMemoryMap *map) {
         lockMaps();
         if (!ok) {
             // Keep the failed translation and its address space until physical retirement retries it.
-            _bindings[_bindingCount++] = Binding {nullptr, binding.vas, binding.gpuVa};
+            _bindings[_bindingCount++] = Binding {nullptr, binding.vas, binding.gpuVa, NV_MMU_PTE_KIND_INVALID, 0};
             _bindingFault = true;
         }
         finishBindingOpLocked();
@@ -3937,8 +4027,16 @@ IOReturn NVVidMemory::setPurgeable(unsigned int state, unsigned int *outPrev) {
     if (rc != kIOReturnSuccess) {
         return rc;
     }
-    // State 2 = NonVolatile: eagerly re-wire purged VRAM, evicting idle VRAM if needed.
-    if (state == 2U && _rmMem == nullptr) {
+    if ((_nvResFlags & kNVResFlagCompressed) && state != kIOMemoryPurgeableKeepCurrent) {
+        NVScopedLock guard(_mapLock);
+        _purgeable = state != kIOMemoryPurgeableNonVolatile;
+        if (_purgeable) {
+            ++_purgeGeneration;
+            for (uint32_t i = 0; i < _bindingCount; ++i)
+                _bindings[i].kind = NV_MMU_PTE_KIND_INVALID;
+        }
+    }
+    if (state == kIOMemoryPurgeableNonVolatile && _rmMem == nullptr) {
         (void)wire();
         if (_rmMem == nullptr && _accel != nullptr) {
             if (_accel->freeToPrepareMemory(this)) {
@@ -3981,7 +4079,7 @@ bool NVVidMemory::allocPhysical() {
                                                   kNVResFlagStencilS8 |
                                                   kNVResFlagBlockLinear |
                                                   kNVResFlagScanout;
-    if ((resFlags & kNonSubAllocFlags) == 0 && len <= NVAccelerator::kVramSubAllocMaxBytes) {
+    if ((resFlags & kNonSubAllocFlags) == 0 && len <= NV_VRAM_SUBALLOC_MAX_BYTES) {
         NVRMMemoryHandle *slabRm = nullptr;
         NVRMMemoryDesc slabDesc {};
         uint64_t subOffset = 0;
@@ -4044,6 +4142,8 @@ bool NVVidMemory::allocPhysical() {
         allocFlags |= NVRM_MEM_FLAG_SCANOUT | NVRM_MEM_FLAG_CONTIGUOUS;
         allocFlags &= ~NVRM_MEM_FLAG_COMPRESSED;
     }
+    if (isPrivateAllocation())
+        allocFlags |= NVRM_MEM_FLAG_ALLOW_4K;
     if ((resFlags & kNVResFlagBar1CpuVisible) == 0 && len >= kHugePageSizeBytes && (len & kHugePageMask) == 0) {
         allocFlags |= NVRM_MEM_FLAG_HUGE_PAGE;
     }

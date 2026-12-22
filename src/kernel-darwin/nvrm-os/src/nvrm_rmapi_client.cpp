@@ -56,7 +56,9 @@ extern NvBool NV_API_CALL os_is_administrator(void);
 #include <ctrl/ctrl0073/ctrl0073specific.h>
 #include <ctrl/ctrl0073/ctrl0073system.h>
 #include <ctrl/ctrl0073/ctrl0073dp.h>
+#include <ctrl/ctrl0080/ctrl0080dma.h>
 #include <ctrl/ctrl0080/ctrl0080fb.h>
+#include <ctrl/ctrl0080/ctrl0080fifo.h>
 #include <ctrl/ctrl0080/ctrl0080gpu.h>
 #include <ctrl/ctrl2080/ctrl2080bios.h>
 #include <ctrl/ctrl2080/ctrl2080ce.h>
@@ -75,6 +77,7 @@ extern NvBool NV_API_CALL os_is_administrator(void);
 #include <ctrl/ctrla06c.h>
 #include <ctrl/ctrla06f/ctrla06fgpfifo.h>
 #include <ctrl/ctrlc36f.h>
+#include <swref/published/turing/tu102/dev_mmu.h>
 #define RUSD_CUSTOM_INTRINSICS 1
 static inline void RusdFenceFunction(void) { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
 static inline void RusdCopyFunction(void *pDst, const void *pSrc, NvLength size) { memcpy(pDst, pSrc, size); }
@@ -139,6 +142,7 @@ struct NVRMMemoryHandle {
     volatile SInt32 refCount;
     bool cpuMapped;
     bool uncachedImport;
+    bool smallPages;
 };
 
 struct NVRMChannelHandle {
@@ -151,6 +155,10 @@ struct NVRMChannelHandle {
     NvHandle hPushbufMem;
     NvHandle hPushbufVirt;
     NvHandle hUserdMem;
+    NVRMChannelHandle *nextDeferred;
+    NVRMMemoryHandle *zcullMemory;
+    uint64_t zcullMapBase;
+    bool zcullReady;
     NvHandle hEngineObjs[4];
     uint32_t engineObjCount;
     NvHandle hVirtCtx;
@@ -180,6 +188,8 @@ namespace NVRMOpenRegistry {
 static constexpr uint32_t kChannelPushbufBytes = 256U * 1024U;
 static constexpr uint32_t kErrorNotifierBytes = 4096U;
 static constexpr uint64_t kExtendedBaseAlign = 1ULL << 29;
+static constexpr uint64_t kSmallPageSizeBytes = 4ULL << 10;
+static constexpr uint64_t kBigPageSizeBytes = NV_VASPACE_BIG_PAGE_SIZE_64K;
 static constexpr uint64_t kHugePageSizeBytes = 2ULL << 20;
 static constexpr uint64_t kHugePageMask = kHugePageSizeBytes - 1ULL;
 
@@ -477,6 +487,21 @@ static void readRusdClockPower(NV00DE_SHARED_DATA *rusd, NVRMGpuTelemetry *outTe
     }
 }
 
+static bool disableRusdPollingLocked(NVRMOpenAdapter *adapter) {
+    // A failed mask update restores the previous request in RM.
+    NV00DE_CTRL_REQUEST_DATA_POLL_PARAMS off {};
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        if (rmControl(adapter->rmClient, adapter->rmRusd, NV00DE_CTRL_CMD_REQUEST_DATA_POLL, &off, sizeof(off)) ==
+            NV_OK) {
+            adapter->rusdDisablePending = false;
+            return true;
+        }
+    }
+    adapter->rusdDisablePending = true;
+    adapter->rmLiveTelemetryNs = 0;
+    return false;
+}
+
 IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry, bool queryLive) {
     if (adapter == nullptr || outTelemetry == nullptr) {
         return kIOReturnBadArgument;
@@ -499,13 +524,15 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
         return kIOReturnNotReady;
     }
 
-    IOLockLock(adapter->rmTelemetryLock);
+    NVScopedLock guard(adapter->rmTelemetryLock);
     if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
         adapter->rmSubDevice == 0 ||
         __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
-        IOLockUnlock(adapter->rmTelemetryLock);
         return kIOReturnNotReady;
     }
+
+    if (adapter->rusdDisablePending && !disableRusdPollingLocked(adapter))
+        return kIOReturnIOError;
 
     auto *rusd = static_cast<NV00DE_SHARED_DATA *>(__atomic_load_n(&adapter->rmRusdMap, __ATOMIC_ACQUIRE));
     const uint64_t nowNs = monotonicNowNs();
@@ -515,7 +542,6 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
         (nowNs - adapter->rmLiveTelemetryNs) < kLiveTelemetryCoalesceNs) {
         *outTelemetry = adapter->rmLiveTelemetryCache;
         readRusdNonPolling(rusd, outTelemetry);
-        IOLockUnlock(adapter->rmTelemetryLock);
         return kIOReturnSuccess;
     }
 
@@ -621,8 +647,6 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
         }
     }
 
-    // Pulse RUSD strictly on demand for missing clock/power domains, then immediately clear back to 0 so idle stays
-    // poll-free.
     if (adapter->rmRusd != 0 && rusd != nullptr && !adapter->rusdPollUnsupported) {
         uint64_t wantMask = 0ULL;
         if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_CLOCKS) == 0) {
@@ -640,9 +664,11 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
                 adapter->rusdPollUnsupported = true;
             } else if (pollSt == NV_OK) {
                 readRusdClockPower(rusd, outTelemetry);
-                NV00DE_CTRL_REQUEST_DATA_POLL_PARAMS pollOff {};
-                pollOff.polledDataMask = 0ULL;
-                (void)rmControl(hClient, adapter->rmRusd, NV00DE_CTRL_CMD_REQUEST_DATA_POLL, &pollOff, sizeof(pollOff));
+                if (!disableRusdPollingLocked(adapter)) {
+                    memset(outTelemetry, 0, sizeof(*outTelemetry));
+                    NVRM_LOG("Failed to stop on-demand RUSD polling");
+                    return kIOReturnIOError;
+                }
             }
         }
     }
@@ -650,7 +676,6 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
     readRusdNonPolling(rusd, outTelemetry);
     adapter->rmLiveTelemetryCache = *outTelemetry;
     adapter->rmLiveTelemetryNs = monotonicNowNs();
-    IOLockUnlock(adapter->rmTelemetryLock);
     return kIOReturnSuccess;
 }
 
@@ -803,6 +828,50 @@ static bool coversBar1Mapping(uint64_t base, uint64_t length, uint64_t address, 
            address - base <= length - size;
 }
 
+static void queryZcullInfo(NVRMOpenAdapter *adapter) {
+    NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS info {};
+    adapter->info.zcull = NVRMZcullInfo {};
+    constexpr uint32_t maxSubregions = 16;
+    if (!adapter->info.classes.clsEng3D ||
+        rmControl(adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_GR_GET_ZCULL_INFO, &info, sizeof(info)) !=
+            NV_OK ||
+        !info.widthAlignPixels ||
+        !info.heightAlignPixels ||
+        !info.pixelSquaresByAliquots ||
+        !info.aliquotTotal ||
+        info.aliquotTotal > UINT16_MAX ||
+        !info.zcullRegionByteMultiplier ||
+        !info.zcullRegionHeaderSize ||
+        !info.zcullSubregionHeaderSize ||
+        !info.subregionCount ||
+        info.subregionCount > maxSubregions ||
+        !info.subregionWidthAlignPixels ||
+        !info.subregionHeightAlignPixels ||
+        uint64_t(info.aliquotTotal) * info.zcullRegionByteMultiplier +
+                info.zcullRegionHeaderSize +
+                info.zcullSubregionHeaderSize >
+            UINT32_MAX)
+        return;
+    static_assert(sizeof(info) == sizeof(adapter->info.zcull));
+    memcpy(&adapter->info.zcull, &info, sizeof(info));
+}
+
+// Noncontiguous VRAM can cross regions where RM silently substitutes an uncompressed PTE kind.
+static bool uniformCompressionSupport(const NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS &regions) {
+    if (regions.numFBRegions > NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_MAX_ENTRIES)
+        return false;
+    bool usable = false;
+    for (uint32_t i = 0; i < regions.numFBRegions; ++i) {
+        const auto &region = regions.fbRegion[i];
+        if (region.bProtected)
+            continue;
+        if (!region.supportCompressed)
+            return false;
+        usable = true;
+    }
+    return usable;
+}
+
 static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *adapter) {
     const NvHandle hClient = adapter->rmClient;
     const NvHandle hDevice = adapter->rmDevice;
@@ -918,10 +987,11 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
         }
     }
 
-    // Query live engine list and SMC/MIG state from GSP-RM across Turing through Blackwell.
+    queryZcullInfo(adapter);
+
     adapter->copyEngineCount = 0;
     adapter->asyncCopyEngineCount = 0;
-    adapter->grEngineCount = 0;
+    adapter->secondaryGrEngineCount = 0;
     adapter->info.nvdecEngineCount = 0;
     adapter->info.nvencEngineCount = 0;
     adapter->info.asyncComputeSupported = 0;
@@ -945,8 +1015,10 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
                         NV2080_CTRL_CE_GET_CAP(ceCaps.capsTbl, NV2080_CTRL_CE_CAPS_CE_SYSMEM)) {
                         adapter->asyncCopyEngines[adapter->asyncCopyEngineCount++] = eng;
                     }
-                } else if (NV2080_ENGINE_TYPE_IS_GR(eng) && adapter->grEngineCount < kNVRMMaxGrEngines) {
-                    adapter->grEngines[adapter->grEngineCount++] = eng;
+                } else if (NV2080_ENGINE_TYPE_IS_GR(eng) &&
+                           eng != NV2080_ENGINE_TYPE_GR0 &&
+                           adapter->secondaryGrEngineCount < kNVRMMaxGrEngines) {
+                    adapter->secondaryGrEngines[adapter->secondaryGrEngineCount++] = eng;
                 } else if (NV2080_ENGINE_TYPE_IS_NVDEC(eng) &&
                            adapter->info.classes.clsNvdec &&
                            adapter->info.nvdecEngineCount < NV2080_ENGINE_TYPE_NVDEC_SIZE) {
@@ -960,8 +1032,8 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
         }
         IOFree(engParams, sizeof(NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS));
     }
-    if (adapter->grEngineCount > 1U) {
-        // Secondary GR engines require a MIG subscription when SMC mode is active; only expose when usable.
+    if (adapter->secondaryGrEngineCount) {
+        // SMC mode requires a MIG subscription for secondary GR engines.
         auto *gpuInfoParams =
             static_cast<NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *>(IOMallocZero(sizeof(NV2080_CTRL_GPU_GET_INFO_V2_PARAMS)));
         if (gpuInfoParams != nullptr) {
@@ -1042,7 +1114,14 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
     if (rmControl(hClient, hDevice, NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, &cbcInfo, sizeof(cbcInfo)) == NV_OK &&
         cbcInfo.Size > 0 &&
         cbcInfo.MaxCompbitLine > 0) {
-        adapter->info.compressionSupported = 1U;
+        using Regions = NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS;
+        auto *regions = static_cast<Regions *>(IOMallocZero(sizeof(Regions)));
+        if (regions) {
+            if (rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO, regions, sizeof(*regions)) ==
+                NV_OK)
+                adapter->info.compressionSupported = uniformCompressionSupport(*regions);
+            IOFree(regions, sizeof(*regions));
+        }
     }
 
     // Query live GPU product name from GSP-RM across Turing through Blackwell.
@@ -1302,6 +1381,7 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     adapter->pmumonClkUnsupported = false;
     adapter->gpumonUtilUnsupported = false;
     adapter->rusdPollUnsupported = false;
+    adapter->rusdDisablePending = false;
     __atomic_store_n(&adapter->rmClientReady, true, __ATOMIC_RELEASE);
     NVRM_DBG("RMAPI client ready (client=0x%x dev=%u gpfifo=0x%04X usermode=%u vram=%llu MiB bar1Wc=%llu MiB cbc=%u "
              "copyEngines=%u)",
@@ -1325,10 +1405,11 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
     __atomic_store_n(&adapter->rmClientReady, false, __ATOMIC_RELEASE);
     void *rusdMap = nullptr;
     if (adapter->rmTelemetryLock != nullptr) {
-        IOLockLock(adapter->rmTelemetryLock);
+        NVScopedLock guard(adapter->rmTelemetryLock);
+        if (adapter->rusdDisablePending && !disableRusdPollingLocked(adapter))
+            NVRM_LOG("RUSD polling still enabled at RM object teardown");
         adapter->rmLiveTelemetryNs = 0;
         rusdMap = __atomic_exchange_n(&adapter->rmRusdMap, nullptr, __ATOMIC_ACQ_REL);
-        IOLockUnlock(adapter->rmTelemetryLock);
     } else {
         rusdMap = __atomic_exchange_n(&adapter->rmRusdMap, nullptr, __ATOMIC_ACQ_REL);
     }
@@ -1399,7 +1480,18 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
         rmFreeObj(hClient, hClient, adapter->rmDevice);
         adapter->rmDevice = 0;
     }
-    rmFreeObj(hClient, hClient, hClient);
+    if (rmFreeObj(hClient, hClient, hClient) == NV_OK) {
+        auto *ch = __atomic_exchange_n(&adapter->deferredChannels, nullptr, __ATOMIC_ACQ_REL);
+        while (ch) {
+            auto *next = ch->nextDeferred;
+            rmMemoryRelease(adapter, ch->zcullMemory);
+            rmVaspaceFree(adapter, ch->vaspace);
+            IOFree(ch, sizeof(*ch));
+            ch = next;
+        }
+    } else {
+        NVRM_LOG("RM client teardown unconfirmed");
+    }
     adapter->rmClient = 0;
 }
 
@@ -1528,7 +1620,7 @@ static void releaseBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes, uint32
 static NV_STATUS allocVidmemObject(NVRMOpenAdapter *adapter,
                                    NvHandle hMem,
                                    uint64_t alignedSize,
-                                   bool tryHuge,
+                                   uint64_t pageAlign,
                                    bool contiguous,
                                    bool gpuCached,
                                    bool compressed,
@@ -1537,7 +1629,7 @@ static NV_STATUS allocVidmemObject(NVRMOpenAdapter *adapter,
                                    uint32_t depthFlags,
                                    NV_MEMORY_ALLOCATION_PARAMS *outParams) {
     memset(outParams, 0, sizeof(*outParams));
-    const uint64_t pageAlign = tryHuge ? kHugePageSizeBytes : 65536ULL;
+    const bool tryHuge = pageAlign == kHugePageSizeBytes;
     const uint64_t allocSize = (alignedSize + pageAlign - 1ULL) & ~(pageAlign - 1ULL);
     outParams->owner = 0x4E564F53U;
     outParams->type = scanout ? NVOS32_TYPE_PRIMARY : NVOS32_TYPE_IMAGE;
@@ -1545,7 +1637,9 @@ static NV_STATUS allocVidmemObject(NVRMOpenAdapter *adapter,
     outParams->alignment = pageAlign;
     outParams->flags = NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE | NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT;
     outParams->attr = DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) |
-                      (tryHuge ? DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _HUGE) : DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG)) |
+                      (tryHuge                          ? DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _HUGE)
+                       : pageAlign == kBigPageSizeBytes ? DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG)
+                                                        : DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB)) |
                       DRF_DEF(OS32, _ATTR, _COHERENCY, _WRITE_COMBINE);
     if (tryHuge) {
         outParams->attr2 |= DRF_DEF(OS32, _ATTR2, _PAGE_SIZE_HUGE, _2MB);
@@ -1634,7 +1728,7 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
     NV_STATUS st = NV_ERR_GENERIC;
 
     if ((flags & NVRM_MEM_FLAG_VIDMEM) != 0) {
-        uint32_t effectiveFlags = flags;
+        uint32_t effectiveFlags = flags & ~NVRM_MEM_FLAG_ALLOW_4K;
         const bool wantBar1Cpu = ((flags & NVRM_MEM_FLAG_CPU_VISIBLE) != 0);
         const bool wantScanout = ((flags & NVRM_MEM_FLAG_SCANOUT) != 0);
         const bool wantBlockLinear = ((flags & NVRM_MEM_FLAG_BLOCK_LINEAR) != 0);
@@ -1643,13 +1737,14 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                                !wantScanout &&
                                (flags & NVRM_MEM_FLAG_COMPRESSED) != 0 &&
                                adapter->info.compressionSupported != 0 &&
-                               alignedSize >= 65536ULL);
+                               alignedSize >= kBigPageSizeBytes &&
+                               !(alignedSize & (kBigPageSizeBytes - 1)));
         if (!wantCompressed) {
             effectiveFlags &= ~NVRM_MEM_FLAG_COMPRESSED;
         }
         // BAR1 CPU-visible VRAM stays on 64 KiB BIG pages to match non-ReBAR BAR1 page tables.
         const bool wantHuge =
-            (!wantBar1Cpu && (flags & NVRM_MEM_FLAG_HUGE_PAGE) != 0 && alignedSize >= kHugePageSizeBytes);
+            (!wantBar1Cpu && (flags & NVRM_MEM_FLAG_HUGE_PAGE) != 0 && !(alignedSize & kHugePageMask));
         if (wantScanout) {
             effectiveFlags |= NVRM_MEM_FLAG_CONTIGUOUS;
         }
@@ -1673,73 +1768,32 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
         }
 
         NV_MEMORY_ALLOCATION_PARAMS memParams {};
-        if (wantHuge) {
-            st = allocVidmemObject(adapter,
-                                   hMem,
-                                   alignedSize,
-                                   true,
-                                   wantContig,
-                                   wantGpuCached,
-                                   wantCompressed,
-                                   wantBlockLinear,
-                                   wantScanout,
-                                   depthFlags,
-                                   &memParams);
-            if (st != NV_OK) {
-                effectiveFlags &= ~NVRM_MEM_FLAG_HUGE_PAGE;
-            }
-        } else {
-            effectiveFlags &= ~NVRM_MEM_FLAG_HUGE_PAGE;
-        }
-
-        if (st != NV_OK) {
-            st = allocVidmemObject(adapter,
-                                   hMem,
-                                   alignedSize,
-                                   false,
-                                   wantContig,
-                                   wantGpuCached,
-                                   wantCompressed,
-                                   wantBlockLinear,
-                                   wantScanout,
-                                   depthFlags,
-                                   &memParams);
-        }
-
-        // Fail-closed retry to uncompressed VRAM if CBC allocation is unavailable or exhausted.
+        const auto allocate = [&](uint64_t page) {
+            return allocVidmemObject(adapter,
+                                     hMem,
+                                     alignedSize,
+                                     page,
+                                     wantContig,
+                                     wantGpuCached,
+                                     wantCompressed,
+                                     wantBlockLinear,
+                                     wantScanout,
+                                     depthFlags,
+                                     &memParams);
+        };
+        const auto allocateLarge = [&]() -> NV_STATUS {
+            if (wantHuge && allocate(kHugePageSizeBytes) == NV_OK)
+                return NV_OK;
+            return allocate(kBigPageSizeBytes);
+        };
+        st = allocateLarge();
         if (st != NV_OK && wantCompressed) {
             wantCompressed = false;
             effectiveFlags &= ~NVRM_MEM_FLAG_COMPRESSED;
-            if (wantHuge) {
-                st = allocVidmemObject(adapter,
-                                       hMem,
-                                       alignedSize,
-                                       true,
-                                       wantContig,
-                                       wantGpuCached,
-                                       false,
-                                       wantBlockLinear,
-                                       wantScanout,
-                                       depthFlags,
-                                       &memParams);
-                if (st == NV_OK) {
-                    effectiveFlags |= NVRM_MEM_FLAG_HUGE_PAGE;
-                }
-            }
-            if (st != NV_OK) {
-                st = allocVidmemObject(adapter,
-                                       hMem,
-                                       alignedSize,
-                                       false,
-                                       wantContig,
-                                       wantGpuCached,
-                                       false,
-                                       wantBlockLinear,
-                                       wantScanout,
-                                       depthFlags,
-                                       &memParams);
-            }
+            st = allocateLarge();
         }
+        if (st != NV_OK && (flags & NVRM_MEM_FLAG_ALLOW_4K) && !wantBar1Cpu && !wantContig)
+            st = allocate(kSmallPageSizeBytes);
 
         if (st != NV_OK) {
             if (reservedBar1 != 0) {
@@ -1749,7 +1803,12 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
             return kIOReturnNoMemory;
         }
 
-        if (wantCompressed && DRF_VAL(OS32, _ATTR, _COMPR, memParams.attr) == NVOS32_ATTR_COMPR_NONE) {
+        const uint32_t page = DRF_VAL(OS32, _ATTR, _PAGE_SIZE, memParams.attr);
+        if (page != NVOS32_ATTR_PAGE_SIZE_HUGE)
+            effectiveFlags &= ~NVRM_MEM_FLAG_HUGE_PAGE;
+        handle->smallPages = page == NVOS32_ATTR_PAGE_SIZE_4KB;
+        if (wantCompressed &&
+            (handle->smallPages || DRF_VAL(OS32, _ATTR, _COMPR, memParams.attr) == NVOS32_ATTR_COMPR_NONE)) {
             effectiveFlags &= ~NVRM_MEM_FLAG_COMPRESSED;
         }
 
@@ -2128,13 +2187,10 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
     if (memory->uncachedImport) {
         dmaFlags = FLD_SET_DRF(OS46, _FLAGS, _GPU_CACHEABLE, _NO, dmaFlags);
     }
-    const bool tryHugeMap = ((memory->flags & (NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_HUGE_PAGE)) ==
-                             (NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_HUGE_PAGE)) &&
-                            ((offsetBytes & kHugePageMask) == 0) &&
-                            (fixedGpuVa == 0 || ((fixedGpuVa & kHugePageMask) == 0 && (mapLen & kHugePageMask) == 0));
-    const bool allowBigMap = ((memory->flags & NVRM_MEM_FLAG_VIDMEM) != 0) &&
-                             ((offsetBytes & 0xFFFFULL) == 0) &&
-                             (fixedGpuVa == 0 || ((fixedGpuVa & 0xFFFFULL) == 0 && (mapLen & 0xFFFFULL) == 0));
+    const uint64_t geometry = offsetBytes | fixedGpuVa | mapLen;
+    const bool allowBigMap =
+        (memory->flags & NVRM_MEM_FLAG_VIDMEM) && !memory->smallPages && !(geometry & (kBigPageSizeBytes - 1));
+    const bool tryHugeMap = allowBigMap && (memory->flags & NVRM_MEM_FLAG_HUGE_PAGE) && !(geometry & kHugePageMask);
 
     if (tryHugeMap) {
         dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _HUGE);
@@ -2193,13 +2249,13 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         st = rmMapMemDma(
             adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, offsetBytes, mapLen, dmaFlags, &gpuVa);
     }
-    if (st != NV_OK && tryHugeMap && allowBigMap) {
+    if (st != NV_OK && tryHugeMap) {
         NvU32 bigFlags = (dmaFlags & ~DRF_SHIFTMASK(NVOS46_FLAGS_PAGE_SIZE)) | DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
         gpuVa = fixedGpuVa;
         st = rmMapMemDma(
             adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, offsetBytes, mapLen, bigFlags, &gpuVa);
     }
-    if (st != NV_OK && (tryHugeMap || allowBigMap)) {
+    if (st != NV_OK && allowBigMap) {
         // Fall back to 4 KiB PTEs when remapping at a fixed VA whose PDE block constrains page size.
         NvU32 smallFlags =
             (dmaFlags & ~DRF_SHIFTMASK(NVOS46_FLAGS_PAGE_SIZE)) | DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
@@ -2286,8 +2342,10 @@ static NvU32 translateEngineType(NVRMOpenAdapter *adapter, uint32_t engineType) 
         return adapter->nvencEngines[__atomic_fetch_add(&adapter->nvencEngineCursor, 1U, __ATOMIC_RELAXED) %
                                      adapter->info.nvencEngineCount];
     case NVRM_ENGINE_ASYNC_COMPUTE: {
+        if (!adapter->secondaryGrEngineCount)
+            return NV2080_ENGINE_TYPE_NULL;
         const uint32_t idx = __atomic_fetch_add(&adapter->asyncComputeGrCursor, 1U, __ATOMIC_RELAXED);
-        return adapter->grEngines[1U + (idx % (adapter->grEngineCount - 1U))];
+        return adapter->secondaryGrEngines[idx % adapter->secondaryGrEngineCount];
     }
     case NVRM_ENGINE_GR:
         return NV2080_ENGINE_TYPE_GR0;
@@ -2322,6 +2380,83 @@ static void applyTsgInterleaveLevel(NVRMOpenAdapter *adapter, NVRMChannelHandle 
         ilParams.tsgInterleaveLevel = NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM;
         (void)rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &ilParams, sizeof(ilParams));
     }
+}
+
+static bool releaseZcullMemory(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
+    auto *memory = ch->zcullMemory;
+    if (!memory)
+        return true;
+    if (ch->zcullMapBase) {
+        if (rmMemoryUnmapGpuVa(adapter, ch->vaspace, memory, ch->zcullMapBase) != kIOReturnSuccess)
+            return false;
+        ch->zcullMapBase = 0;
+    }
+    // The channel owns the only reference to this system allocation until RM confirms the free.
+    if (rmFreeObj(adapter->rmClient, adapter->rmDevice, memory->hMemory) != NV_OK)
+        return false;
+    memory->hMemory = 0;
+    rmMemoryRelease(adapter, memory);
+    ch->zcullMemory = nullptr;
+    return true;
+}
+
+static void bindZcull(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
+    NV2080_CTRL_GR_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS props {};
+    props.grRouteInfo.flags = NV2080_CTRL_GR_ROUTE_INFO_FLAGS_TYPE_CHANNEL;
+    props.grRouteInfo.route = ch->hChannel;
+    props.engineId = NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_ZCULL;
+    const auto client = adapter->rmClient;
+    const auto subdevice = adapter->rmSubDevice;
+    if (rmControl(client, subdevice, NV2080_CTRL_CMD_GR_GET_ENGINE_CONTEXT_PROPERTIES, &props, sizeof(props)) !=
+            NV_OK ||
+        !props.bInfoPopulated ||
+        !props.size ||
+        props.size == UINT32_MAX ||
+        !props.alignment ||
+        props.alignment == UINT32_MAX)
+        return;
+
+    const uint64_t length = uint64_t(props.size) + props.alignment - 1;
+    NVRMMemoryDesc desc {};
+    if (rmMemoryAlloc(adapter, length, NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_CACHED, &ch->zcullMemory, &desc) !=
+        kIOReturnSuccess)
+        return;
+    memset(desc.kernelCpuAddr, 0, desc.sizeBytes);
+    __asm__ __volatile__("sfence" ::: "memory");
+    if (rmMemoryMapGpuVa(adapter, ch->vaspace, ch->zcullMemory, 0, 0, 0, 0, &ch->zcullMapBase) != kIOReturnSuccess) {
+        releaseZcullMemory(adapter, ch);
+        return;
+    }
+    const uint64_t base = ch->zcullMapBase;
+    if (!base || base > UINT64_MAX - length)
+        return;
+    NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS bind {};
+    bind.hClient = client;
+    bind.hChannel = ch->hChannel;
+    bind.vMemPtr = ((base + props.alignment - 1) / props.alignment) * props.alignment;
+    bind.zcullMode = NV2080_CTRL_CTXSW_ZCULL_MODE_SEPARATE_BUFFER;
+    // Even an unsuccessful bind may have installed the save address in the context.
+    if (rmControl(client, subdevice, NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, &bind, sizeof(bind)) != NV_OK)
+        return;
+    NV2080_CTRL_GR_GET_CTXSW_MODES_PARAMS modes {};
+    modes.hChannel = ch->hChannel;
+    ch->zcullReady = rmControl(client, subdevice, NV2080_CTRL_CMD_GR_GET_CTXSW_MODES, &modes, sizeof(modes)) == NV_OK &&
+                     modes.zcullMode == NV2080_CTRL_CTXSW_ZCULL_MODE_SEPARATE_BUFFER;
+}
+
+static bool releaseChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
+    const auto client = adapter->rmClient;
+    const auto device = adapter->rmDevice;
+    for (uint32_t i = 0; i < ch->engineObjCount; ++i)
+        rmFreeObj(client, ch->hChannel, ch->hEngineObjs[i]);
+    ch->engineObjCount = 0;
+    if (ch->hChannel && rmFreeObj(client, ch->hTsg ? ch->hTsg : device, ch->hChannel) != NV_OK)
+        return false;
+    ch->hChannel = 0;
+    if (ch->hTsg && rmFreeObj(client, device, ch->hTsg) != NV_OK)
+        return false;
+    ch->hTsg = 0;
+    return releaseZcullMemory(adapter, ch);
 }
 
 static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
@@ -2482,6 +2617,8 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
             return kIOReturnIOError;
         }
     }
+    if (ch->engineType == NVRM_ENGINE_GR && adapter->info.classes.clsEng3D && adapter->info.zcull.subregionCount)
+        bindZcull(adapter, ch);
     return kIOReturnSuccess;
 }
 
@@ -2684,28 +2821,31 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     outInfo->pushbufDwords = ch->pushbufDwords;
     outInfo->clsGpfifo = ch->clsGpfifo;
     outInfo->extendedBaseSupported = adapter->info.extendedBaseSupported;
+    outInfo->zcullReady = &ch->zcullReady;
 
     *outChannel = ch;
     return kIOReturnSuccess;
 }
 
 void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
-    if (ch == nullptr) {
+    if (!ch)
+        return;
+    ch->zcullReady = false;
+    if (!adapter)
+        adapter = ch->adapter;
+    const bool live = adapter && __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE);
+    if (live ? !releaseChannelHwObjects(adapter, ch) : (adapter && adapter->rmClient && ch->zcullMemory)) {
+        // Preserve the VAS and save area until successful RM client destruction.
+        ch->nextDeferred = __atomic_load_n(&adapter->deferredChannels, __ATOMIC_RELAXED);
+        while (!__atomic_compare_exchange_n(
+            &adapter->deferredChannels, &ch->nextDeferred, ch, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        }
+        NVRM_LOG("Channel teardown unconfirmed, retaining channel mappings");
         return;
     }
-    if (adapter != nullptr && adapter->rmClientReady) {
+    if (live) {
         const NvHandle hClient = adapter->rmClient;
         const NvHandle hDevice = adapter->rmDevice;
-
-        for (uint32_t i = 0; i < ch->engineObjCount; ++i) {
-            rmFreeObj(hClient, ch->hChannel, ch->hEngineObjs[i]);
-        }
-        if (ch->hChannel != 0) {
-            rmFreeObj(hClient, (ch->hTsg != 0) ? ch->hTsg : hDevice, ch->hChannel);
-        }
-        if (ch->hTsg != 0) {
-            rmFreeObj(hClient, hDevice, ch->hTsg);
-        }
         if (ch->userdCpuAddr != nullptr) {
             rmUnmapMem(hClient, hDevice, ch->hUserdMem, const_cast<uint32_t *>(ch->userdCpuAddr), 0);
         }
@@ -2736,6 +2876,8 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
         if (ch->hErrorMem != 0) {
             rmFreeObj(hClient, hDevice, ch->hErrorMem);
         }
+    } else {
+        rmMemoryRelease(ch->adapter, ch->zcullMemory);
     }
     rmVaspaceFree(ch->adapter, ch->vaspace);
     IOFree(ch, sizeof(NVRMChannelHandle));
@@ -2786,15 +2928,13 @@ bool rmChannelGetError(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_t
 }
 
 IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_t resetReason, uint32_t *outGpGet) {
-    if (adapter == nullptr || ch == nullptr) {
+    if (ch)
+        ch->zcullReady = false;
+    if (!adapter || !ch)
         return kIOReturnBadArgument;
-    }
-    if (!adapter->rmClientReady) {
+    if (!adapter->rmClientReady)
         return kIOReturnNotReady;
-    }
-
     const NvHandle hClient = adapter->rmClient;
-    const NvHandle hDevice = adapter->rmDevice;
 
     if (ch->hChannel != 0) {
 #ifdef DEBUG
@@ -2860,19 +3000,9 @@ IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_
             NVRM_LOG("Engine reset failed after preemption (0x%x)", status);
             return kIOReturnOffline;
         }
-
-        for (uint32_t i = 0; i < ch->engineObjCount; ++i) {
-            rmFreeObj(hClient, ch->hChannel, ch->hEngineObjs[i]);
-            ch->hEngineObjs[i] = 0;
-        }
-        ch->engineObjCount = 0;
-        rmFreeObj(hClient, (ch->hTsg != 0) ? ch->hTsg : hDevice, ch->hChannel);
-        ch->hChannel = 0;
     }
-    if (ch->hTsg != 0) {
-        rmFreeObj(hClient, hDevice, ch->hTsg);
-        ch->hTsg = 0;
-    }
+    if (!releaseChannelHwObjects(adapter, ch))
+        return kIOReturnIOError;
 
     ch->workSubmitTokenNotif = nullptr;
     if (ch->errorCpuAddr != nullptr) {
@@ -4381,4 +4511,65 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     return kIOReturnSuccess;
 }
 
+}
+
+extern "C" NVRM_EXPORT IOReturn nvrm_kpi_query_mapping_kind(
+    NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, uint64_t gpuVa, uint64_t length, uint32_t *outKind) {
+    if (!adapter || !vaspace || !gpuVa || !length || !outKind || gpuVa > UINT64_MAX - length)
+        return kIOReturnBadArgument;
+    if (!adapter->rmClientReady || !vaspace->hVASpace)
+        return kIOReturnNotReady;
+    using Query = NV0080_CTRL_DMA_GET_PTE_INFO_PARAMS;
+    auto *query = static_cast<Query *>(IOMalloc(sizeof(Query)));
+    if (!query)
+        return kIOReturnNoMemory;
+
+    // One descriptor supplies the kind. Region eligibility was checked at device probe.
+    const uint64_t last = gpuVa + length - 1;
+    uint64_t firstPage = 0;
+    uint32_t kind = 0;
+    bool verified = false;
+    const uint64_t boundaries[] {gpuVa, last};
+    for (const uint64_t cursor : boundaries) {
+        memset(query, 0, sizeof(*query));
+        query->gpuAddr = cursor;
+        query->subDeviceId = adapter->rmSubDeviceInstance;
+        query->skipVASpaceInit = NV_TRUE;
+        query->hVASpace = vaspace->hVASpace;
+        if (NVRMOpenRegistry::rmControl(
+                adapter->rmClient, adapter->rmDevice, NV0080_CTRL_CMD_DMA_GET_PTE_INFO, query, sizeof(*query)) != NV_OK)
+            break;
+        const NV0080_CTRL_DMA_PTE_INFO_PTE_BLOCK *leaf = nullptr;
+        for (const auto &block : query->pteBlocks) {
+            if (!FLD_TEST_DRF(0080_CTRL, _DMA_PTE_INFO, _PARAMS_FLAGS_VALID, _TRUE, block.pteFlags))
+                continue;
+            if (leaf ||
+                !FLD_TEST_DRF(0080_CTRL, _DMA_PTE_INFO, _PARAMS_FLAGS_APERTURE, _VIDEO_MEMORY, block.pteFlags)) {
+                leaf = nullptr;
+                break;
+            }
+            leaf = &block;
+        }
+        if (!leaf || leaf->kind == NV_MMU_PTE_KIND_INVALID || (cursor != gpuVa && leaf->kind != kind))
+            break;
+        const uint64_t page = leaf->pageSize;
+        if (page != PAGE_SIZE &&
+            page != NV_VASPACE_BIG_PAGE_SIZE_64K &&
+            page != NV_VASPACE_BIG_PAGE_SIZE_128K &&
+            page != NVRMOpenRegistry::kHugePageSizeBytes)
+            break;
+        if (((gpuVa | length) & (page - 1)) || (firstPage && page != firstPage))
+            break;
+        kind = leaf->kind;
+        if (firstPage || length == page) {
+            verified = true;
+            break;
+        }
+        firstPage = page;
+    }
+    IOFree(query, sizeof(*query));
+    if (!verified)
+        return kIOReturnIOError;
+    *outKind = kind;
+    return kIOReturnSuccess;
 }
