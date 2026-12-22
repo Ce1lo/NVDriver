@@ -1425,7 +1425,13 @@ void AirToNirConverter::find_escaped_allocas() {
             } else if (inst.op == InstOp::Call && !inst.operands.empty()) {
                 const AirValue *cv = get_value(mod, &fn, inst.operands[0]);
                 const std::string &cn = cv ? cv->name : "";
-                if (cn.find("llvm.lifetime.") != 0 && cn.find("llvm.dbg.") != 0 && cn.find("llvm.invariant.") != 0) {
+                const bool indices = is_tensor_index_operand(cn, oi) &&
+                                     (path.is_counted_array ||
+                                      (!path.steps.empty() && path.steps.back().kind == AllocaStep::ArrayConst));
+                if (cn.find("llvm.lifetime.") != 0 &&
+                    cn.find("llvm.dbg.") != 0 &&
+                    cn.find("llvm.invariant.") != 0 &&
+                    !indices) {
                     escaped_allocas.insert(path.root_alloca);
                 }
             } else {

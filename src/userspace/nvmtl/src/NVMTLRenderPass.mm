@@ -213,6 +213,9 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
     if (!nvmtl_render_pass_is_valid(dev.hwInfo, &rp))
         return nullptr;
     pass->visibilityBuffer = descriptor.visibilityResultBuffer;
+    if (@available(macOS 26.0, *)) {
+        pass->visibilityAccumulate = descriptor.visibilityResultType == MTLVisibilityResultTypeAccumulate;
+    }
     pass->openGLMode = readFlag(descriptor, sel_registerName("openGLModeEnabled"));
     pass->pointCoordYFlip = readFlag(descriptor, sel_registerName("pointCoordYFlipEnabled"));
     MTLRenderPassSampleBufferAttachmentDescriptorArray *buffers = descriptor.sampleBufferAttachments;

@@ -11,6 +11,7 @@
 
 #include "../../../NVGpuCapabilities.h"
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <condition_variable>
 #include <memory>
@@ -274,6 +275,14 @@ static void attachRuntimeMetalProtocols(void) {
     attachProtocolByName("NVMTLBinaryArchive", "MTLBinaryArchiveSPI");
     attachProtocolByName("NVMTLPipelineLibrary", "MTLPipelineLibrary");
     attachProtocolByName("NVMTLPipelineLibrary", "MTLPipelineLibrarySPI");
+    attachProtocolByName("NVMTLTensor", "MTLTensorSPI");
+    attachProtocolByName("NVMTL4CommandQueue", "MTL4CommandQueueSPI");
+    attachProtocolByName("NVMTL4CommandBuffer", "MTL4CommandBufferSPI");
+    attachProtocolByName("NVMTL4ComputeCommandEncoder", "MTL4ComputeCommandEncoderSPI");
+    attachProtocolByName("NVMTL4RenderCommandEncoder", "MTL4RenderCommandEncoderSPI");
+    attachProtocolByName("NVMTL4ArgumentTable", "MTL4ArgumentTableSPI");
+    attachProtocolByName("NVMTL4CommandAllocator", "MTL4CommandAllocatorSPI");
+    attachProtocolByName("NVMTL4Compiler", "MTL4CompilerSPI");
 }
 
 struct NVMTLShaderRange {
@@ -295,6 +304,16 @@ struct NVMTLShaderUpload {
     NVMTLShaderCodeSlice slice {};
     std::condition_variable completed;
     bool done = false;
+};
+
+struct NVMTLWeakObject {
+    __weak id object;
+};
+
+struct NVMTLAddressRange {
+    uint64_t length;
+    const void *owner;
+    __weak NVMTLBuffer *buffer;
 };
 
 @implementation NVMTLDevice {
@@ -324,6 +343,10 @@ struct NVMTLShaderUpload {
     std::vector<NVMTLRenderTemplateRecord> _renderTemplates;
     uint32_t _icbSlmBytesPerLane;
     uint32_t _icbCrsBytesPerWarp;
+    std::mutex _addressLock;
+    std::multimap<uint64_t, NVMTLAddressRange> _addressRanges;
+    uint64_t _longestAddressRange;
+    std::unordered_map<uint32_t, NVMTLWeakObject> _descriptorObjects;
     std::vector<uint32_t> _freeTicSlots;
     uint32_t _nextTicSlot;
     std::vector<uint32_t> _freeTscSlots;
@@ -902,6 +925,99 @@ static uint32_t takeTicSlots(std::vector<uint32_t> &available, uint32_t &next, b
     return slot;
 }
 
+- (uint32_t)allocTicSlots:(uint32_t)count {
+    if (count == 0u || count >= kTicPoolCapacity) {
+        return 0u;
+    }
+    std::lock_guard<std::mutex> lock(_poolLock);
+    if (![self ensureDescriptorPoolLocked] || !_descriptorCpu) {
+        return 0u;
+    }
+    if (_nextTicSlot <= kTicPoolCapacity - count) {
+        const uint32_t slot = _nextTicSlot;
+        _nextTicSlot += count;
+        return slot;
+    }
+    std::sort(_freeTicSlots.begin(), _freeTicSlots.end());
+    for (size_t i = 0u; i + count <= _freeTicSlots.size(); ++i) {
+        const uint32_t slot = _freeTicSlots[i];
+        if (_freeTicSlots[i + count - 1u] == slot + count - 1u) {
+            _freeTicSlots.erase(_freeTicSlots.begin() + i, _freeTicSlots.begin() + i + count);
+            return slot;
+        }
+    }
+    return 0u;
+}
+
+- (void)registerBuffer:(NVMTLBuffer *)buffer address:(uint64_t)address {
+    const uint64_t length = buffer.length;
+    if (!address || !length)
+        return;
+    std::lock_guard<std::mutex> lock(_addressLock);
+    _longestAddressRange = std::max(_longestAddressRange, length);
+    _addressRanges.emplace(address, NVMTLAddressRange {length, (__bridge const void *)buffer, buffer});
+}
+
+- (void)unregisterBuffer:(const void *)buffer address:(uint64_t)address {
+    std::lock_guard<std::mutex> lock(_addressLock);
+    auto range = _addressRanges.equal_range(address);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second.owner == buffer) {
+            _addressRanges.erase(it);
+            return;
+        }
+    }
+}
+
+- (nullable NVMTLBuffer *)bufferForGpuAddress:(uint64_t)address offset:(NSUInteger *)offset {
+    // Declared before the lock: the last release of a buffer re-enters unregisterBuffer.
+    NVMTLBuffer *found = nil;
+    std::vector<NVMTLBuffer *> shorter;
+    uint64_t start = 0u;
+    uint64_t length = 0u;
+    std::lock_guard<std::mutex> lock(_addressLock);
+    for (auto it = _addressRanges.upper_bound(address); it != _addressRanges.begin();) {
+        --it;
+        const uint64_t distance = address - it->first;
+        if (distance >= _longestAddressRange || (found && it->first != start))
+            break;
+        // Aliased heap buffers can share a start. Prefer the one with the most room.
+        if (distance >= it->second.length || it->second.length <= length)
+            continue;
+        NVMTLBuffer *candidate = it->second.buffer;
+        if (!candidate)
+            continue;
+        if (found)
+            shorter.push_back(found);
+        found = candidate;
+        start = it->first;
+        length = it->second.length;
+        *offset = static_cast<NSUInteger>(distance);
+    }
+    return found;
+}
+
+- (void)registerDescriptorObject:(id)object handle:(uint32_t)handle {
+    if (!object || !handle)
+        return;
+    std::lock_guard<std::mutex> lock(_addressLock);
+    _descriptorObjects[handle].object = object;
+}
+
+- (void)unregisterDescriptorHandle:(uint32_t)handle {
+    std::lock_guard<std::mutex> lock(_addressLock);
+    _descriptorObjects.erase(handle);
+}
+
+- (nullable id)descriptorObjectForHandle:(uint32_t)handle {
+    id found = nil;
+    std::lock_guard<std::mutex> lock(_addressLock);
+    auto it = _descriptorObjects.find(handle);
+    if (it != _descriptorObjects.end())
+        found = it->second.object;
+    return found;
+}
+
 - (void)updateTicSlot:(uint32_t)slot descriptor:(const NVMTLTicDesc *)tic {
     if (!tic || slot == 0u || slot >= kTicPoolCapacity) {
         return;
@@ -912,6 +1028,17 @@ static uint32_t takeTicSlots(std::vector<uint32_t> &available, uint32_t &next, b
     }
     const uint32_t off = static_cast<uint32_t>(kTicPoolOffset) + slot * NVMTL_TIC_SIZE;
     memcpy(_descriptorCpu + off, tic, sizeof(*tic));
+    publishDescriptor(_ticPoolGeneration);
+}
+
+- (void)copyTicSlot:(uint32_t)source toSlot:(uint32_t)target {
+    if (!source || !target || source >= kTicPoolCapacity || target >= kTicPoolCapacity)
+        return;
+    std::lock_guard<std::mutex> lock(_poolLock);
+    if (![self ensureDescriptorPoolLocked] || !_descriptorCpu)
+        return;
+    uint8_t *pool = _descriptorCpu + kTicPoolOffset;
+    memcpy(pool + target * NVMTL_TIC_SIZE, pool + source * NVMTL_TIC_SIZE, NVMTL_TIC_SIZE);
     publishDescriptor(_ticPoolGeneration);
 }
 
@@ -2034,9 +2161,6 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (BOOL)supportsSparseHeaps {
     return NO;
 }
-- (BOOL)supportsPlacementSparse {
-    return NO;
-}
 - (BOOL)supportsStatefulDynamicLibraries {
     return NO;
 }
@@ -2047,7 +2171,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return NO;
 }
 - (BOOL)supportsDynamicAttributeStride {
-    return NO;
+    return YES;
 }
 - (BOOL)supportsMSAAStencilResolve {
     return NO;
@@ -2352,10 +2476,126 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     case MTLGPUFamilyMac1:
     case MTLGPUFamilyMac2:
     case MTLGPUFamilyMetal3:
+    case MTLGPUFamilyMetal4:
         return YES;
     default:
         return NO;
     }
+}
+
+- (MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
+    return NVMTLTensorSizeAndAlign(self, descriptor);
+}
+
+- (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                                            error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTLCreateTensorFromDevice(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandQueue>)newMTL4CommandQueue API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandQueue(self, nil, nullptr);
+}
+
+- (nullable id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor
+                                                             error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandQueue(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandAllocator>)newCommandAllocator API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandAllocator(self, nil, nullptr);
+}
+
+- (nullable id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor *)descriptor
+                                                                 error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandAllocator(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandBuffer>)newCommandBuffer API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandBuffer(self);
+}
+
+- (nullable id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)descriptor
+                                                           error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateArgumentTable(self, descriptor, error);
+}
+
+- (nullable id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor
+                                                 error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCompiler(self, descriptor, error);
+}
+
+- (nullable id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor
+                                                       error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCounterHeap(self, descriptor, error);
+}
+
+- (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type API_AVAILABLE(macos(26.0)) {
+    return NVMTL4SizeOfCounterHeapEntry(type);
+}
+
+- (nullable id<MTL4Archive>)newArchiveWithURL:(NSURL *)url
+                                        error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateArchive(self, url, error);
+}
+
+- (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:
+    (MTL4PipelineDataSetSerializerDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreatePipelineDataSetSerializer(self, descriptor);
+}
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4FunctionHandleForBinaryFunction(self, function);
+}
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
+    if (function.functionType != MTLFunctionTypeVisible || function.device != static_cast<id<MTLDevice>>(self))
+        return nil;
+    return static_cast<id<MTLFunctionHandle>>(
+        [[NVMTLFunctionHandle alloc] initWithFunction:function
+                                               device:self
+                                           functionId:visibleFunctionId(function)]);
+}
+
+- (nullable id<MTLTextureViewPool>)newTextureViewPoolWithDescriptor:(MTLResourceViewPoolDescriptor *)descriptor
+                                                              error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateTextureViewPool(self, descriptor, error);
+}
+
+- (BOOL)supportsPlacementSparse {
+    return NO;
+}
+- (BOOL)supportsMTL4CommandQueue {
+    return YES;
+}
+- (BOOL)supportsMTL4Compiler {
+    return YES;
+}
+- (BOOL)supportsMTL4ComputeCommandEncoder {
+    return YES;
+}
+- (BOOL)supportsMTL4RenderCommandEncoder {
+    return YES;
+}
+- (BOOL)supportsMTL4CommandAllocator {
+    return YES;
+}
+- (BOOL)supportsMTL4Counters {
+    return YES;
+}
+- (BOOL)supportsMTL4PSOSpecialization {
+    return YES;
+}
+- (BOOL)supportsMTL4LateBoundRenderTargets {
+    return YES;
+}
+- (BOOL)supportsTensors {
+    return YES;
 }
 
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet {

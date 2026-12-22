@@ -878,6 +878,13 @@ struct NVMTLCommandGeneration {
 - (void)markPushBufferError {
     _generation->pbOverflowError = YES;
 }
+- (void)markReplayError:(NSString *)message {
+    _generation->pbOverflowError = YES;
+    if (!_generation->failure)
+        _generation->failure = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                                   code:MTLCommandBufferErrorInvalidResource
+                                               userInfo:@{NSLocalizedDescriptionKey : message}];
+}
 
 - (void)cancelFenceOperations {
     if (!_generation->fencesPending)
@@ -1514,6 +1521,10 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         if (csb.backingBuffer) {
             [self trackResource:csb.backingBuffer access:reqAcc];
         }
+    } else if ([resource respondsToSelector:@selector(descriptorBuffer)]) {
+        id<NVMTLBufferBacked> tensor = resource;
+        [self trackResource:tensor.backingBuffer access:reqAcc];
+        [self trackResource:tensor.descriptorBuffer access:kNVMTLResAccessRead];
     } else {
         [self addResourceToActiveSegment:resource access:reqAcc];
         if (reqAcc & kNVMTLResAccessRead)
