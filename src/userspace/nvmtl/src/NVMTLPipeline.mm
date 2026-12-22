@@ -3496,12 +3496,21 @@ struct NVMTLComputeVariant {
                   compilerTask:(nullable id)compilerTask
              completionHandler:(void (^)(uint64_t status, dispatch_data_t _Nullable data, NSString *_Nullable error))
                                    completionHandler {
-    (void)options;
     (void)sync;
     (void)pipelineLibrary;
     (void)binaryArchives;
     (void)compilerTask;
     if (!completionHandler) {
+        return;
+    }
+    // Metal parses this request with its stitching deserializer, which aborts on ordinary AIRR data.
+    constexpr NSUInteger kStitchingReflection = 0x20000000u;
+    if (options == kStitchingReflection) {
+        id bitcode = [function respondsToSelector:@selector(bitcodeData)]
+                         ? [static_cast<id<NVMTLFunctionBitcodeSPI>>(function) bitcodeData]
+                         : nil;
+        dispatch_data_t signature = stitchingReflectionFromBitcode(bitcode, function.name);
+        completionHandler(signature ? 0ull : 1ull, signature, signature ? nil : @"Unsupported stitching signature");
         return;
     }
     dispatch_data_t data = embeddedReflection(function);
