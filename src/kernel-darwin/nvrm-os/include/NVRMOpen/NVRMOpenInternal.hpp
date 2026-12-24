@@ -298,6 +298,9 @@ struct NVRMHeadDisplayState {
 
     // The old and submitted slots can both be hardware readers. Coalesce new requests in the third.
     static constexpr uint32_t kAuxSlots = 3U;
+    // Core updates have no completion event. Replaced cursor images stay reserved until a refresh has surely passed.
+    static constexpr uint32_t kCursorSlots = 8U;
+    static constexpr uint64_t kCursorLatchNs = 50000000U;
     struct Cursor {
         uint32_t slot;
         NvS16 x, y;
@@ -309,11 +312,12 @@ struct NVRMHeadDisplayState {
 private:
     Cursor cursor;
     Cursor requestedCursor;
+    uint64_t _cursorFreeNs[kCursorSlots];
 
 public:
-    struct NvKmsKapiMemory *cursorMem[kAuxSlots];
-    struct NvKmsKapiSurface *cursorSurf[kAuxSlots];
-    void *cursorCpu[kAuxSlots];
+    struct NvKmsKapiMemory *cursorMem[kCursorSlots];
+    struct NvKmsKapiSurface *cursorSurf[kCursorSlots];
+    void *cursorCpu[kCursorSlots];
     struct NvKmsKapiMemory *olutMem[kAuxSlots];
     struct NvKmsKapiSurface *olutSurf[kAuxSlots];
     void *olutCpu[kAuxSlots];
@@ -545,6 +549,12 @@ public:
     }
     void requestOlut(const decltype(pendingOlut) &lut) { pendingOlut = lut; }
     bool cursorImageChanged() const { return requestedCursor.slot != cursor.slot; }
+    bool canUpdateCoreCursor(uint64_t nowNs) const {
+        // Leave a free slot for the next image, and another in case that one has to take a flip.
+        const auto slot = requestedCursor.slot;
+        return nowNs >= _cursorFreeNs[(slot + 1U) % kCursorSlots] && nowNs >= _cursorFreeNs[(slot + 2U) % kCursorSlots];
+    }
+    void submitCoreCursor(uint64_t nowNs) { _cursorFreeNs[cursor.slot] = nowNs + kCursorLatchNs; }
     void finishAux(bool accepted) {
         if (accepted) {
             cursor = requestedCursor;
@@ -562,7 +572,7 @@ public:
     }
 
     uint32_t nextOlutSlot() const { return (olutSlot + 1U) % kAuxSlots; }
-    uint32_t nextCursorSlot() const { return (cursor.slot + 1U) % kAuxSlots; }
+    uint32_t nextCursorSlot() const { return (cursor.slot + 1U) % kCursorSlots; }
 
     NvKmsKapiSurface *cursorSurface(const Cursor &state) const {
         return state.valid && state.visible ? cursorSurf[state.slot] : nullptr;

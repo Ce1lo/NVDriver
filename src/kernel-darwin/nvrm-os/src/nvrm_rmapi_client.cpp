@@ -4131,21 +4131,26 @@ IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, stru
     head.configureAux(hc, false);
     hc.flags.olutFpNormScaleChanged = hc.flags.olutChanged;
     const auto &cc = hc.cursorRequestedConfig;
-    // A core-only update has no completion event. Interlock image changes with the primary window.
-    const bool needsFlip = hc.flags.olutChanged || cc.flags.surfaceChanged || hc.flags.vrrEnabledChanged;
-    if (head.flip.busy() && (needsFlip || head.cursorImageChanged())) {
+    // A flip for the image alone would take the refresh from the next frame. Interlock it with the primary window
+    // only when images change faster than their slots are released.
+    const bool coreCursor = cc.flags.surfaceChanged && head.canUpdateCoreCursor(monotonicNowNs());
+    const bool needsFlip =
+        hc.flags.olutChanged || hc.flags.vrrEnabledChanged || (cc.flags.surfaceChanged && !coreCursor);
+    if (head.flip.busy() && (needsFlip || cc.flags.surfaceChanged || head.cursorImageChanged())) {
         return kIOReturnSuccess;
     }
     IOReturn rc = kIOReturnSuccess;
     if (needsFlip && !nvkmsArmPrimaryFlip(adapter, headIndex, dev, hc)) {
         rc = kIOReturnNotReady;
-    } else if (needsFlip || (cc.surface && cc.flags.dstXYChanged)) {
+    } else if (needsFlip || coreCursor || (cc.surface && cc.flags.dstXYChanged)) {
         if (!adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch.cfg, &scratch.reply, NV_TRUE) ||
             scratch.reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
             rc = kIOReturnIOError;
         } else if (needsFlip) {
             head.acceptPresentation(hc);
             head.flip.accept(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX);
+        } else if (coreCursor) {
+            head.submitCoreCursor(monotonicNowNs());
         }
     }
     head.finishAux(rc == kIOReturnSuccess);
