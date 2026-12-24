@@ -1485,6 +1485,11 @@ void AirToNirConverter::find_escaped_allocas() {
                         escaped_allocas.insert(path.root_alloca);
                     continue;
                 }
+                const bool indices = is_tensor_index_operand(cn, oi) &&
+                                     (path.is_counted_array ||
+                                      (!path.steps.empty() && path.steps.back().kind == AllocaStep::ArrayConst));
+                if (indices)
+                    continue;
                 // A helper taking the whole object needs a stable scratch address.
                 const auto target = resolve_module_call(cn);
                 if (opv == path.root_alloca &&
