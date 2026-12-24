@@ -13,9 +13,11 @@ permissions:
 jobs:
   build:
     name: Build
-    runs-on: macos-26-intel
+    runs-on: macos-latest
+    timeout-minutes: 30
     env:
       SIGNING_IDENTITY: Ce1lo NVDriver Software Signing
+      HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
       - uses: actions/checkout@v7
         with:
