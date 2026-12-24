@@ -13,11 +13,10 @@ permissions:
 jobs:
   build:
     name: Build
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 30
     env:
       SIGNING_IDENTITY: Ce1lo NVDriver Software Signing
-      HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,11 +48,14 @@ jobs:
           if command -v rustup >/dev/null 2>&1; then
             rustup target add x86_64-apple-darwin
           fi
-          for tool in bindgen cbindgen; do
-            if ! command -v "$tool" >/dev/null 2>&1; then
-              brew install --quiet "$tool"
+          for tool in bindgen:bindgen-cli cbindgen:cbindgen; do
+            bin="${tool%%:*}"
+            pkg="${tool##*:}"
+            if ! command -v "$bin" >/dev/null 2>&1; then
+              cargo install --locked "$pkg"
             fi
           done
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
       - name: Import Code-Signing Certificates
         uses: apple-actions/import-codesign-certs@v7
         with:
