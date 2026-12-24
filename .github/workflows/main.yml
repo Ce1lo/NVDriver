@@ -57,6 +57,13 @@ jobs:
         with:
           p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
           p12-password: ${{ secrets.CERTIFICATES_P12_PASSWORD }}
+      - name: Trust Root CA for Codesign
+        run: |
+          set -euo pipefail
+          security find-certificate -c "Ce1lo NVDriver Root CA" -p signing_temp.keychain > "$RUNNER_TEMP/root.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/root.pem"
+          security find-identity -v -p codesigning
+          rm -f "$RUNNER_TEMP/root.pem"
       - run: xcodebuild -jobs 1 -alltargets -configuration Release SIGNING_IDENTITY="$SIGNING_IDENTITY"
       - name: Package NVDriver
         run: |
