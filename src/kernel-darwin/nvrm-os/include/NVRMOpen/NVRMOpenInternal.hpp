@@ -914,6 +914,9 @@ bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsole
 void publishDisplayMask(NVRMOpenAdapter *adapter, uint32_t index, bool connected);
 #endif
 bool isBootConsoleHandedOff();
+// The boot console stays paused after BAR1 relocation until NVKMS owns scanout.
+void holdBootConsole();
+bool isBootConsoleHeld();
 
 void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 

@@ -34,6 +34,34 @@ struct NVScanoutBacking {
     NVRMMemoryHandle *offline;
 };
 
+// Reusing one aperture across 8 and 10 bpc leaves the previous frame in the old packing until the console or the
+// compositor redraws. On the first switch that frame is the boot console, and scanning A8R8G8B8 as 2:10:10:10
+// turns black into red. Clear it before the new view is scanned out.
+static void clearApertureForDepthSwitch(NVRMOpenAdapter *adapter,
+                                        IODeviceMemory *range,
+                                        uint32_t pitch,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        uint32_t fromDepth,
+                                        uint32_t toDepth) {
+    if (!adapter || !range || !pitch || !width || !height || fromDepth == toDepth || fromDepth > 1U || toDepth > 1U ||
+        static_cast<uint64_t>(width) * 4U > pitch) {
+        return;
+    }
+    const uint64_t bytes = static_cast<uint64_t>(pitch) * height;
+    NVScopedLock mapGuard(NVRMOpenRegistry::getKernelMapLock());
+    for (auto *entry = adapter->scanoutBackings; entry; entry = entry->next) {
+        if (entry->range != range || !entry->cpu || entry->range->getLength() < bytes) {
+            continue;
+        }
+        // The aperture is uncached: reading it back costs ~1 s per frame and stalls the flip lock. Clear with
+        // writes only (zero is black in both packings); the console repaints in the new packing right after.
+        memset(entry->cpu, 0, static_cast<size_t>(bytes));
+        __asm__ volatile("sfence" ::: "memory");
+        return;
+    }
+}
+
 static IODeviceMemory *makeScanoutRange(NVRMOpenAdapter *adapter,
                                         uint64_t base,
                                         uint64_t bytes,
@@ -735,6 +763,16 @@ IOReturn NVDisplayHeadController::reconcile(
     hc.flags.colorFormatChanged = formatChanged;
     hc.flags.colorBpcChanged = bpcChanged;
     if (!keepPrimary) {
+        // A no-op or a retained primary never presents the new scanout view.
+        if (keepAperture && old.scanoutDepth != depth) {
+            clearApertureForDepthSwitch(_adapter,
+                                        old.scanout.range,
+                                        old.scanoutPitch,
+                                        entry.scanoutWidth(),
+                                        entry.scanoutHeight(),
+                                        old.scanoutDepth,
+                                        static_cast<uint32_t>(depth));
+        }
         configureScanoutPrimary(hc, entry, depth, (keepAperture ? old.scanout : td.scanout).view(depth));
     }
     const auto rc = applyHeadUpdate(dev, entry, transition, color.limited);
