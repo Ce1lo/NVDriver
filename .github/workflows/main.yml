@@ -60,10 +60,18 @@ jobs:
       - name: Trust Root CA for Codesign
         run: |
           set -euo pipefail
+          security list-keychains -d user
           security find-certificate -c "Ce1lo NVDriver Root CA" -p signing_temp.keychain > "$RUNNER_TEMP/root.pem"
-          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/root.pem"
+          security find-certificate -c "Ce1lo NVDriver Code Signing CA" -p signing_temp.keychain > "$RUNNER_TEMP/inter.pem"
+          sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$RUNNER_TEMP/root.pem"
+          sudo security add-certificates -k /Library/Keychains/System.keychain "$RUNNER_TEMP/inter.pem" || true
+          security verify-cert -c "$RUNNER_TEMP/inter.pem" -p codeSign || true
           security find-identity -v -p codesigning
-          rm -f "$RUNNER_TEMP/root.pem"
+          # Smoke-test codesign in 0.1s before spending 4 min in xcodebuild
+          cp /usr/bin/true "$RUNNER_TEMP/cs-test"
+          /usr/bin/codesign -f -s "$SIGNING_IDENTITY" --timestamp=none "$RUNNER_TEMP/cs-test"
+          /usr/bin/codesign --verify --strict --verbose=2 "$RUNNER_TEMP/cs-test"
+          rm -f "$RUNNER_TEMP/root.pem" "$RUNNER_TEMP/inter.pem" "$RUNNER_TEMP/cs-test"
       - run: xcodebuild -jobs 1 -alltargets -configuration Release SIGNING_IDENTITY="$SIGNING_IDENTITY"
       - name: Package NVDriver
         run: |
