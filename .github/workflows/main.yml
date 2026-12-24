@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, test/merged-prs-20261224]
   workflow_dispatch:
   release:
     types: [published]
@@ -15,7 +15,7 @@ jobs:
     name: Build
     runs-on: macos-latest
     env:
-      SIGNING_IDENTITY: lzhoang2801 NVDriver Software Signing
+      SIGNING_IDENTITY: Ce1lo NVDriver Software Signing
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,12 +57,11 @@ jobs:
         with:
           p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
           p12-password: ${{ secrets.CERTIFICATES_P12_PASSWORD }}
-      - run: xcodebuild -jobs 1 -alltargets -configuration Debug SIGNING_IDENTITY="$SIGNING_IDENTITY"
       - run: xcodebuild -jobs 1 -alltargets -configuration Release SIGNING_IDENTITY="$SIGNING_IDENTITY"
       - name: Package NVDriver
         run: |
           set -euo pipefail
-          for config in Debug Release; do
+          for config in Release; do
             products="$PWD/build/$config"
             set -- "$products"/NVRMOpen-*.zip
             [[ $# == 1 && -f "$1" ]] || { echo "Expected one NVRMOpen archive in $products" >&2; exit 1; }
