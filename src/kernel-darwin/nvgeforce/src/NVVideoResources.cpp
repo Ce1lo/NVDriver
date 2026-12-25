@@ -89,24 +89,29 @@ bool NVVideoResource::plane(const IOSurface *surface,
     const size_t size = surface->getPlaneSize(index);
     const size_t pitch = surface->getPlaneBytesPerRow(index);
     const size_t base = surface->getClientAlignedOffset();
+    const uint64_t alloc = surface->getAllocSize();
     const uint64_t length = _map->getLength();
     const uint32_t elementBytes = g.bps << index;
     const uint32_t planeWidth = (g.copyWidth + index) >> index;
     const uint32_t planeHeight = (g.copyHeight + index) >> index;
+    const uint64_t lineBytes = static_cast<uint64_t>(planeWidth) * elementBytes;
     if (surface->getPlaneWidth(index) != ((g.surfaceWidth + index) >> index) ||
         surface->getPlaneHeight(index) != ((g.surfaceHeight + index) >> index) ||
         surface->getPlaneBytesPerElement(index) != elementBytes ||
+        !planeHeight ||
         !pitch ||
-        pitch < static_cast<uint64_t>(planeWidth) * elementBytes ||
+        pitch < lineBytes ||
         pitch > UINT32_MAX ||
+        size > alloc ||
         planeHeight > size / pitch ||
-        offset > surface->getAllocSize() ||
-        size > surface->getAllocSize() - offset ||
+        offset > alloc ||
         base > UINT32_MAX ||
         offset > UINT32_MAX - base ||
         IOAccelVideoABI::planeOffset(_resource) != base + offset ||
-        base + offset > length ||
-        size > length - (base + offset))
+        base + offset > length)
+        return false;
+    const uint64_t span = static_cast<uint64_t>(planeHeight - 1U) * pitch + lineBytes;
+    if (span > alloc - offset || span > length - (base + offset))
         return false;
     d.linearOffsetBytes = base + offset;
     d.linearRowPitch = static_cast<uint32_t>(pitch);
@@ -115,7 +120,7 @@ bool NVVideoResource::plane(const IOSurface *surface,
     d.tiledFullWidthBytes = g.tiledPitch;
     d.tiledFullHeightEl = g.tiledHeight[index];
     d.tiledDepthEl = 1;
-    d.lineBytes = planeWidth * elementBytes;
+    d.lineBytes = static_cast<uint32_t>(lineBytes);
     d.heightEl = planeHeight;
     d.yLog2 = 1;
     d.blackwellGobKind = static_cast<uint8_t>(elementBytes == 1 ? 1 : elementBytes == 2 ? 2 : 0);
@@ -159,13 +164,20 @@ bool NVVideoPlanes::prepare(const IOAccelContext2 &context,
 }
 
 bool NVVideoPlanes::describe(const NVVideoPlaneGeometry &geometry) {
-    return resources[0].plane(surface, 0, geometry, blits[0]) &&
-           resources[1].plane(surface, 1, geometry, blits[1]) &&
-           surface->getPlaneOffset(0) + surface->getPlaneSize(0) <= surface->getPlaneOffset(1);
+    if (!resources[0].plane(surface, 0, geometry, blits[0]) ||
+        !resources[1].plane(surface, 1, geometry, blits[1]))
+        return false;
+    const uint64_t plane0End =
+        blits[0].linearOffsetBytes +
+        static_cast<uint64_t>(blits[0].heightEl - 1U) * blits[0].linearRowPitch +
+        blits[0].lineBytes;
+    return plane0End <= blits[1].linearOffsetBytes;
 }
 
 uint64_t NVVideoPlanes::length() const {
-    return blits[1].linearOffsetBytes + static_cast<uint64_t>(blits[1].linearRowPitch) * blits[1].heightEl;
+    return blits[1].linearOffsetBytes +
+           static_cast<uint64_t>(blits[1].heightEl - 1U) * blits[1].linearRowPitch +
+           blits[1].lineBytes;
 }
 
 bool NVVideoPlanes::waitForRead(NVChannel *channel, NVEventMachine *events) const {
