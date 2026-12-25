@@ -4,6 +4,11 @@ on:
   push:
     branches: [master, test/merged-prs-20261224, fix/legion-nbci-backlight]
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Build target (all or NVRMOpen)'
+        required: false
+        default: 'all'
   release:
     types: [published]
 
@@ -14,7 +19,7 @@ jobs:
   build:
     name: Build
     runs-on: macos-26-intel
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       SIGNING_IDENTITY: Ce1lo NVDriver Software Signing
     steps:
@@ -31,11 +36,13 @@ jobs:
           path: firmware
           key: nv-gsp-firmware-${{ hashFiles('open-gpu-kernel-modules/version.mk') }}
       - name: Cache Mesa Crates
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.target != 'NVRMOpen' }}
         uses: actions/cache@v4
         with:
           path: mesa-crates
           key: nv-mesa-crates-${{ hashFiles('mesa/subprojects/*.wrap') }}
       - name: Bootstrap Mesa NAK Tools
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.target != 'NVRMOpen' }}
         run: |
           export PATH="${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
           if [ ! -x ".mesa-venv/bin/python3" ] || ! .mesa-venv/bin/python3 -c "import mako, yaml" 2>/dev/null; then
@@ -76,8 +83,15 @@ jobs:
           /usr/bin/codesign -f -s "$SIGNING_IDENTITY" --timestamp=none "$RUNNER_TEMP/cs-test"
           /usr/bin/codesign --verify --strict --verbose=2 "$RUNNER_TEMP/cs-test"
           rm -f "$RUNNER_TEMP/root.pem" "$RUNNER_TEMP/inter.pem" "$RUNNER_TEMP/cs-test"
-      - run: xcodebuild -jobs 1 -alltargets -configuration Release SIGNING_IDENTITY="$SIGNING_IDENTITY"
+      - name: Build Xcode Targets
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.target }}" == "NVRMOpen" ]]; then
+            xcodebuild -jobs 1 -target NVRMOpen -configuration Release SIGNING_IDENTITY="$SIGNING_IDENTITY"
+          else
+            xcodebuild -jobs 1 -alltargets -configuration Release SIGNING_IDENTITY="$SIGNING_IDENTITY"
+          fi
       - name: Package NVDriver
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.target != 'NVRMOpen' }}
         run: |
           set -euo pipefail
           for config in Release; do
