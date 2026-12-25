@@ -1341,7 +1341,7 @@ void NVRMOpen::systemWillShutdown(IOOptionBits specifier) {
     if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff) {
         stopDisplayClients();
         NVRMOpenRegistry::shutdownAdapter(_adapter);
-        if (_pciDevice != nullptr) {
+        if (specifier == kIOMessageSystemWillRestart && _pciDevice != nullptr) {
             bar1RestoreFirmware(_pciDevice);
         }
     }
@@ -1689,7 +1689,9 @@ static bool bar1Program(const Bar1State &s, bool wantNew, bool leaveDecodeOff) {
     bar1Cfg32W(s.port, 0x24, pf[0]);
     const bool ok = bar1Matches(s, wantNew);
     for (uint32_t i = 0; i < s.nfuncs; ++i) {
-        bar1Cfg16W(s.funcs[i], 0x04, leaveDecodeOff ? static_cast<uint16_t>(cmd[i] & ~6U) : cmd[i]);
+        const uint16_t restore =
+            (leaveDecodeOff && s.funcs[i] == s.gpu) ? static_cast<uint16_t>(cmd[i] & ~6U) : cmd[i];
+        bar1Cfg16W(s.funcs[i], 0x04, restore);
     }
     return ok;
 }
