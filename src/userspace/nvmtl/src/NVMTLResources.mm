@@ -693,14 +693,18 @@ static bool validSurfacePlane(IOSurfaceRef surface, size_t plane, const NVMTLTex
     const size_t alloc = IOSurfaceGetAllocSize(surface);
     const size_t offset = planar ? IOSurfaceGetOffsetOfPlane(surface, plane) : 0;
     const size_t size = planar ? IOSurfaceGetSizeOfPlane(surface, plane) : alloc;
-    return td.width <= width &&
-           td.height <= height &&
-           pitch &&
-           pitch == IOSurfaceGetBytesPerRowOfPlane(surface, plane) &&
-           width <= pitch / bpp &&
-           offset <= alloc &&
-           size <= alloc - offset &&
-           height <= size / pitch;
+    if (td.width > width ||
+        td.height > height ||
+        !height ||
+        !pitch ||
+        pitch != IOSurfaceGetBytesPerRowOfPlane(surface, plane) ||
+        width > pitch / bpp ||
+        offset > alloc ||
+        size > alloc ||
+        height > size / pitch)
+        return false;
+    const size_t span = (height - 1u) * pitch + width * bpp;
+    return span <= alloc - offset;
 }
 
 static bool resolveSurfaceLayout(const NVMTLDeviceInfo *dev,
