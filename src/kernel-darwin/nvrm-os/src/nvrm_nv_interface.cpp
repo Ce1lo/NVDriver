@@ -20,6 +20,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -803,14 +804,25 @@ NV_STATUS NV_API_CALL nv_acpi_d3cold_dsm_for_upstream_port(nv_state_t *nv, NvU8 
     (void)d;
     return NV_ERR_NOT_SUPPORTED;
 }
-static NV_STATUS nvrmExtractAcpiObject(
-    const OSObject *obj, uint8_t *out, uint32_t capacity, uint32_t &size, unsigned depth = 0) {
+static NV_STATUS nvrmExtractAcpiObject(const OSObject *obj,
+                                       uint8_t *out,
+                                       uint32_t capacity,
+                                       uint32_t &size,
+                                       unsigned depth = 0,
+                                       const char **unsupportedType = nullptr) {
+    // Match Linux kernel-open/nvidia/nv-acpi.c: ACPI_TYPE_ANY (uninitialized/null package slot)
+    // contributes 0 bytes and is not an error. ACPI has no boolean object type, so AppleACPIPlatform
+    // only produces OSBoolean (e.g. kOSBooleanFalse) or null/empty placeholders for ACPI_TYPE_ANY.
+    if (!obj || OSDynamicCast(OSBoolean, obj)) {
+        return NV_OK;
+    }
     if (const auto *arr = OSDynamicCast(OSArray, obj)) {
-        if (depth >= 4U) {
+        if (depth >= 6U) {
             return NV_ERR_NOT_SUPPORTED;
         }
         for (unsigned i = 0; i < arr->getCount(); ++i) {
-            const auto status = nvrmExtractAcpiObject(arr->getObject(i), out, capacity, size, depth + 1U);
+            const auto status =
+                nvrmExtractAcpiObject(arr->getObject(i), out, capacity, size, depth + 1U, unsupportedType);
             if (status != NV_OK) {
                 return status;
             }
@@ -828,7 +840,15 @@ static NV_STATUS nvrmExtractAcpiObject(
     } else if (const auto *data = OSDynamicCast(OSData, obj)) {
         bytes = data->getBytesNoCopy();
         length = data->getLength();
+        if (length && !bytes) {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+    } else if (const auto *str = OSDynamicCast(OSString, obj); str && depth > 0U && str->getLength() == 0U) {
+        return NV_OK;
     } else {
+        if (unsupportedType && !*unsupportedType && obj->getMetaClass()) {
+            *unsupportedType = obj->getMetaClass()->getClassName();
+        }
         return NV_ERR_NOT_SUPPORTED;
     }
     if (length > capacity - size) {
@@ -946,9 +966,16 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     arg3->release();
     acpiDev->release();
     if (rc != kIOReturnSuccess || !result) {
+        if (acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT) {
+            NVRM_LOG("ACPI _DSM subfunc=0x%x evaluateObject failed rc=0x%x result=%p",
+                     acpiDsmSubFunction,
+                     static_cast<unsigned>(rc),
+                     result);
+        }
         OSSafeReleaseNULL(result);
         return NV_ERR_NOT_SUPPORTED;
     }
+    // Package (OSArray) results leave *outStatus at 0, matching Linux nv-acpi.c.
     if (outStatus) {
         if (auto *data = OSDynamicCast(OSData, result); data && data->getLength() >= 4U) {
             const auto *b = static_cast<const uint8_t *>(data->getBytesNoCopy());
@@ -963,7 +990,8 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     // Measure first to return the required size and avoid partial writes on error.
     const uint32_t capacity = *pSize;
     uint32_t extracted = 0;
-    NV_STATUS status = nvrmExtractAcpiObject(result, nullptr, UINT16_MAX, extracted);
+    const char *unsupportedType = nullptr;
+    NV_STATUS status = nvrmExtractAcpiObject(result, nullptr, UINT16_MAX, extracted, 0, &unsupportedType);
     *pSize = 0;
     if (status == NV_OK && extracted <= UINT16_MAX) {
         *pSize = static_cast<NvU16>(extracted);
@@ -973,6 +1001,16 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
             uint32_t written = 0;
             status = nvrmExtractAcpiObject(result, static_cast<uint8_t *>(pOutData), extracted, written);
         }
+    }
+    if (acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT || status != NV_OK) {
+        NVRM_LOG("ACPI _DSM subfunc=0x%x result=%s status=0x%x size=%u cap=%u%s%s",
+                 acpiDsmSubFunction,
+                 result->getMetaClass() ? result->getMetaClass()->getClassName() : "unknown",
+                 status,
+                 static_cast<unsigned>(*pSize),
+                 static_cast<unsigned>(capacity),
+                 unsupportedType ? " unsupported=" : "",
+                 unsupportedType ? unsupportedType : "");
     }
     result->release();
     return status;

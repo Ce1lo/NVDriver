@@ -1077,6 +1077,28 @@ bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
     return getDpyAttributeLocked(adapter, displayHandle, attribute, outValue);
 }
 
+struct NVBacklightProbeDiag {
+    const char *nvkmsReason = "not-tried";
+    const char *edpReason = "skipped";
+    const char *acpiReason = "not-tried";
+    uint8_t edpCap[4] {};
+    bool hasEdpCap = false;
+    bool acpiBqcOk = false;
+};
+
+static const char *backlightBackendName(NVRMBacklightBackend backend) {
+    switch (backend) {
+    case kNVRMBacklightNvkms:
+        return "nvkms";
+    case kNVRMBacklightEdpAux:
+        return "edp-aux";
+    case kNVRMBacklightAcpiLcd:
+        return "acpi-lcd";
+    default:
+        return "none";
+    }
+}
+
 // The operation exclusively owns the adapter's backlight state, including its ACPI references.
 // The wait lock is never held across firmware calls.
 class NVBacklightOperation {
@@ -1098,7 +1120,7 @@ public:
     NVBacklightOperation(const NVBacklightOperation &) = delete;
     NVBacklightOperation &operator=(const NVBacklightOperation &) = delete;
 
-    void reset(uint32_t head);
+    void reset(uint32_t head, bool publish = true);
     bool probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent);
     bool set(NvKmsKapiDisplay display, uint32_t percent, bool restore);
 
@@ -1116,7 +1138,7 @@ private:
         return ok ? Result::Ready : Result::Unavailable;
     }
 
-    bool selectBackend(NVRMBacklightState &candidate, bool isDp);
+    bool selectBackend(NVRMBacklightState &candidate, bool isDp, NVBacklightProbeDiag &diag);
 
     NVRMOpenAdapter *const _adapter;
 };
@@ -1126,11 +1148,15 @@ static void releaseBacklight(NVRMBacklightState &state) {
     OSSafeReleaseNULL(state.acpiLevels);
 }
 
-void NVBacklightOperation::reset(uint32_t head) {
+void NVBacklightOperation::reset(uint32_t head, bool publish) {
     auto &state = _adapter->backlight;
     if (head == NVKMS_KAPI_MAX_HEADS || state.head == head) {
+        const bool hadBackend = state.backend != kNVRMBacklightNone;
         releaseBacklight(state);
         state = NVRMBacklightState {};
+        if (publish && hadBackend && _adapter->pciDevice) {
+            _adapter->pciDevice->setProperty("NVBacklightBackend", "none");
+        }
     }
 }
 
@@ -1177,16 +1203,37 @@ static bool restoreEdpControl(
     return true;
 }
 
-static bool probeEdpAuxBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &panel, const NVRMBacklightState &old) {
+static bool probeEdpAuxBacklight(NVRMOpenAdapter *adapter,
+                                 NVRMBacklightState &panel,
+                                 const NVRMBacklightState &old,
+                                 NVBacklightProbeDiag &diag) {
     auto state = panel;
     uint8_t cap[4] {};
     uint8_t regs[7] {};
-    if (!panelAux(adapter, state.display, 0x700U, false, cap, sizeof(cap)) ||
-        !cap[0] ||
-        !(cap[1] & 1U) ||
-        !(cap[2] & 2U) ||
-        !panelAux(adapter, state.display, 0x720U, false, regs, sizeof(regs)) ||
-        !nvkmsOwnsPanel(adapter, state.display)) {
+    if (!panelAux(adapter, state.display, 0x700U, false, cap, sizeof(cap))) {
+        diag.edpReason = "dpcd-700-read-failed";
+        return false;
+    }
+    memcpy(diag.edpCap, cap, sizeof(cap));
+    diag.hasEdpCap = true;
+    if (!cap[0]) {
+        diag.edpReason = "edp-ver-0";
+        return false;
+    }
+    if (!(cap[1] & 1U)) {
+        diag.edpReason = "no-tcon-backlight";
+        return false;
+    }
+    if (!(cap[2] & 2U)) {
+        diag.edpReason = "no-aux-brightness";
+        return false;
+    }
+    if (!panelAux(adapter, state.display, 0x720U, false, regs, sizeof(regs))) {
+        diag.edpReason = "dpcd-720-read-failed";
+        return false;
+    }
+    if (!nvkmsOwnsPanel(adapter, state.display)) {
+        diag.edpReason = "panel-detached";
         return false;
     }
 
@@ -1224,14 +1271,17 @@ static bool probeEdpAuxBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &p
             preload = edpRawLevel(state, state.lastPercent);
         }
         if (!writeEdpLevel(adapter, state, preload)) {
+            diag.edpReason = "dpcd-722-write-failed";
             return false;
         }
     }
     if (!restoreEdpControl(adapter, state, regs[1], regs[0], state.lastPercent != 0)) {
+        diag.edpReason = "dpcd-720-ctrl-failed";
         return false;
     }
     state.backend = kNVRMBacklightEdpAux;
     panel = state;
+    diag.edpReason = "ok";
     return true;
 }
 
@@ -1257,9 +1307,10 @@ static bool setEdpAuxBacklight(NVRMOpenAdapter *adapter,
     return restoreEdpControl(adapter, state, restore ? regs[1] : state.edpAuxMode, regs[0], percent != 0);
 }
 
-static bool probeAcpiLcdBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &state) {
+static bool probeAcpiLcdBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &state, NVBacklightProbeDiag &diag) {
     IOACPIPlatformDevice *gpu = findPciAcpiDevice(adapter->pciDevice);
     if (!gpu) {
+        diag.acpiReason = "no-gpu-acpi";
         return false;
     }
     const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
@@ -1282,12 +1333,14 @@ static bool probeAcpiLcdBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &
     }
     gpu->release();
     if (!lcd) {
+        diag.acpiReason = "no-acpi-lcd";
         return false;
     }
     state.acpiLcdDev = lcd;
     OSObject *result = nullptr;
     if (lcd->evaluateObject("_BCL", &result) != kIOReturnSuccess || !OSDynamicCast(OSArray, result)) {
         OSSafeReleaseNULL(result);
+        diag.acpiReason = "bcl-failed";
         return false;
     }
     state.acpiLevels = static_cast<OSArray *>(result);
@@ -1296,6 +1349,7 @@ static bool probeAcpiLcdBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &
     for (unsigned i = 2; i < state.acpiLevels->getCount(); ++i) {
         const auto *num = OSDynamicCast(OSNumber, state.acpiLevels->getObject(i));
         if (!num || num->unsigned64BitValue() > UINT32_MAX) {
+            diag.acpiReason = "invalid-bcl-entry";
             return false;
         }
         const uint32_t value = num->unsigned32BitValue();
@@ -1303,6 +1357,7 @@ static bool probeAcpiLcdBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &
         hi = value > hi ? value : hi;
     }
     if (lo >= hi) {
+        diag.acpiReason = "invalid-bcl-range";
         return false;
     }
     state.acpiMin = lo;
@@ -1312,8 +1367,10 @@ static bool probeAcpiLcdBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &
     if (lcd->evaluateInteger("_BQC", &current) == kIOReturnSuccess) {
         const uint32_t value = current < lo ? lo : (current > hi ? hi : current);
         state.lastPercent = static_cast<uint32_t>(((value - lo) * 100ULL + (hi - lo) / 2U) / (hi - lo));
+        diag.acpiBqcOk = true;
     }
     state.backend = kNVRMBacklightAcpiLcd;
+    diag.acpiReason = "ok";
     return true;
 }
 
@@ -1343,61 +1400,123 @@ static bool setAcpiLcdBacklight(NVRMOpenAdapter *adapter, const NVRMBacklightSta
     return ok;
 }
 
-static bool probeNvkmsBacklightLocked(NVRMOpenAdapter *adapter, NVRMBacklightState &state) {
+static bool probeNvkmsBacklightLocked(NVRMOpenAdapter *adapter,
+                                      NVRMBacklightState &state,
+                                      NVBacklightProbeDiag &diag) {
     NvKmsGetDpyAttributeValidValuesParams caps {};
     caps.request.dpyId = nvNvU32ToDpyId(state.display);
     caps.request.attribute = NV_KMS_DPY_ATTRIBUTE_BACKLIGHT_BRIGHTNESS;
     const auto &values = caps.reply.common;
     int64_t current = 0;
-    if (!displayIoctlLocked(adapter, NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES, caps) ||
-        !values.readable ||
-        !values.writable ||
-        values.type != NV_KMS_ATTRIBUTE_TYPE_RANGE ||
-        values.u.range.min != 0 ||
-        values.u.range.max != 100 ||
-        !getDpyAttributeLocked(adapter, state.display, caps.request.attribute, &current) ||
-        current < 0 ||
-        current > 100) {
+    if (!displayIoctlLocked(adapter, NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES, caps)) {
+        diag.nvkmsReason = "valid-values-ioctl-failed";
+        return false;
+    }
+    if (!values.readable || !values.writable) {
+        diag.nvkmsReason = "not-rw";
+        return false;
+    }
+    if (values.type != NV_KMS_ATTRIBUTE_TYPE_RANGE || values.u.range.min != 0 || values.u.range.max != 100) {
+        diag.nvkmsReason = "unexpected-range";
+        return false;
+    }
+    if (!getDpyAttributeLocked(adapter, state.display, caps.request.attribute, &current)) {
+        diag.nvkmsReason = "get-attr-failed";
+        return false;
+    }
+    if (current < 0 || current > 100) {
+        diag.nvkmsReason = "out-of-range";
         return false;
     }
     state.backend = kNVRMBacklightNvkms;
     state.lastPercent = static_cast<uint32_t>(current);
+    diag.nvkmsReason = "ok";
     return true;
 }
 
-bool NVBacklightOperation::selectBackend(NVRMBacklightState &candidate, bool isDp) {
+bool NVBacklightOperation::selectBackend(NVRMBacklightState &candidate, bool isDp, NVBacklightProbeDiag &diag) {
     NVScopedLock route(getNvkmsLock());
     if (!ownsPanelLocked(_adapter, candidate.display)) {
+        diag.nvkmsReason = "panel-not-owned";
         return false;
     }
-    if (probeNvkmsBacklightLocked(_adapter, candidate)) {
+    if (probeNvkmsBacklightLocked(_adapter, candidate, diag)) {
         return true;
     }
 
     if (isDp) {
-        const auto result = firmware(
-            route, candidate.display, [&] { return probeEdpAuxBacklight(_adapter, candidate, _adapter->backlight); });
-        if (result != Result::Unavailable) {
-            return result == Result::Ready;
+        const auto result = firmware(route, candidate.display, [&] {
+            return probeEdpAuxBacklight(_adapter, candidate, _adapter->backlight, diag);
+        });
+        if (result == Result::Detached) {
+            diag.edpReason = "panel-detached";
+            return false;
         }
+        if (result == Result::Ready) {
+            return true;
+        }
+    } else {
+        diag.edpReason = "not-dp";
     }
-    return firmware(route, candidate.display, [&] { return probeAcpiLcdBacklight(_adapter, candidate); }) ==
-           Result::Ready;
+    const auto acpiResult =
+        firmware(route, candidate.display, [&] { return probeAcpiLcdBacklight(_adapter, candidate, diag); });
+    if (acpiResult == Result::Detached) {
+        diag.acpiReason = "panel-detached";
+        return false;
+    }
+    return acpiResult == Result::Ready;
 }
 
 bool NVBacklightOperation::probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent) {
     NVRMBacklightState candidate {};
     candidate.display = display;
     candidate.head = head;
-    const bool ready = selectBackend(candidate, isDp);
-    reset(NVKMS_KAPI_MAX_HEADS);
+    NVBacklightProbeDiag diag {};
+    const bool ready = selectBackend(candidate, isDp, diag);
+    reset(NVKMS_KAPI_MAX_HEADS, false);
     if (!ready || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         releaseBacklight(candidate);
-        return false;
+        candidate.backend = kNVRMBacklightNone;
+    } else {
+        _adapter->backlight = candidate;
+        percent = candidate.lastPercent;
     }
-    _adapter->backlight = candidate;
-    percent = candidate.lastPercent;
-    return true;
+
+    const char *backendName = backlightBackendName(candidate.backend);
+    char summary[224];
+    if (candidate.backend == kNVRMBacklightNvkms) {
+        snprintf(summary, sizeof(summary), "backend=%s pct=%u", backendName, candidate.lastPercent);
+    } else if (diag.hasEdpCap) {
+        snprintf(summary,
+                 sizeof(summary),
+                 "backend=%s pct=%u nvkms=%s edp-aux=%s(dpcd700=%02x,%02x,%02x,%02x) acpi-lcd=%s%s",
+                 backendName,
+                 candidate.backend != kNVRMBacklightNone ? candidate.lastPercent : 0U,
+                 diag.nvkmsReason,
+                 diag.edpReason,
+                 diag.edpCap[0],
+                 diag.edpCap[1],
+                 diag.edpCap[2],
+                 diag.edpCap[3],
+                 diag.acpiReason,
+                 diag.acpiBqcOk ? "(bqc)" : "");
+    } else {
+        snprintf(summary,
+                 sizeof(summary),
+                 "backend=%s pct=%u nvkms=%s edp-aux=%s acpi-lcd=%s%s",
+                 backendName,
+                 candidate.backend != kNVRMBacklightNone ? candidate.lastPercent : 0U,
+                 diag.nvkmsReason,
+                 diag.edpReason,
+                 diag.acpiReason,
+                 diag.acpiBqcOk ? "(bqc)" : "");
+    }
+    NVRM_LOG("head[%u] dpy=0x%x backlight: %s", head, display, summary);
+    if (_adapter->pciDevice) {
+        _adapter->pciDevice->setProperty("NVBacklightBackend", backendName);
+        _adapter->pciDevice->setProperty("NVBacklightStatus", summary);
+    }
+    return candidate.backend != kNVRMBacklightNone;
 }
 
 bool nvkmsProbeBacklight(

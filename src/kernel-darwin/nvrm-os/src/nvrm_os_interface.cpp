@@ -1105,6 +1105,14 @@ NV_STATUS NV_API_CALL os_registry_init(void) {
         (void)rm_write_registry_dword(nullptr, nullptr, "PreserveVideoMemoryAllocations", 1);
         IOLog("NVRMOpen: PreserveVideoMemoryAllocations=1 (video memory kept across sleep)\n");
     }
+    // OpenRM 620+ arms GSP brightc automatically once NBCI_FUNC_GETBACKLIGHT succeeds (via
+    // bNitsPwmFallbackEnabled=NV_TRUE). Keep EnableBrightnessControl opt-in for panels/VBIOSes
+    // that still require the legacy RM override.
+    int enableBrightc = 0;
+    if (PE_parse_boot_argn("-nvrmbrightc", &enableBrightc, sizeof(enableBrightc))) {
+        (void)rm_write_registry_dword(nullptr, nullptr, "EnableBrightnessControl", 1);
+        IOLog("NVRMOpen: EnableBrightnessControl=1 (via -nvrmbrightc)\n");
+    }
     return NV_OK;
 }
 static volatile SInt32 gConsoleDisableDepth = 0;
