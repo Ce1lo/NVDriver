@@ -59,6 +59,17 @@ extern "C" {
 #define NV_MAX_HW_CBUFS 7u
 #define NV_HW_CBUF_MAX_BYTES 65536u
 
+// Tensor descriptor: the address of the first element, the element size in bits, and a pair of 64-bit values with the
+// extent and the stride in elements of each dimension. The innermost dimension comes first.
+#define NV_TENSOR_DATA_OFFSET 0u
+#define NV_TENSOR_BITS_OFFSET 8u
+#define NV_TENSOR_DIMS_OFFSET 16u
+#define NV_TENSOR_DIM_BYTES 16u
+#define NV_TENSOR_DIM_EXTENT 0u
+#define NV_TENSOR_DIM_STRIDE 8u
+#define NV_TENSOR_MAX_RANK 16u
+#define NV_TENSOR_MAX_BYTES (NV_TENSOR_DIMS_OFFSET + NV_TENSOR_MAX_RANK * NV_TENSOR_DIM_BYTES)
+
 #define NVAIR_MAX_BINDINGS 64u
 #define NVAIR_WARP_SIZE 32u
 #define NVAIR_BLIT_WORKGROUP_THREADS 256u
