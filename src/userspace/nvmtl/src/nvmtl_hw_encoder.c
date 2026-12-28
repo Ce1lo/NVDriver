@@ -192,10 +192,16 @@ bool nvmtl_push_validate(const NVMTLPushBuf *pb) {
     return cur == pb->cur;
 }
 
-/* Turing+ MME2 macros shared across SM75..SM120 for indirect draws. */
+enum {
+    NVMTL_VOLTA_SM_DISP_CTRL = 0x419ba4,
+    NVMTL_HOPPER_SM_DISP_CTRL = 0x4243a4,
+    NVMTL_SM_DISP_CTRL_SKIP_HELPER_LOADS = BITFIELD_BIT(3),
+};
+
 #define NVMTL_MME_DRAW_INDIRECT 0u
 #define NVMTL_MME_DRAW_INDEXED_INDIRECT 1u
 #define NVMTL_MME_DRAW_MESH_INDIRECT 2u
+#define NVMTL_MME_SET_PRIV_REG 3u
 
 static const uint32_t kMmeDrawIndirect[45] = {
     0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
@@ -221,6 +227,14 @@ static const uint32_t kMmeDrawMeshIndirect[57] = {
     0x00200003u, 0x18c00000u, 0x0c1c1300u, 0x6a204003u, 0x18c004dau, 0x4e4c1300u, 0x00d40003u, 0x18c00511u, 0x88219300u,
     0x00d43003u, 0x18c00426u, 0x318c0300u, 0x10d40003u, 0x18c00427u, 0x303c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u,
     0x00000003u, 0x18c00000u, 0x318c0300u,
+};
+
+/* NVK MME2 firmware handshake for a masked update of graphics context state. */
+static const uint32_t kMmeSetPrivReg[] = {
+    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00d40003u, 0x18c00411u, 0x31c10300u, 0x10d40003u, 0x18c00740u, 0x300c0300u,
+    0x2a200003u, 0x02c00631u, 0x301c0300u, 0x00000003u, 0x18c00000u, 0x31818300u, 0x00000003u, 0x18c02000u, 0xf18c6300u,
+    0x00000003u, 0x18c00340u, 0x3191db00u, 0x00d40003u, 0x18c00410u, 0x318c0300u, 0x00000007u, 0x18c007ffu, 0xb43c7700u,
+    0x00000003u, 0x18c00000u, 0x318c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
 static bool graphics_slm_size_fits(uint32_t cls, uint64_t size) {
@@ -347,32 +361,33 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
     P_NV9097_SET_TEX_SAMPLER_POOL_C(&p, tsc_count - 1u);
 
     if (dev->cls_eng3d >= TURING_A) {
+        static const struct {
+            const uint32_t *code;
+            uint32_t words;
+        } macros[] = {
+            [NVMTL_MME_DRAW_INDIRECT] = {kMmeDrawIndirect, ARRAY_SIZE(kMmeDrawIndirect)},
+            [NVMTL_MME_DRAW_INDEXED_INDIRECT] = {kMmeDrawIndexedIndirect, ARRAY_SIZE(kMmeDrawIndexedIndirect)},
+            [NVMTL_MME_DRAW_MESH_INDIRECT] = {kMmeDrawMeshIndirect, ARRAY_SIZE(kMmeDrawMeshIndirect)},
+            [NVMTL_MME_SET_PRIV_REG] = {kMmeSetPrivReg, ARRAY_SIZE(kMmeSetPrivReg)},
+        };
         uint32_t mme_pos = 0u;
-        P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, NVMTL_MME_DRAW_INDIRECT);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
-        P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
-        P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
-        P_INLINE_ARRAY(&p, kMmeDrawIndirect, (uint32_t)(sizeof(kMmeDrawIndirect) / sizeof(uint32_t)));
-        mme_pos += (uint32_t)(sizeof(kMmeDrawIndirect) / sizeof(uint32_t));
+        for (uint32_t i = 0u; i < ARRAY_SIZE(macros); ++i) {
+            P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
+            P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, i);
+            P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
+            P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
+            P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
+            P_INLINE_ARRAY(&p, macros[i].code, macros[i].words);
+            mme_pos += macros[i].words;
+        }
+        if (dev->cls_eng3d < BLACKWELL_A)
+            P_IMMD(&p, NVC597, SET_MME_DATA_FIFO_CONFIG, FIFO_SIZE_SIZE_4KB);
 
-        P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, NVMTL_MME_DRAW_INDEXED_INDIRECT);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
-        P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
-        P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
-        P_INLINE_ARRAY(&p, kMmeDrawIndexedIndirect, (uint32_t)(sizeof(kMmeDrawIndexedIndirect) / sizeof(uint32_t)));
-        mme_pos += (uint32_t)(sizeof(kMmeDrawIndexedIndirect) / sizeof(uint32_t));
-
-        P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, NVMTL_MME_DRAW_MESH_INDIRECT);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
-        P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
-        P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
-        P_INLINE_ARRAY(&p, kMmeDrawMeshIndirect, (uint32_t)(sizeof(kMmeDrawMeshIndirect) / sizeof(uint32_t)));
-    }
-    if (dev->cls_eng3d >= TURING_A && dev->cls_eng3d < BLACKWELL_A) {
-        P_IMMD(&p, NVC597, SET_MME_DATA_FIFO_CONFIG, FIFO_SIZE_SIZE_4KB);
+        /* Helpers need real loads for derivatives and uniform pointers on partially covered quads. */
+        P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_SET_PRIV_REG));
+        P_INLINE_DATA(&p, 0u);
+        P_INLINE_DATA(&p, NVMTL_SM_DISP_CTRL_SKIP_HELPER_LOADS);
+        P_INLINE_DATA(&p, dev->cls_eng3d >= HOPPER_A ? NVMTL_HOPPER_SM_DISP_CTRL : NVMTL_VOLTA_SM_DISP_CTRL);
     }
     if (dev->cls_eng3d >= HOPPER_A) {
         P_IMMD(&p, NVCB97, SET_TEXTURE_HEADER_VERSION, 1u);
@@ -1679,8 +1694,10 @@ static VertexAttribFmt decode_mtl_vertex_format(uint32_t fmt) {
     return out;
 }
 
+enum { NVMTL_RENDER_PIPELINE_DWORDS = 274u };
+
 bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe) {
-    if (!dev || !pb || !pipe) {
+    if (!dev || !pb || !pipe || (pipe->fragment_shader.reads_interlock_ticket && !dev->fragment_interlock)) {
         return false;
     }
 
@@ -1712,7 +1729,7 @@ bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, co
     }
 
     struct nv_push p;
-    if (!push_begin(pb, 273u, &p)) {
+    if (!push_begin(pb, NVMTL_RENDER_PIPELINE_DWORDS, &p)) {
         return false;
     }
 
@@ -1883,6 +1900,19 @@ bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, co
         (pipe->fragment_shader.enabled && pipe->fragment_shader.uses_sample_shading && pipe->sample_count > 1u)
             ? (pipe->sample_count > 8u ? 8u : pipe->sample_count)
             : 1u;
+    if (dev->fragment_interlock) {
+        P_IMMD_WORD(&p,
+                    NVB197,
+                    SET_PIXEL_SHADER_INTERLOCK_CONTROL,
+                    {
+                        .tile_coalescer_mode = !pipe->fragment_shader.reads_interlock_ticket
+                                                   ? TILE_COALESCER_MODE_NO_CONFLICT_DETECT
+                                               : aa_passes > 1u ? TILE_COALESCER_MODE_CONFLICT_DETECT_SAMPLE
+                                                                : TILE_COALESCER_MODE_CONFLICT_DETECT_PIXEL,
+                        .tile_coalescer_tile_size = TILE_COALESCER_TILE_SIZE_TC_TILE_SIZE_16X16,
+                        .tile_coalescer_fragment_order = TILE_COALESCER_FRAGMENT_ORDER_TC_FRAGMENT_ORDERED,
+                    });
+    }
     P_IMMD(&p,
            NV9097,
            SET_HYBRID_ANTI_ALIAS_CONTROL,
@@ -2243,6 +2273,11 @@ static uint32_t to_hw_stencil_op(NVMTLStencilOp op) {
     }
 }
 
+static void emit_stencil_refs(struct nv_push *p, uint32_t front, uint32_t back) {
+    P_IMMD_WORD(p, NV9097, SET_STENCIL_FUNC_REF, front & UINT8_MAX);
+    P_IMMD_WORD(p, NV9097, SET_BACK_STENCIL_FUNC_REF, back & UINT8_MAX);
+}
+
 bool nvmtl_emit_depth_stencil_state(const NVMTLDeviceInfo *dev,
                                     NVMTLPushBuf *pb,
                                     const NVMTLDepthStencilStateHW *ds,
@@ -2283,8 +2318,7 @@ bool nvmtl_emit_depth_stencil_state(const NVMTLDeviceInfo *dev,
         P_IMMD(&p, NV9097, SET_BACK_STENCIL_FUNC_MASK, ds->back.read_mask);
         P_IMMD(&p, NV9097, SET_STENCIL_MASK, ds->front.write_mask);
         P_IMMD(&p, NV9097, SET_BACK_STENCIL_MASK, ds->back.write_mask);
-        P_IMMD(&p, NV9097, SET_STENCIL_FUNC_REF, front_ref & UINT8_MAX);
-        P_IMMD(&p, NV9097, SET_BACK_STENCIL_FUNC_REF, back_ref & UINT8_MAX);
+        emit_stencil_refs(&p, front_ref, back_ref);
     }
 
     push_end(pb, &p);
@@ -2293,18 +2327,33 @@ bool nvmtl_emit_depth_stencil_state(const NVMTLDeviceInfo *dev,
 
 bool nvmtl_emit_render_template(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe) {
     _Static_assert(NVMTL_MAX_VERTEX_STREAMS == NV_ROOT_CBUF_MAX_BUFFERS, "Render stream count");
-    _Static_assert(273u + 4u * NVMTL_MAX_VERTEX_STREAMS <= NV_ICB_RENDER_TMPL_MAX_DWORDS, "Render template capacity");
-    if (!nvmtl_emit_render_pipeline(dev, pb, pipe))
+    _Static_assert(NVMTL_RENDER_PIPELINE_DWORDS + 4u * NVMTL_MAX_VERTEX_STREAMS + 2u <= NV_ICB_RENDER_TMPL_MAX_DWORDS,
+                   "Render template capacity");
+    if (!nvmtl_emit_render_pipeline(dev, pb, pipe) || !nvmtl_emit_vertex_stream_steps(pb, pipe))
         return false;
+    if (pipe->stencil_reference.enabled) {
+        struct nv_push p;
+        if (!push_begin(pb, 2u, &p))
+            return false;
+        emit_stencil_refs(&p, pipe->stencil_reference.front, pipe->stencil_reference.back);
+        push_end(pb, &p);
+    }
+    return true;
+}
+
+static void emit_vertex_step(struct nv_push *p, uint32_t stream, bool per_instance, uint32_t divisor) {
+    P_IMMD(p, NV9097, SET_VERTEX_STREAM_INSTANCE_A(stream), per_instance);
+    P_IMMD(p, NV9097, SET_VERTEX_STREAM_A_FREQUENCY(stream), divisor ? divisor : 1u);
+}
+
+bool nvmtl_emit_vertex_stream_steps(NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe) {
     struct nv_push p;
-    if (!push_begin(pb, 4u * NVMTL_MAX_VERTEX_STREAMS, &p))
+    if (!pipe || !push_begin(pb, 4u * NVMTL_MAX_VERTEX_STREAMS, &p))
         return false;
     for (uint32_t i = 0; i < NVMTL_MAX_VERTEX_STREAMS; ++i) {
         const NVMTLVertexStreamLayoutHW *stream = &pipe->vertex_streams[i];
-        if (!stream->enabled)
-            continue;
-        P_IMMD(&p, NV9097, SET_VERTEX_STREAM_INSTANCE_A(i), stream->per_instance);
-        P_IMMD(&p, NV9097, SET_VERTEX_STREAM_A_FREQUENCY(i), stream->divisor ? stream->divisor : 1u);
+        if (stream->enabled)
+            emit_vertex_step(&p, i, stream->per_instance, stream->divisor);
     }
     push_end(pb, &p);
     return !pb->overflowed;
@@ -2319,7 +2368,7 @@ bool nvmtl_emit_vertex_buffer(const NVMTLDeviceInfo *dev,
                               bool per_instance,
                               uint32_t divisor) {
     (void)dev;
-    if (!pb || stream >= NVMTL_MAX_VERTEX_STREAMS) {
+    if (!pb || stream >= NVMTL_MAX_VERTEX_STREAMS || stride > DRF_MASK(NV9097_SET_VERTEX_STREAM_A_FORMAT_STRIDE)) {
         return false;
     }
 
@@ -2332,11 +2381,10 @@ bool nvmtl_emit_vertex_buffer(const NVMTLDeviceInfo *dev,
            NV9097,
            SET_VERTEX_STREAM_A_FORMAT(stream),
            {
-               .stride = stride & DRF_MASK(NV9097_SET_VERTEX_STREAM_A_FORMAT_STRIDE),
+               .stride = stride,
                .enable = (gpu_va != 0u && size_bytes != 0u),
            });
-    P_IMMD(&p, NV9097, SET_VERTEX_STREAM_INSTANCE_A(stream), per_instance);
-    P_IMMD(&p, NV9097, SET_VERTEX_STREAM_A_FREQUENCY(stream), divisor ? divisor : 1u);
+    emit_vertex_step(&p, stream, per_instance, divisor);
 
     P_MTHD(&p, NV9097, SET_VERTEX_STREAM_A_LOCATION_A(stream));
     P_NV9097_SET_VERTEX_STREAM_A_LOCATION_A(&p, stream, (uint32_t)(gpu_va >> 32));
@@ -4248,14 +4296,18 @@ void nvmtl_icb_render_draw_state(uint32_t words[4]) {
     words[1] = scratch[0];
 }
 
-void nvmtl_icb_fill_render_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbRenderPrepParams *params) {
-    (void)dev;
+void nvmtl_icb_fill_render_hw_words(NVAirIcbRenderPrepParams *params, uint32_t front_ref, uint32_t back_ref) {
     if (!params) {
         return;
     }
 
     uint32_t scratch[16] = {};
     struct nv_push p;
+
+    nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
+    emit_stencil_refs(&p, front_ref, back_ref);
+    params->hw_stencil_front = scratch[0];
+    params->hw_stencil_back = scratch[1];
 
     nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
     P_IMMD_WORD(&p, NV9097, NO_OPERATION, 0u);
