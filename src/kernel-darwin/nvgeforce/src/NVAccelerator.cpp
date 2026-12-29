@@ -430,6 +430,7 @@ bool NVAccelerator::start(IOService *provider) {
 }
 
 void NVAccelerator::stop(IOService *provider) {
+    nvAppleAvdTeardown(_appleAvd);
     if (_rmAdapter) {
         nvrm_kpi_unregister_pm_hooks(_rmAdapter, this);
     }
@@ -3078,6 +3079,8 @@ void NVAccelerator::applyAcceleratorProperties() {
     setProperty("NVClassNvdec", static_cast<uint64_t>(decodeClass), 32);
     setProperty("NVNvdecEngineCount", static_cast<uint64_t>(_gpuInfo.nvdecEngineCount), 32);
     nvVideoPublishDecodeProperties(this, _gpuInfo.arch, decodeClass);
+    if (!_appleAvd)
+        _appleAvd = nvAppleAvdPublish(this, _gpuInfo.arch, decodeClass);
     const auto encodeClass = _gpuInfo.nvencEngineCount && _gpuInfo.classes.clsCopy ? _gpuInfo.classes.clsNvenc : 0U;
     if (nvVideoImplementedDecodeMask(_gpuInfo.arch, decodeClass) ||
         nvVideoImplementedEncodeMask(_gpuInfo.arch, encodeClass)) {
