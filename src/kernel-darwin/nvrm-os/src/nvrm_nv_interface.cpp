@@ -16,6 +16,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOMapper.h>
 #include <IOKit/IOMultiMemoryDescriptor.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -85,10 +86,18 @@ struct NVRMDmaAllocation {
     IODMACommand *command;
     void *address;
     int32_t refs;
+    uint32_t pageCount;
+    uint32_t cacheType;
+    bool liveRegistered;
+    NVRMDmaAllocation *liveNext;
+    NVRMDmaAllocation *livePrev;
+
+    void unlinkLive();
 
     void release() {
         if (OSDecrementAtomic(&refs) > 1)
             return;
+        unlinkLive();
         if (command) {
             command->clearMemoryDescriptor();
             command->release();
@@ -154,6 +163,72 @@ struct NVRMDmaAllocation {
         return NV_OK;
     }
 };
+
+static IOLock *gLiveDmaAllocLock = nullptr;
+static NVRMDmaAllocation *gLiveDmaAllocHead = nullptr;
+
+static IOLock *ensureLiveDmaAllocLock() {
+    IOLock *cur = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE);
+    if (cur != nullptr) {
+        return cur;
+    }
+    IOLock *cand = IOLockAlloc();
+    if (cand == nullptr) {
+        return nullptr;
+    }
+    if (__atomic_compare_exchange_n(&gLiveDmaAllocLock, &cur, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return cand;
+    }
+    IOLockFree(cand);
+    return cur;
+}
+
+static void registerLiveDmaAlloc(NVRMDmaAllocation *alloc) {
+    if (alloc == nullptr) {
+        return;
+    }
+    if (IOLock *lock = ensureLiveDmaAllocLock()) {
+        NVScopedLock guard(lock);
+        alloc->livePrev = nullptr;
+        alloc->liveNext = gLiveDmaAllocHead;
+        if (gLiveDmaAllocHead != nullptr) {
+            gLiveDmaAllocHead->livePrev = alloc;
+        }
+        gLiveDmaAllocHead = alloc;
+        alloc->liveRegistered = true;
+    }
+}
+
+void NVRMDmaAllocation::unlinkLive() {
+    if (!liveRegistered) {
+        return;
+    }
+    if (IOLock *lock = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE)) {
+        NVScopedLock guard(lock);
+        if (liveRegistered) {
+            if (livePrev != nullptr) {
+                livePrev->liveNext = liveNext;
+            } else if (gLiveDmaAllocHead == this) {
+                gLiveDmaAllocHead = liveNext;
+            }
+            if (liveNext != nullptr) {
+                liveNext->livePrev = livePrev;
+            }
+            livePrev = nullptr;
+            liveNext = nullptr;
+            liveRegistered = false;
+        }
+    }
+}
+
+static bool isLiveDmaAllocLocked(const void *ptr) {
+    for (NVRMDmaAllocation *cur = gLiveDmaAllocHead; cur != nullptr; cur = cur->liveNext) {
+        if (cur == ptr) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static IOMemoryDescriptor *allocateCompoundPages(IOOptionBits options,
                                                  uint64_t bytes,
@@ -261,6 +336,9 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv,
         alloc->release();
         return status;
     }
+    alloc->pageCount = page_count;
+    alloc->cacheType = cache_type;
+    registerLiveDmaAlloc(alloc);
     *priv_data = alloc;
     return NV_OK;
 }
@@ -311,14 +389,40 @@ NV_STATUS NV_API_CALL nv_alloc_user_mapping(nv_state_t *nv,
                                             NvU64 *pUserAddress,
                                             void **ppPrivate) {
     (void)nv;
-    (void)pAllocPrivate;
-    (void)pageIndex;
-    (void)pageOffset;
-    (void)size;
     (void)protect;
-    (void)pUserAddress;
-    (void)ppPrivate;
-    return NV_ERR_NOT_SUPPORTED;
+    if (pAllocPrivate == nullptr || pUserAddress == nullptr) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    IOMemoryDescriptor *md = nullptr;
+    uint32_t pageCount = 0;
+    if (IOLock *lock = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE)) {
+        NVScopedLock guard(lock);
+        if (isLiveDmaAllocLocked(pAllocPrivate)) {
+            auto *alloc = static_cast<NVRMDmaAllocation *>(pAllocPrivate);
+            if (alloc->memory != nullptr && pageIndex < alloc->pageCount) {
+                md = alloc->memory;
+                md->retain();
+                pageCount = alloc->pageCount;
+            }
+        }
+    }
+    if (md == nullptr || pageIndex >= pageCount) {
+        OSSafeReleaseNULL(md);
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    IOByteCount segLen = 0;
+    const addr64_t phys = md->getPhysicalSegment(pageIndex << os_page_shift, &segLen, kIOMemoryMapperNone);
+    md->release();
+    if (phys == 0) {
+        return NV_ERR_GENERIC;
+    }
+    *pUserAddress = static_cast<NvU64>(phys) + static_cast<NvU64>(pageOffset);
+    if (ppPrivate != nullptr) {
+        *ppPrivate = nullptr;
+    }
+    const uint64_t totalLen = size + static_cast<uint64_t>(pageOffset);
+    NVRMOpenRegistry::noteUserClientMapLength((totalLen >= size) ? totalLen : 0ULL);
+    return NV_OK;
 }
 
 void NV_API_CALL nv_free_user_mapping(nv_state_t *nv, void *pAllocPrivate, NvU64 userAddress, void *pPrivate) {
@@ -429,12 +533,14 @@ NV_STATUS NV_API_CALL nv_log_error(nv_state_t *nv, NvU32 error_number, const cha
 
 void NV_API_CALL
 nv_post_event(nv_event_t *event, NvHandle handle, NvU32 info32, NvU32 info16, NvU16 data, NvBool data_valid) {
-    (void)event;
     (void)handle;
     (void)info32;
     (void)info16;
     (void)data;
     (void)data_valid;
+    if (event != nullptr && event->nvfp != nullptr) {
+        NVRMOpenRegistry::postUserClientEvent(event->nvfp);
+    }
 }
 
 NvS32 NV_API_CALL nv_get_event(nv_file_private_t *nvfp, nv_event_t *event, NvU32 *more_events) {
@@ -495,6 +601,131 @@ void releaseKernelExportFd(NvS32 fd) {
     }
 }
 
+IOMemoryDescriptor *lookupDmaAllocMemory(void *allocPriv, uint64_t *outBytes, uint32_t *outCacheType) {
+    if (outBytes != nullptr) {
+        *outBytes = 0;
+    }
+    if (allocPriv == nullptr) {
+        return nullptr;
+    }
+    IOLock *lock = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE);
+    if (lock == nullptr) {
+        return nullptr;
+    }
+    NVScopedLock guard(lock);
+    if (!isLiveDmaAllocLocked(allocPriv)) {
+        return nullptr;
+    }
+    auto *alloc = static_cast<NVRMDmaAllocation *>(allocPriv);
+    if (alloc->memory == nullptr) {
+        return nullptr;
+    }
+    alloc->memory->retain();
+    if (outBytes != nullptr) {
+        *outBytes = static_cast<uint64_t>(alloc->pageCount) << os_page_shift;
+    }
+    if (outCacheType != nullptr) {
+        *outCacheType = alloc->cacheType;
+    }
+    return alloc->memory;
+}
+
+IOMemoryDescriptor *lookupDmaAllocSubMemoryByPhys(uint64_t physAddr, uint64_t length, uint32_t *outCacheType) {
+    if (physAddr == 0 || length == 0 || physAddr + length < physAddr) {
+        return nullptr;
+    }
+    IOLock *lock = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE);
+    if (lock == nullptr) {
+        return nullptr;
+    }
+    IOMemoryDescriptor *matchedMd = nullptr;
+    uint64_t matchedOffset = 0;
+    uint32_t matchedCache = 0;
+
+    {
+        NVScopedLock guard(lock);
+        for (NVRMDmaAllocation *alloc = gLiveDmaAllocHead; alloc != nullptr; alloc = alloc->liveNext) {
+            if (alloc->memory == nullptr || alloc->pageCount == 0) {
+                continue;
+            }
+            const uint64_t totalBytes = static_cast<uint64_t>(alloc->pageCount) << os_page_shift;
+            if (length > totalBytes) {
+                continue;
+            }
+            // Scan contiguous physical segments of this RM allocation.
+            uint64_t off = 0;
+            while (off < totalBytes) {
+                IOByteCount segLen = 0;
+                const addr64_t segPhys =
+                    alloc->memory->getPhysicalSegment(static_cast<IOByteCount>(off), &segLen, kIOMemoryMapperNone);
+                if (segPhys == 0 || segLen == 0) {
+                    break;
+                }
+                const uint64_t segStart = static_cast<uint64_t>(segPhys);
+                const uint64_t segEnd = segStart + static_cast<uint64_t>(segLen);
+                if (segEnd >= segStart && physAddr >= segStart && (physAddr + length) <= segEnd) {
+                    matchedMd = alloc->memory;
+                    matchedMd->retain();
+                    matchedOffset = off + (physAddr - segStart);
+                    matchedCache = alloc->cacheType;
+                    break;
+                }
+                off += static_cast<uint64_t>(segLen);
+            }
+            if (matchedMd != nullptr) {
+                break;
+            }
+        }
+    }
+
+    if (matchedMd == nullptr) {
+        return nullptr;
+    }
+    IOMemoryDescriptor *subMd =
+        IOSubMemoryDescriptor::withSubRange(matchedMd, matchedOffset, length, kIODirectionInOut);
+    matchedMd->release();
+    if (subMd != nullptr && outCacheType != nullptr) {
+        *outCacheType = matchedCache;
+    }
+    return subMd;
+}
+
+NV_STATUS matchDmaAllocMmapOffset(void *allocPriv, uint64_t offset, NvU64 *outPageIndex) {
+    if (allocPriv == nullptr || outPageIndex == nullptr) {
+        return NV_ERR_OBJECT_NOT_FOUND;
+    }
+    IOMemoryDescriptor *md = nullptr;
+    uint32_t pageCount = 0;
+    if (IOLock *lock = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE)) {
+        NVScopedLock guard(lock);
+        if (isLiveDmaAllocLocked(allocPriv)) {
+            auto *alloc = static_cast<NVRMDmaAllocation *>(allocPriv);
+            if (alloc->memory != nullptr) {
+                md = alloc->memory;
+                md->retain();
+                pageCount = alloc->pageCount;
+            }
+        }
+    }
+    if (md == nullptr || pageCount == 0) {
+        OSSafeReleaseNULL(md);
+        return NV_ERR_OBJECT_NOT_FOUND;
+    }
+    NV_STATUS status = NV_ERR_OBJECT_NOT_FOUND;
+    for (uint32_t i = 0; i < pageCount; ++i) {
+        IOByteCount segLen = 0;
+        const addr64_t phys =
+            md->getPhysicalSegment(static_cast<IOByteCount>(i) << os_page_shift, &segLen, kIOMemoryMapperNone);
+        if (static_cast<uint64_t>(phys) == offset) {
+            *outPageIndex = static_cast<NvU64>(i);
+            status = NV_OK;
+            break;
+        }
+    }
+    md->release();
+    return status;
+}
+
 }
 
 extern "C" {
@@ -507,6 +738,7 @@ nv_state_t *NV_API_CALL nv_get_state_ptr_from_nvfp(nv_file_private_t *nvfp) {
                 return NVRMOpenRegistry::getControlState();
             }
         }
+        return NVRMOpenRegistry::getUserClientStateFromNvfp(nvfp);
     }
     return nullptr;
 }
@@ -543,21 +775,121 @@ NV_STATUS NV_API_CALL nv_get_carveout_info(NvU64 *base, NvU64 *size) {
     (void)size;
     return NV_ERR_NOT_SUPPORTED;
 }
+struct NVRMUserPagesPin {
+    uint32_t magic; // 0x55504E31 ("UPN1")
+    uint32_t reserved;
+    IOMemoryDescriptor *memory;
+    uint64_t pageCount;
+};
+
+struct NVRMUserPagesReg {
+    uint32_t magic; // 0x55505231 ("UPR1")
+    uint32_t reserved;
+    NVRMUserPagesPin *pin;
+    void *importPriv;
+    IODMACommand *dmaCmd;
+};
+
+static constexpr uint32_t kNVRMUserPinMagic = 0x55504E31U;
+static constexpr uint32_t kNVRMUserRegMagic = 0x55505231U;
+
 NV_STATUS NV_API_CALL
 nv_register_user_pages(nv_state_t *nv, NvU64 page_cnt, NvU64 *phys, void *priv_in, void **priv_out, NvBool unenc) {
-    (void)nv;
-    (void)page_cnt;
-    (void)phys;
-    (void)priv_in;
-    (void)priv_out;
     (void)unenc;
-    return NV_ERR_NOT_SUPPORTED;
+    if (priv_out == nullptr || phys == nullptr || page_cnt == 0) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    auto *pin = static_cast<NVRMUserPagesPin *>(*priv_out);
+    if (pin == nullptr || pin->magic != kNVRMUserPinMagic || pin->memory == nullptr || page_cnt > pin->pageCount) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    constexpr uint64_t defaultMask = (1ULL << 47) - 1ULL;
+    uint64_t mask = (nv != nullptr && nv->dma_mask != 0) ? nv->dma_mask : defaultMask;
+    if (nv != nullptr && nv->force_dma32_alloc) {
+        mask = UINT32_MAX;
+    }
+    uint8_t dmaBits = dmaAddressBitsFromMask(mask);
+
+    IOMapper *mapper = nullptr;
+    if (nv != nullptr && nv->os_state != nullptr) {
+        auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
+        if (adapter->pciDevice != nullptr) {
+            mapper = IOMapper::copyMapperForDevice(adapter->pciDevice);
+        }
+    }
+
+    IODMACommand *dmaCmd = IODMACommand::withSpecification(kIODMACommandOutputHost64,
+                                                           dmaBits,
+                                                           os_page_size,
+                                                           IODMACommand::kMapped,
+                                                           0,
+                                                           1,
+                                                           mapper);
+    OSSafeReleaseNULL(mapper);
+    if (dmaCmd == nullptr) {
+        return NV_ERR_NO_MEMORY;
+    }
+
+    if (dmaCmd->setMemoryDescriptor(pin->memory) != kIOReturnSuccess) {
+        dmaCmd->release();
+        return NV_ERR_OPERATING_SYSTEM;
+    }
+
+    UInt64 offset = 0;
+    for (NvU64 i = 0; i < page_cnt; ++i) {
+        IODMACommand::Segment64 seg {};
+        UInt32 segCount = 1;
+        const IOReturn rc = dmaCmd->gen64IOVMSegments(&offset, &seg, &segCount);
+        if (rc != kIOReturnSuccess ||
+            segCount != 1 ||
+            seg.fLength != os_page_size ||
+            seg.fIOVMAddr == 0 ||
+            (seg.fIOVMAddr & (os_page_size - 1ULL)) != 0 ||
+            seg.fIOVMAddr > mask ||
+            (os_page_size - 1ULL) > (mask - seg.fIOVMAddr)) {
+            dmaCmd->clearMemoryDescriptor();
+            dmaCmd->release();
+            return NV_ERR_OPERATING_SYSTEM;
+        }
+        phys[i] = seg.fIOVMAddr;
+    }
+
+    auto *reg = static_cast<NVRMUserPagesReg *>(IOMallocZero(sizeof(NVRMUserPagesReg)));
+    if (reg == nullptr) {
+        dmaCmd->clearMemoryDescriptor();
+        dmaCmd->release();
+        return NV_ERR_NO_MEMORY;
+    }
+    reg->magic = kNVRMUserRegMagic;
+    reg->pin = pin;
+    reg->importPriv = priv_in;
+    reg->dmaCmd = dmaCmd;
+    *priv_out = reg;
+    return NV_OK;
 }
+
 void NV_API_CALL nv_unregister_user_pages(nv_state_t *nv, NvU64 page_cnt, void **priv_in, void **priv_out) {
     (void)nv;
     (void)page_cnt;
-    (void)priv_in;
-    (void)priv_out;
+    if (priv_out == nullptr || *priv_out == nullptr) {
+        return;
+    }
+    auto *reg = static_cast<NVRMUserPagesReg *>(*priv_out);
+    if (reg->magic != kNVRMUserRegMagic) {
+        return;
+    }
+    reg->magic = 0;
+    if (reg->dmaCmd != nullptr) {
+        reg->dmaCmd->clearMemoryDescriptor();
+        reg->dmaCmd->release();
+        reg->dmaCmd = nullptr;
+    }
+    if (priv_in != nullptr) {
+        *priv_in = reg->importPriv;
+    }
+    *priv_out = reg->pin;
+    IOFree(reg, sizeof(NVRMUserPagesReg));
 }
 NV_STATUS NV_API_CALL nv_register_peer_io_mem(nv_state_t *nv, NvU64 *phys, NvU64 page_cnt, void **priv) {
     (void)nv;
@@ -1032,16 +1364,21 @@ nv_file_private_t *NV_API_CALL nv_get_file_private(NvS32 fd, void **os_priv) {
             return &slot.nvfp;
         }
     }
-    return nullptr;
+    return NVRMOpenRegistry::lookupUserClientFd(fd, os_priv);
 }
 void NV_API_CALL nv_put_file_private(void *os_priv) {
+    if (os_priv == nullptr) {
+        return;
+    }
     auto *slot = static_cast<NVRMKernelExportFdSlot *>(os_priv);
     if (slot >= &gKernelExportSlots[0] && slot < &gKernelExportSlots[kMaxKernelExportFds]) {
         if (OSDecrementAtomic(&slot->refs) == 1) {
             memset(&slot->nvfp, 0, sizeof(nv_file_private_t));
             __atomic_store_n(&slot->inUse, 0, __ATOMIC_RELEASE);
         }
+        return;
     }
+    NVRMOpenRegistry::releaseUserClientOsPriv(os_priv);
 }
 NV_STATUS NV_API_CALL
 nv_get_device_memory_config(nv_state_t *nv, NvU64 *a, NvU64 *b, NvU64 *c, NvU64 *d, NvU32 *e, NvS32 *f) {
@@ -1102,13 +1439,10 @@ void NV_API_CALL nv_set_safe_to_mmap_locked(nv_state_t *nv, NvBool safe) {
     }
 }
 nv_alloc_mapping_list_node_t **NV_API_CALL nv_acquire_file_va(nv_file_private_t *nvfp, NvBool w) {
-    (void)nvfp;
-    (void)w;
-    return nullptr;
+    return NVRMOpenRegistry::acquireUserClientFileVa(nvfp, w);
 }
 void NV_API_CALL nv_release_file_va(nv_file_private_t *nvfp, NvBool w) {
-    (void)nvfp;
-    (void)w;
+    NVRMOpenRegistry::releaseUserClientFileVa(nvfp, w);
 }
 NV_STATUS NV_API_CALL nv_indicate_idle(nv_state_t *nv) {
     (void)nv;

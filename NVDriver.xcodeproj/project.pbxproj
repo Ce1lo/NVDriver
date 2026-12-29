@@ -100,6 +100,7 @@
 				include/NVRMOpen/NVRMOpenInternal.hpp,
 				include/NVRMOpen/NVRMOpenKPI.h,
 				include/NVRMOpen/NVRMOpenService.hpp,
+				include/NVRMOpen/NVRMUserClient.hpp,
 				Info.plist,
 			);
 			target = CCF435D730C6459900B7FB76 /* NVRMOpen */;

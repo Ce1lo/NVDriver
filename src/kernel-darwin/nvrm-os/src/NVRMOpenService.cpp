@@ -25,6 +25,7 @@
 #include "NVRMOpen/NVRMOpenService.hpp"
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 #include "NVRMOpen/NVAGDC.hpp"
+#include "NVRMOpen/NVRMUserClient.hpp"
 
 extern "C" {
 #include <os-interface.h>
@@ -924,6 +925,7 @@ static void quiesceAdapter(NVRMOpenAdapter *adapter) {
         }
     }
     suspendClientReleases(adapter);
+    quiesceUserClients(adapter);
     {
         NVScopedLock bus(adapter->displayI2cLock);
     }
@@ -971,6 +973,7 @@ static bool restartClientChannels(NVRMOpenAdapter *adapter) {
         adapter->safeToMmap = true;
     }
     __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
+    resumeUserClients(adapter);
     drainClientReleases(adapter);
     return true;
 }
@@ -1425,6 +1428,31 @@ bool NVRMOpen::start(IOService *provider) {
     if (!_adapter->displayOnly) {
         NVRMOpenRegistry::rmSetUploadBudget(_adapter);
 
+        // Publish parallel native Vulkan (Mesa NVK) RMAPI bridge service ("NVRM").
+        // Never fails NVRMOpen::start() if unavailable.
+        {
+#pragma push_macro("NVRM")
+#ifdef NVRM
+#undef NVRM
+#endif
+            NVRM *bridge = NVRM::withAdapter(_adapter);
+            if (bridge != nullptr) {
+                if (bridge->attach(this)) {
+                    if (bridge->start(this)) {
+                        _nvrmBridgeService = bridge;
+                        bridge->registerService();
+                        NVRM_LOG("Published parallel NVRM bridge service for native Vulkan/NVK");
+                    } else {
+                        bridge->detach(this);
+                        bridge->release();
+                    }
+                } else {
+                    bridge->release();
+                }
+            }
+#pragma pop_macro("NVRM")
+        }
+
         // With registered framebuffers IOAccelerator needs a VRAM descriptor to reenable clients after a mode change.
         NVScopedLock startGuard(_displayStartLock);
         bool canMatch = _fbCount == 0;
@@ -1613,6 +1641,12 @@ bool NVRMOpen::stopAdapter(NVScopedLock &pmGuard) {
 
     // IOFramebuffer stop takes the controller gate. Its wake callback takes the PM lock.
     pmGuard.unlock();
+    if (_nvrmBridgeService != nullptr) {
+        _nvrmBridgeService->markStopping();
+        _nvrmBridgeService->stop(this);
+        _nvrmBridgeService->detach(this);
+        OSSafeReleaseNULL(_nvrmBridgeService);
+    }
     stopDisplayClients();
     pmGuard.lock();
 
