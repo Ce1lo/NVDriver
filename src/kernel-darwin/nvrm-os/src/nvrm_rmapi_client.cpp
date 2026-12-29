@@ -197,6 +197,10 @@ struct NVRMChannelHandle {
     uint32_t engineType;
     uint32_t priorityLevel;
     NvU32 nvEngine;
+
+    // NV50_MEMORY_VIRTUAL owns the reservation. Mapping through the generic
+    // NV01 context would allocate the same VA again instead of reusing it.
+    NvHandle pushbufDmaHandle() const { return hPushbufVirt ? hPushbufVirt : hVirtCtx; }
 };
 
 namespace NVRMOpenRegistry {
@@ -2948,6 +2952,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
         virtAlloc.type = NVOS32_TYPE_IMAGE;
         virtAlloc.size = totalPbBytes;
         virtAlloc.alignment = kExtendedBaseAlign;
+        virtAlloc.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB);
         virtAlloc.hVASpace = hVaspace;
         virtAlloc.flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
         if (rmAllocObj(hClient, hDevice, ch->hPushbufVirt, NV50_MEMORY_VIRTUAL, &virtAlloc, sizeof(virtAlloc)) ==
@@ -2962,8 +2967,9 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     if (pbGpuVa != 0) {
         pbMapFlags |= DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE);
     }
-    st = rmMapMemDma(hClient, hDevice, hVirtCtx, ch->hPushbufMem, 0, totalPbBytes, pbMapFlags, &pbGpuVa);
+    st = rmMapMemDma(hClient, hDevice, ch->pushbufDmaHandle(), ch->hPushbufMem, 0, totalPbBytes, pbMapFlags, &pbGpuVa);
     if (st != NV_OK) {
+        NVRM_LOG("rmChannelAlloc: pushbuffer DMA map failed (reserved=%u, status=0x%x)", ch->hPushbufVirt != 0, st);
         rmChannelFree(adapter, ch);
         return kIOReturnIOError;
     }
@@ -3064,14 +3070,14 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     }
     const NvHandle hClient = adapter->rmClient;
     const NvHandle hDevice = adapter->rmDevice;
-    auto detach = [&](NvHandle memory, NvU64 va) {
-        return !va || rmUnmapMemDma(hClient, hDevice, ch->hVirtCtx, memory, 0, va) == NV_OK;
+    auto detach = [&](NvHandle dmaHandle, NvHandle memory, NvU64 va) {
+        return !va || rmUnmapMemDma(hClient, hDevice, dmaHandle, memory, 0, va) == NV_OK;
     };
     if (hClient &&
         (!live ||
          !releaseChannelHwObjects(adapter, ch) ||
-         !detach(ch->hPushbufMem, ch->pushbufBaseGpuVa) ||
-         !detach(ch->hErrorMem, ch->errorGpuVa) ||
+         !detach(ch->pushbufDmaHandle(), ch->hPushbufMem, ch->pushbufBaseGpuVa) ||
+         !detach(ch->hVirtCtx, ch->hErrorMem, ch->errorGpuVa) ||
          (ch->interlockMemory &&
           rmMemoryUnmapGpuVa(adapter, ch->vaspace, ch->interlockMemory, ch->interlockVa) != kIOReturnSuccess))) {
         // Partial teardown keeps the backing and VAS until confirmed client destruction.
