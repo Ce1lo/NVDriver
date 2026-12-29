@@ -429,6 +429,7 @@ struct NVMTLAddressRange {
     std::mutex _transientPoolLock;
     NSMutableArray<NVMTLBuffer *> *_freeTransientSlabs;
     size_t _freeTransientBytes;
+    size_t _freeBar1TransientBytes;
     uint64_t _transientTrimDeadline;
     bool _transientTrimScheduled;
     std::mutex _builtinLock;
@@ -653,6 +654,7 @@ struct NVMTLAddressRange {
     _tscPoolGeneration.store(1u, std::memory_order_relaxed);
     _freeTransientSlabs = [[NSMutableArray alloc] initWithCapacity:16];
     _freeTransientBytes = 0u;
+    _freeBar1TransientBytes = 0u;
     memset(_builtinSlices, 0, sizeof(_builtinSlices));
     _builtinIndirectPrepResult = nullptr;
     _builtinIcbComputePrepResult = nullptr;
@@ -1128,7 +1130,7 @@ static uint32_t takeTicSlots(std::vector<uint32_t> &available, uint32_t &next, u
     }
     std::lock_guard<std::mutex> lock(_poolLock);
     _freeTicSlots.push_back(slot);
-
+}
 
 - (uint32_t)allocTscSlotLocked:(const NVMTLTscDesc *)tsc {
     if (!tsc || !_descriptorCpu) {
@@ -2071,7 +2073,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (void)scheduleIdleTrimLocked {
-    if (_freeTransientBytes <= kIdleTransientBytes || _inFlightCommandBuffers.load(std::memory_order_acquire))
+    if (_freeBar1TransientBytes <= kIdleBar1Bytes || _inFlightCommandBuffers.load(std::memory_order_acquire))
         return;
     _transientTrimDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC;
     if (!_transientTrimScheduled)
@@ -2091,7 +2093,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
         _transientTrimScheduled = false;
-        if (_freeTransientBytes <= kIdleTransientBytes ||
+        if (_freeBar1TransientBytes <= kIdleBar1Bytes ||
             _inFlightCommandBuffers.load(std::memory_order_acquire) != 0u) {
             return;
         }
@@ -2100,25 +2102,27 @@ static bool copySurfaceRows(IOSurfaceRef surface,
             [self scheduleTransientTrimAfter:static_cast<int64_t>(_transientTrimDeadline - now)];
             return;
         }
-        evicted = [[NSMutableArray alloc] initWithCapacity:_freeTransientSlabs.count];
-        size_t kept = 0u;
+        size_t keptBar1 = 0u;
+        size_t keptSys = 0u;
         for (NSUInteger i = _freeTransientSlabs.count; i > 0u; --i) {
             NVMTLBuffer *slab = _freeTransientSlabs[i - 1u];
             if (slab.isBar1Vram) {
-                if (slab.length <= kIdleBar1Bytes - kept) {
-                    kept += slab.length;
+                if (slab.length <= kIdleBar1Bytes - keptBar1) {
+                    keptBar1 += slab.length;
                     continue;
                 }
-                if (!evicted) {
-                    evicted = [[NSMutableArray alloc] initWithCapacity:_freeTransientSlabs.count];
-                }
-                [evicted addObject:slab];
-                [_freeTransientSlabs removeObjectAtIndex:i - 1u];
+            } else if (keptSys < kIdleTransientBytes && slab.length <= kIdleTransientBytes - keptSys) {
+                keptSys += slab.length;
+                continue;
+            }
+            if (!evicted) {
+                evicted = [[NSMutableArray alloc] initWithCapacity:_freeTransientSlabs.count];
             }
             [evicted addObject:slab];
             [_freeTransientSlabs removeObjectAtIndex:i - 1u];
         }
-        _freeTransientBytes = kept;
+        _freeBar1TransientBytes = keptBar1;
+        _freeTransientBytes = keptSys;
     }
     // Release the slabs outside the pool lock.
     [evicted removeAllObjects];
@@ -2129,9 +2133,11 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (!bytes || bytes > kTransientMaxSlabBytes) {
         return;
     }
-    if (_freeTransientBytes <= kActiveTransientBytes && bytes <= kActiveTransientBytes - _freeTransientBytes) {
+    auto &used = slab.isBar1Vram ? _freeBar1TransientBytes : _freeTransientBytes;
+    const size_t limit = slab.isBar1Vram ? kActiveBar1PoolBytes : kActiveTransientBytes;
+    if (used <= limit && bytes <= limit - used) {
         [_freeTransientSlabs addObject:slab];
-        _freeTransientBytes += bytes;
+        used += bytes;
     }
 }
 

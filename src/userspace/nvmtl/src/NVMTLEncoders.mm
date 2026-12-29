@@ -1932,38 +1932,6 @@ struct NVMTLRenderBuffers {
     }
 }
 
-- (void)setVertexBuffer:(nullable id<MTLBuffer>)buffer
-                 offset:(NSUInteger)offset
-        attributeStride:(NSUInteger)stride
-                atIndex:(NSUInteger)index {
-    [self setVertexBuffer:buffer offset:offset atIndex:index];
-    [self setVertexStride:stride atIndex:index];
-}
-
-- (void)setVertexBuffers:(const id<MTLBuffer> _Nullable *_Nonnull)buffers
-                 offsets:(const NSUInteger *_Nonnull)offsets
-        attributeStrides:(const NSUInteger *_Nonnull)strides
-               withRange:(NSRange)range {
-    for (NSUInteger i = 0u; i < range.length; ++i)
-        [self setVertexBuffer:buffers[i]
-                       offset:offsets[i]
-              attributeStride:strides[i]
-                      atIndex:range.location + i];
-}
-
-- (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
-    [self setVertexBufferOffset:offset atIndex:index];
-    [self setVertexStride:stride atIndex:index];
-}
-
-- (void)setVertexBytes:(const void *)bytes
-                length:(NSUInteger)length
-       attributeStride:(NSUInteger)stride
-               atIndex:(NSUInteger)index {
-    [self setVertexBytes:bytes length:length atIndex:index];
-    [self setVertexStride:stride atIndex:index];
-}
-
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (index < NV_ROOT_CBUF_MAX_BUFFERS)
         [self setVertexBufferOffset:offset attributeStride:_vsCbuf.attribute_strides[index] atIndex:index];
@@ -5887,18 +5855,12 @@ enum class NVMTLBlitLastEngine : uint8_t {
         const uint64_t tailBytes = sz64 & 15ull;
         if (![self emitComputeBufferFillDstVa:dstVa bytes:vecBytes fill32:fill32]) {
             [_cmdBuf markPushBufferError];
-        } else if (tailBytes > 0ull) {
-            NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:96u];
-            [self prepareForCopyOpOnPushBuf:pb];
-            nvmtl_emit_fill_buffer(_nvDevice.hwInfo, pb, dstVa + vecBytes, tailBytes, fill32);
-            _lastEngine = NVMTLBlitLastEngine::Copy;
-        }
             return;
         }
         if (tailBytes)
-            [self emitBufferFillDstVa:dstVa + vecBytes bytes:tailBytes value:value];
+            [self emitBufferFillDstVa:dstVa + vecBytes bytes:tailBytes value:static_cast<uint8_t>(fill32)];
     } else {
-        [self emitBufferFillDstVa:dstVa bytes:sz64 value:value];
+        [self emitBufferFillDstVa:dstVa bytes:sz64 value:static_cast<uint8_t>(fill32)];
     }
 }
 

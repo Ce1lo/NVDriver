@@ -247,6 +247,7 @@ static const uint32_t kMmeSetPrivReg[] = {
     0x2a200003u, 0x02c00631u, 0x301c0300u, 0x00000003u, 0x18c00000u, 0x31818300u, 0x00000003u, 0x18c02000u, 0xf18c6300u,
     0x00000003u, 0x18c00340u, 0x3191db00u, 0x00d40003u, 0x18c00410u, 0x318c0300u, 0x00000007u, 0x18c007ffu, 0xb43c7700u,
     0x00000003u, 0x18c00000u, 0x318c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
+};
 
 /* Adds the 64-bit value at the first address to the one at the second. The last parameter is SET_REPORT_SEMAPHORE_D. */
 static const uint32_t kMmeAccumulate64[51] = {

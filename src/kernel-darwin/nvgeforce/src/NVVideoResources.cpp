@@ -212,15 +212,16 @@ bool NVVideoPlanes::matchesDepth(uint32_t depth) const {
 }
 
 void NVVideoBuffer::reset() {
-    if (memory) {
-        auto *rm = owner->getRmAdapter();
-        if (va && backing && !shared && !OSDynamicCast(NVVidMemory, backing))
-            owner->unmapImport(backing, memory, space, va);
-        else if (va)
-            nvrm_kpi_unmap_gpu_va(rm, space, memory, va);
-        if (shared) {
-            nvrm_kpi_release_memory(rm, memory);
-        } else {
+    if (!memory)
+        return;
+    auto *rm = owner->getRmAdapter();
+    if (va && backing && !shared && !OSDynamicCast(NVVidMemory, backing))
+        owner->unmapImport(backing, memory, space, va);
+    else if (va)
+        nvrm_kpi_unmap_gpu_va(rm, space, memory, va);
+    if (shared) {
+        nvrm_kpi_release_memory(rm, memory);
+    } else {
         if (vram)
             owner->accountVramFree(size);
         nvrm_kpi_free_memory(rm, memory);
@@ -273,25 +274,25 @@ bool NVVideoBuffer::allocate(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint6
 
 void NVVideoOutput::reset() {
     mapping.reset();
-    if (backing) {
-        if (!OSDynamicCast(NVVidMemory, backing))
-            backing->complete();
-        OSSafeReleaseNULL(backing);
+    if (mapping.backing) {
+        if (!OSDynamicCast(NVVidMemory, mapping.backing))
+            mapping.backing->complete();
+        OSSafeReleaseNULL(mapping.backing);
     }
     descriptor = nullptr;
     length = offset = used = 0;
 }
 
 bool NVVideoOutput::matches(uint64_t bytes) const {
-    if (!backing || !mapping.address() || length != bytes)
+    if (!mapping.backing || !mapping.address() || length != bytes)
         return false;
-    if (auto *vid = OSDynamicCast(NVVidMemory, backing))
+    if (auto *vid = OSDynamicCast(NVVidMemory, mapping.backing))
         return mapping.memory == vid->getRmMemory() && offset == vid->getRmSubOffset();
-    return descriptor == nvGetSysMemoryDescriptor(backing);
+    return descriptor == nvGetSysMemoryDescriptor(mapping.backing);
 }
 
 void NVVideoOutput::dropReplaced() {
-    if (backing && !busy && !matches(length))
+    if (mapping.backing && !busy && !matches(length))
         reset();
 }
 
@@ -307,7 +308,7 @@ bool NVVideoOutput::pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMem
         if (!mapping.memory)
             return false;
         mem->retain();
-        backing = mem;
+        mapping.backing = mem;
         length = bytes;
         offset = vid->getRmSubOffset();
         mapping.owner = accel;
