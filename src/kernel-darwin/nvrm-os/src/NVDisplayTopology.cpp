@@ -217,9 +217,17 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 }
 
                 if (!kapi.getStaticDisplayInfo(dev, dpy, &scratch->si)) {
-                    if (scan == Scan::Retain && !binding.stream) {
+                    const bool prevInternal =
+                        binding.portId && binding.portId <= adapter->physicalPortCount &&
+                        adapter->physicalPorts[binding.portId - 1U].internal;
+                    if (scan == Scan::Retain && !binding.stream && prevInternal) {
                         IOFree(scratch, sizeof(*scratch));
                         return false;
+                    }
+                    if (scan == Scan::Retain && !binding.stream) {
+                        NVRM_LOG("head[%u] external dpy 0x%x static info query failed; clearing binding",
+                                 headIndex,
+                                 dpy);
                     }
                     continue;
                 }
@@ -264,13 +272,24 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 memset(&scratch->dyn, 0, sizeof(scratch->dyn));
                 scratch->dyn.handle = dpy;
                 if (!kapi.getDynamicDisplayInfo(dev, &scratch->dyn)) {
-                    if (scan == Scan::Retain && !binding.stream) {
+                    const bool prevInternal =
+                        panel || (binding.portId && binding.portId <= adapter->physicalPortCount &&
+                                  adapter->physicalPorts[binding.portId - 1U].internal);
+                    if (scan == Scan::Retain && !binding.stream && prevInternal) {
                         IOFree(scratch, sizeof(*scratch));
                         return false;
+                    }
+                    if (scan == Scan::Retain && !binding.stream) {
+                        NVRM_LOG("head[%u] external dpy 0x%x dynamic info query failed; treating as disconnected",
+                                 headIndex,
+                                 dpy);
                     }
                     continue;
                 }
                 if (!scratch->dyn.connected) {
+                    if (scan == Scan::Retain && !panel) {
+                        NVRM_LOG("head[%u] external dpy 0x%x reported disconnected", headIndex, dpy);
+                    }
                     continue;
                 }
 
