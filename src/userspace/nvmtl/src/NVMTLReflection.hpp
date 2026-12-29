@@ -39,3 +39,4 @@ MTLComputePipelineReflection *openCLReflection(NVMTLDevice *device,
 NSData *extractNSDataFromBitcodeObj(id obj);
 NSData *extractLibraryContainerData(id<MTLLibrary> library);
 dispatch_data_t functionReflectionData(id<MTLFunction> function);
+dispatch_data_t stitchingReflectionFromBitcode(id bitcode, NSString *name);

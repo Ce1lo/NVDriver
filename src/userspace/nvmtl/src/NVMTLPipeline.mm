@@ -4074,7 +4074,6 @@ typedef struct {
                   compilerTask:(nullable id)compilerTask
              completionHandler:(void (^)(uint64_t status, dispatch_data_t _Nullable data, NSString *_Nullable error))
                                    completionHandler {
-    (void)options;
     (void)sync;
     (void)pipelineLibrary;
     (void)binaryArchives;
@@ -4082,7 +4081,27 @@ typedef struct {
     if (!completionHandler) {
         return;
     }
+<<<<<<< HEAD
     dispatch_data_t data = functionReflectionData(function);
+=======
+    // Metal parses this request with its stitching deserializer, which aborts on ordinary AIRR data.
+    constexpr NSUInteger kStitchingReflection = 0x20000000u;
+    if (options == kStitchingReflection) {
+        id bitcode = [function respondsToSelector:@selector(bitcodeData)]
+                         ? [static_cast<id<NVMTLFunctionBitcodeSPI>>(function) bitcodeData]
+                         : nil;
+        completionHandler(0ull, stitchingReflectionFromBitcode(bitcode, function.name), nil);
+        return;
+    }
+    dispatch_data_t data = embeddedReflection(function);
+    // Only return generated AIRR to Metal.framework on macOS 14+ where _MTLFunctionInternal supports reflectionData.
+    if (!data &&
+        [function respondsToSelector:@selector(reflectionData)] &&
+        [function respondsToSelector:@selector(bitcodeData)]) {
+        data = reflectionFromBitcode([static_cast<id<NVMTLFunctionBitcodeSPI>>(function) bitcodeData],
+                                     function.functionType);
+    }
+>>>>>>> pr/51
     if (data) {
         completionHandler(0ull, data, nil);
     } else {
