@@ -1497,7 +1497,10 @@ void AirToNirConverter::find_escaped_allocas(bool analyze_spills) {
             } else if (inst.op == InstOp::Call && !inst.operands.empty()) {
                 const AirValue *cv = get_value(mod, &fn, inst.operands[0]);
                 const std::string &cn = cv ? cv->name : "";
-                if (is_memory_marker(cn))
+                const bool tensor_indices = is_tensor_index_operand(cn, oi) &&
+                                            (path.is_counted_array ||
+                                             (!path.steps.empty() && path.steps.back().kind == AllocaStep::ArrayConst));
+                if (is_memory_marker(cn) || tensor_indices)
                     continue;
                 if (is_memory_copy_or_fill(cn) && (oi == 1 || oi == 2)) {
                     if (memory_intrinsic_bytes(mod, fn, inst) <= mod.type_size_bytes(path.cur_air_ty))
