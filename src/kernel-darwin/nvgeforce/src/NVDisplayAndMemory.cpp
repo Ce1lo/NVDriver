@@ -1975,6 +1975,9 @@ static IOMemoryDescriptor *createBar1Descriptor(NVVidMemory *vidMem) {
 }
 
 bool NVResource::allocMemory(IOAccelShared2 *shared) {
+    if (_accel) {
+        _accel->trimVidMemoryPool();
+    }
     if (!super::allocMemory(shared)) {
         return false;
     }
@@ -3773,6 +3776,10 @@ bool NVVidMemory::init(
         return false;
     }
     _nvResFlags = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(priv));
+    if (_nvResFlags & (kNVResFlagBar1CpuVisible | kNVResFlagStatusPage | kNVResFlagScanout)) {
+        // Scarce or contiguous storage goes back to RM as soon as it is released.
+        clearFlags(kAccelMemReusable | kAccelMemKeepMappings);
+    }
     return true;
 }
 
@@ -4038,6 +4045,11 @@ bool NVVidMemory::matchForReuse(void *priv, unsigned long long size) {
     NVScopedLock guard(_mapLock);
     // A live pooled range must pass through retirement and scrub before changing owners.
     return !isSubAllocated() &&
+    // NVResource::allocMemory() requests a zero-fill for every resource, so old contents never reach the new one. An
+    // evicted object has nothing to offer, and 4 KiB pages are only valid for private storage.
+           _rmMem &&
+           !(_rmMemDesc.flags & NVRM_MEM_FLAG_ALLOW_4K) &&
+           !_purgeable &&
            !_displayPinCount &&
            !_unwiring &&
            !_retiring &&
