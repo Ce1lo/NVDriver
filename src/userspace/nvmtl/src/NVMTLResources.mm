@@ -1968,7 +1968,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         [dev freeTicSlots:_ticSlot count:_ticCount ? _ticCount : 1u];
         _ticSlot = 0u;
         _ticCount = 0u;
-        _storageTicSlot = 0u;
     }
     if (_surfaceRef) {
         CFRelease(_surfaceRef);
