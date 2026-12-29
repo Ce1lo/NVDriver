@@ -41,14 +41,20 @@ bool NVVideoResource::prepare(IOAccelResource2 *res, NVTask *task) {
     return _map && IOAccelVideoABI::owner(_map) == task && _map->getGPUVirtualAddress() && memory();
 }
 
-NVVideoMapping::NVVideoMapping(const NVVideoResource &resource, uint64_t offset, uint64_t bytes, bool write) {
-    if (!resource._map || !bytes)
+NVVideoMapping::NVVideoMapping(const NVVideoResource &resource, uint64_t offset, uint64_t bytes, bool write)
+    : NVVideoMapping(
+          resource._map && offset <= resource._map->getLength() && bytes <= resource._map->getLength() - offset
+              ? resource.memory()
+              : nullptr,
+          offset,
+          bytes,
+          write) {}
+
+NVVideoMapping::NVVideoMapping(const IOAccelMemory *memory, uint64_t offset, uint64_t bytes, bool write) {
+    if (!memory || !bytes)
         return;
-    auto *memory = resource.memory();
     auto *md = nvGetSysMemoryDescriptor(memory);
     if (!md ||
-        offset > resource._map->getLength() ||
-        bytes > resource._map->getLength() - offset ||
         offset > md->getLength() ||
         bytes > md->getLength() - offset ||
         offset > memory->getLength() ||
@@ -150,14 +156,18 @@ bool NVVideoPlanes::prepare(const IOAccelContext2 &context,
         auto *backing = NVResource::resolveStorageResource(res);
         if (!backing ||
             (store && store != backing) ||
-            IOAccelVideoABI::resourceType(backing) != 0x80U ||
+            (IOAccelVideoABI::resourceType(backing) & ~0x40U) != 0x80U ||
             !resources[i].prepare(res, task))
             return false;
         store = backing;
     }
+    storage = OSDynamicCast(NVResource, store);
     auto *cache = IOAccelVideoABI::surfaceCache(store);
     surface = cache ? IOAccelVideoABI::surface(cache) : nullptr;
+    // Only a storage with the layout of the surface has its planes where IOSurface placed them.
     return surface &&
+           storage &&
+           !storage->hasLinearShadow() &&
            surface->getPlaneCount() == 2 &&
            resources[0].memory() == resources[1].memory() &&
            resources[0].memory() != buffer.memory();
@@ -180,16 +190,20 @@ uint64_t NVVideoPlanes::length() const {
            blits[1].lineBytes;
 }
 
-bool NVVideoPlanes::waitForRead(NVChannel *channel, NVEventMachine *events) const {
+const IOAccelMemory *NVVideoPlanes::waitForSystemCopy(NVChannel *channel, NVEventMachine *events) const {
+    if (!storage->updateSystemCopy())
+        return nullptr;
     IOAccelEvent dependencies {};
     events->initEvent(&dependencies);
     for (const auto &plane : resources)
         nvMergeResourceEventsIntoBarrier(channel, plane._resource, &dependencies, false);
-    if (events->isEventHardwareComplete(&dependencies))
-        return true;
-    auto pending = dependencies;
-    events->finishEvent(&pending);
-    return events->isEventHardwareComplete(&dependencies);
+    if (!events->isEventHardwareComplete(&dependencies)) {
+        auto pending = dependencies;
+        events->finishEvent(&pending);
+        if (!events->isEventHardwareComplete(&dependencies))
+            return nullptr;
+    }
+    return storage->systemMemory();
 }
 
 bool NVVideoPlanes::matchesDepth(uint32_t depth) const {
@@ -200,31 +214,30 @@ bool NVVideoPlanes::matchesDepth(uint32_t depth) const {
 void NVVideoBuffer::reset() {
     if (memory) {
         auto *rm = owner->getRmAdapter();
-        if (va && backing)
+        if (va && backing && !shared && !OSDynamicCast(NVVidMemory, backing))
             owner->unmapImport(backing, memory, space, va);
         else if (va)
             nvrm_kpi_unmap_gpu_va(rm, space, memory, va);
+        if (shared) {
+            nvrm_kpi_release_memory(rm, memory);
+        } else {
         if (vram)
             owner->accountVramFree(size);
         nvrm_kpi_free_memory(rm, memory);
-    }
-    if (backing) {
-        backing->complete();
-        OSSafeReleaseNULL(backing);
     }
     owner = nullptr;
     space = nullptr;
     memory = nullptr;
     va = size = 0;
     cpu = nullptr;
-    vram = false;
+    vram = shared = false;
 }
 
-bool NVVideoBuffer::map(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes) {
+bool NVVideoBuffer::map(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes, uint64_t offset) {
     owner = accel;
     space = vas;
     if (size < bytes ||
-        nvrm_kpi_map_gpu_va(owner->getRmAdapter(), space, memory, 0, 0, size, 0, &va) != kIOReturnSuccess ||
+        nvrm_kpi_map_gpu_va(owner->getRmAdapter(), space, memory, 0, offset, size, 0, &va) != kIOReturnSuccess ||
         !va ||
         (va & 255) ||
         va >= kNVVideoVaSize ||
@@ -260,15 +273,26 @@ bool NVVideoBuffer::allocate(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint6
 
 void NVVideoOutput::reset() {
     mapping.reset();
+    if (backing) {
+        if (!OSDynamicCast(NVVidMemory, backing))
+            backing->complete();
+        OSSafeReleaseNULL(backing);
+    }
     descriptor = nullptr;
-    length = used = 0;
+    length = offset = used = 0;
 }
 
 bool NVVideoOutput::matches(uint64_t bytes) const {
-    return mapping.backing &&
-           mapping.address() &&
-           length == bytes &&
-           descriptor == nvGetSysMemoryDescriptor(mapping.backing);
+    if (!backing || !mapping.address() || length != bytes)
+        return false;
+    if (auto *vid = OSDynamicCast(NVVidMemory, backing))
+        return mapping.memory == vid->getRmMemory() && offset == vid->getRmSubOffset();
+    return descriptor == nvGetSysMemoryDescriptor(backing);
+}
+
+void NVVideoOutput::dropReplaced() {
+    if (backing && !busy && !matches(length))
+        reset();
 }
 
 bool NVVideoOutput::pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMemory *mem, uint64_t bytes) {
@@ -276,6 +300,25 @@ bool NVVideoOutput::pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMem
     if (busy)
         return false;
     reset();
+    if (auto *vid = OSDynamicCast(NVVidMemory, mem)) {
+        // The resources of the picture hold residency while a copy is in flight. Between pictures the allocation may be
+        // evicted: the reference only keeps it valid for the private VA, and matches() notices the replacement.
+        mapping.memory = vid->retainRmMemory();
+        if (!mapping.memory)
+            return false;
+        mem->retain();
+        backing = mem;
+        length = bytes;
+        offset = vid->getRmSubOffset();
+        mapping.owner = accel;
+        mapping.vram = mapping.shared = true;
+        mapping.size = vid->getLogicalSizeBytes();
+        if (!mapping.map(accel, vas, bytes, offset)) {
+            reset();
+            return false;
+        }
+        return true;
+    }
     // Keep the backing wired until after the private VA has been unmapped.
     if (!mem->prepare())
         return false;
