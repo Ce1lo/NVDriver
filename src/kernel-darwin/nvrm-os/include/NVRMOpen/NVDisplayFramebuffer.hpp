@@ -87,7 +87,9 @@ public:
     static uint32_t collectStandard(const NvKmsKapiFunctionsTable &kapi,
                                     NvKmsKapiDevice *dev,
                                     NvKmsKapiDisplay display,
-                                    StandardModes &modes);
+                                    StandardModes &modes,
+                                    bool vrrSupported = false,
+                                    const NVRMVrrRange *vrrRange = nullptr);
     bool init(const NVRMOpenAdapter &adapter);
     void destroy();
     void replaceStandard(const NVDisplayModeEntry *modes, uint32_t count);

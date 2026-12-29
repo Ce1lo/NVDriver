@@ -45,7 +45,9 @@ void NVDisplayModeCatalog::destroy() {
 uint32_t NVDisplayModeCatalog::collectStandard(const NvKmsKapiFunctionsTable &kapi,
                                                NvKmsKapiDevice *dev,
                                                NvKmsKapiDisplay display,
-                                               StandardModes &modes) {
+                                               StandardModes &modes,
+                                               bool vrrSupported,
+                                               const NVRMVrrRange *vrrRange) {
     if (!kapi.getDisplayMode) {
         return 0;
     }
@@ -71,6 +73,113 @@ uint32_t NVDisplayModeCatalog::collectStandard(const NvKmsKapiFunctionsTable &ka
         }
         if (more == 0) {
             break;
+        }
+    }
+
+    // For high-refresh VRR panels, expose intermediate 120Hz / 90Hz native-resolution modes
+    // validated directly by NVKMS so HiDPI scaling can run cooler without EDID overrides.
+    if (vrrSupported && kapi.validateDisplayMode && count > 0 && count < kMaxDisplayModes) {
+        uint32_t targetW = 0, targetH = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (modes[i].preferred) {
+                targetW = modes[i].width;
+                targetH = modes[i].height;
+                break;
+            }
+        }
+        if (!targetW || !targetH) {
+            uint64_t bestArea = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint64_t area = static_cast<uint64_t>(modes[i].width) * modes[i].height;
+                if (area > bestArea) {
+                    bestArea = area;
+                    targetW = modes[i].width;
+                    targetH = modes[i].height;
+                }
+            }
+        }
+
+        const NVDisplayModeEntry *maxMode = nullptr;
+        uint32_t maxHz = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (modes[i].width != targetW || modes[i].height != targetH || !modes[i].hasKapiMode) {
+                continue;
+            }
+            const uint32_t hz = (modes[i].kapiMode.timings.refreshRate + 500U) / 1000U;
+            if (hz > maxHz) {
+                maxHz = hz;
+                maxMode = &modes[i];
+            }
+        }
+
+        if (maxMode && maxHz >= 140U) {
+            const auto &baseT = maxMode->kapiMode.timings;
+            if (baseT.hTotal > baseT.hVisible && baseT.vTotal > baseT.vVisible) {
+                uint32_t minHz = 48U;
+                if (vrrRange && vrrRange->minimum >= 30U && vrrRange->minimum < maxHz) {
+                    minHz = vrrRange->minimum;
+                }
+                constexpr uint32_t kTargets[] = {120U, 90U};
+                for (uint32_t targetHz : kTargets) {
+                    if (count >= kMaxDisplayModes) {
+                        break;
+                    }
+                    if (targetHz >= maxHz - 5U || targetHz < minHz) {
+                        continue;
+                    }
+                    bool exists = false;
+                    for (uint32_t i = 0; i < count; ++i) {
+                        if (modes[i].width == targetW && modes[i].height == targetH) {
+                            const uint32_t hz = (modes[i].kapiMode.timings.refreshRate + 500U) / 1000U;
+                            if (hz + 2U >= targetHz && targetHz + 2U >= hz) {
+                                exists = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (exists) {
+                        continue;
+                    }
+
+                    // Candidate A: scaled pixel clock with exact native blanking.
+                    NVDisplayModeEntry cand = *maxMode;
+                    cand.preferred = false;
+                    const uint64_t scaledPclk =
+                        static_cast<uint64_t>(baseT.hTotal) * baseT.vTotal * targetHz;
+                    cand.kapiMode.timings.pixelClockHz = static_cast<NvU32>(scaledPclk);
+                    cand.kapiMode.timings.refreshRate = targetHz * 1000U;
+                    bool ok = (scaledPclk > 0ULL && scaledPclk <= UINT32_MAX) &&
+                              (kapi.validateDisplayMode(dev, display, &cand.kapiMode) != NV_FALSE);
+
+                    // Candidate B: VBlank stretch at native pixel clock.
+                    if (!ok) {
+                        cand = *maxMode;
+                        cand.preferred = false;
+                        const uint64_t denom = static_cast<uint64_t>(baseT.hTotal) * targetHz;
+                        const uint64_t stretchedVTotal =
+                            denom ? ((static_cast<uint64_t>(baseT.pixelClockHz) + denom / 2ULL) / denom) : 0ULL;
+                        if (stretchedVTotal > baseT.vTotal &&
+                            stretchedVTotal <= static_cast<uint64_t>(baseT.vVisible) + 16384ULL) {
+                            cand.kapiMode.timings.vTotal = static_cast<NvU32>(stretchedVTotal);
+                            cand.kapiMode.timings.refreshRate = targetHz * 1000U;
+                            ok = (kapi.validateDisplayMode(dev, display, &cand.kapiMode) != NV_FALSE);
+                        }
+                    }
+
+                    if (ok) {
+                        cand.modeId = static_cast<IODisplayModeID>(++count);
+                        cand.refreshHz16_16 = targetHz << 16;
+                        modes[count - 1] = cand;
+                        NVRM_LOG("display 0x%x: synthesized VRR mode %ux%u @%uHz (pclk=%u Hz, vTotal=%u)",
+                                 display,
+                                 cand.width,
+                                 cand.height,
+                                 targetHz,
+                                 cand.kapiMode.timings.pixelClockHz,
+                                 cand.kapiMode.timings.vTotal);
+                    }
+                }
+            }
         }
     }
     return count;

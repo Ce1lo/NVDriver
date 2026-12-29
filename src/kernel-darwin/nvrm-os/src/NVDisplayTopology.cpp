@@ -319,8 +319,8 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
             if (!NVRMOpenRegistry::nvkmsReadOutput(adapter, dev, scratch->dyn, connector, outSnap->output)) {
                 break;
             }
-            outSnap->modeCount =
-                NVDisplayModeCatalog::collectStandard(kapi, dev, outSnap->displayHandle, outSnap->modes);
+            outSnap->modeCount = NVDisplayModeCatalog::collectStandard(
+                kapi, dev, outSnap->displayHandle, outSnap->modes, outSnap->vrrSupported, &outSnap->output.vrr);
         }
         setAssignmentLocked(adapter, headIndex, outSnap->connected ? outSnap : nullptr);
         probed = true;
