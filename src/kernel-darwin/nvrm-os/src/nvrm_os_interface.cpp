@@ -1265,12 +1265,75 @@ NvBool NV_API_CALL os_is_nvswitch_present(void) { return NV_FALSE; }
 NvBool NV_API_CALL os_supports_kernel_suspend_notifiers(void) { return NV_FALSE; }
 NvBool NV_API_CALL os_is_init_ns(void) { return NV_TRUE; }
 
+struct NVRMUserPagesPinOs {
+    uint32_t magic; // 0x55504E31 ("UPN1") - layout matches NVRMUserPagesPin
+    uint32_t reserved;
+    IOMemoryDescriptor *memory;
+    uint64_t pageCount;
+};
+
+static constexpr uint32_t kNVRMUserPinMagicOs = 0x55504E31U;
+static constexpr uint64_t kNVRMMaxPinSinglePages = 262144ULL; // 1 GiB per single pin
+static volatile SInt64 gUserPinLivePages = 0;
+
+static uint64_t userPinCapPages() {
+    static uint64_t cachedCap = 0;
+    if (cachedCap != 0) {
+        return cachedCap;
+    }
+    uint64_t memBytes = 0;
+    size_t memLen = sizeof(memBytes);
+    uint64_t cap = 262144ULL; // 1 GiB fallback
+    if (sysctlbyname("hw.memsize", &memBytes, &memLen, nullptr, 0) == 0 && memBytes > 0) {
+        const uint64_t quarter = memBytes >> 2;
+        cap = (quarter >= (1ULL << 30)) ? (quarter >> 12) : 262144ULL;
+    }
+    cachedCap = cap;
+    return cap;
+}
+
 NV_STATUS NV_API_CALL os_lock_user_pages(void *addr, NvU64 pageCount, void **pPrivate, NvU32 flags) {
-    (void)addr;
-    (void)pageCount;
-    (void)pPrivate;
-    (void)flags;
-    return NV_ERR_NOT_SUPPORTED;
+    if (addr == nullptr || pageCount == 0 || pPrivate == nullptr) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if ((reinterpret_cast<uintptr_t>(addr) & (os_page_size - 1ULL)) != 0) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (pageCount > kNVRMMaxPinSinglePages) {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+    const uint64_t cap = userPinCapPages();
+    const int64_t curPinned = OSAddAtomic64(0, &gUserPinLivePages);
+    if (curPinned < 0 || static_cast<uint64_t>(curPinned) + pageCount > cap) {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+
+    const IOOptionBits dir = (flags & 1U) ? kIODirectionInOut : kIODirectionOut;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+        static_cast<mach_vm_address_t>(reinterpret_cast<uintptr_t>(addr)),
+        static_cast<mach_vm_size_t>(pageCount << os_page_shift),
+        dir,
+        current_task());
+    if (md == nullptr) {
+        return NV_ERR_NO_MEMORY;
+    }
+    if (md->prepare(dir) != kIOReturnSuccess) {
+        md->release();
+        return NV_ERR_OPERATING_SYSTEM;
+    }
+
+    auto *pin = static_cast<NVRMUserPagesPinOs *>(IOMallocZero(sizeof(NVRMUserPagesPinOs)));
+    if (pin == nullptr) {
+        md->complete(dir);
+        md->release();
+        return NV_ERR_NO_MEMORY;
+    }
+    pin->magic = kNVRMUserPinMagicOs;
+    pin->memory = md;
+    pin->pageCount = pageCount;
+    OSAddAtomic64(static_cast<SInt64>(pageCount), &gUserPinLivePages);
+    *pPrivate = pin;
+    return NV_OK;
 }
 NV_STATUS NV_API_CALL os_lookup_user_io_memory(void *addr, NvU64 pageCount, NvU64 **physAddrs) {
     (void)addr;
@@ -1280,15 +1343,23 @@ NV_STATUS NV_API_CALL os_lookup_user_io_memory(void *addr, NvU64 pageCount, NvU6
 }
 NV_STATUS NV_API_CALL os_unlock_user_pages(NvU64 pageCount, void *pPrivate, NvU32 flags) {
     (void)pageCount;
-    (void)pPrivate;
     (void)flags;
-    return NV_ERR_NOT_SUPPORTED;
+    auto *pin = static_cast<NVRMUserPagesPinOs *>(pPrivate);
+    if (pin == nullptr || pin->magic != kNVRMUserPinMagicOs) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    pin->magic = 0;
+    if (pin->memory != nullptr) {
+        pin->memory->complete();
+        pin->memory->release();
+        pin->memory = nullptr;
+    }
+    OSAddAtomic64(-static_cast<SInt64>(pin->pageCount), &gUserPinLivePages);
+    IOFree(pin, sizeof(NVRMUserPagesPinOs));
+    return NV_OK;
 }
 NV_STATUS NV_API_CALL os_match_mmap_offset(void *pAllocPrivate, NvU64 offset, NvU64 *pPageIndex) {
-    (void)pAllocPrivate;
-    (void)offset;
-    (void)pPageIndex;
-    return NV_ERR_OBJECT_NOT_FOUND;
+    return NVRMOpenRegistry::matchDmaAllocMmapOffset(pAllocPrivate, offset, pPageIndex);
 }
 
 NV_STATUS NV_API_CALL os_get_smbios_header(NvU64 *pSmbsAddr) {

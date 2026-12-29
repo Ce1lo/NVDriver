@@ -18,6 +18,12 @@
 
 class NVDADisplayFramebuffer;
 class NVDC;
+#pragma push_macro("NVRM")
+#ifdef NVRM
+#undef NVRM
+#endif
+class NVRM;
+#pragma pop_macro("NVRM")
 
 class NVRMOpen : public IOService {
     OSDeclareDefaultStructors(NVRMOpen);
@@ -28,6 +34,12 @@ private:
     IOPCIDevice *_pciDevice = nullptr;
     NVDADisplayFramebuffer *_framebuffers[NVKMS_KAPI_MAX_HEADS] {};
     NVDC *_agdcService = nullptr;
+#pragma push_macro("NVRM")
+#ifdef NVRM
+#undef NVRM
+#endif
+    NVRM *_nvrmBridgeService = nullptr;
+#pragma pop_macro("NVRM")
     uint32_t _fbCount = 0;
     IOLock *_displayStartLock = nullptr;
     IONotifier *_powerSourceMatchNotifier = nullptr;
