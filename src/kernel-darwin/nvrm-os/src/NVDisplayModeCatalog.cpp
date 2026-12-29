@@ -141,29 +141,30 @@ uint32_t NVDisplayModeCatalog::collectStandard(const NvKmsKapiFunctionsTable &ka
                         continue;
                     }
 
-                    // Candidate A: scaled pixel clock with exact native blanking.
+                    // Candidate A: VBlank stretch at exact native pixel clock (true Adaptive-Sync/VRR timing).
                     NVDisplayModeEntry cand = *maxMode;
                     cand.preferred = false;
-                    const uint64_t scaledPclk =
-                        static_cast<uint64_t>(baseT.hTotal) * baseT.vTotal * targetHz;
-                    cand.kapiMode.timings.pixelClockHz = static_cast<NvU32>(scaledPclk);
-                    cand.kapiMode.timings.refreshRate = targetHz * 1000U;
-                    bool ok = (scaledPclk > 0ULL && scaledPclk <= UINT32_MAX) &&
-                              (kapi.validateDisplayMode(dev, display, &cand.kapiMode) != NV_FALSE);
+                    const uint64_t denom = static_cast<uint64_t>(baseT.hTotal) * targetHz;
+                    const uint64_t stretchedVTotal =
+                        denom ? ((static_cast<uint64_t>(baseT.pixelClockHz) + denom / 2ULL) / denom) : 0ULL;
+                    bool ok = false;
+                    if (stretchedVTotal > baseT.vTotal &&
+                        stretchedVTotal <= static_cast<uint64_t>(baseT.vVisible) + 16384ULL) {
+                        cand.kapiMode.timings.vTotal = static_cast<NvU32>(stretchedVTotal);
+                        cand.kapiMode.timings.refreshRate = targetHz * 1000U;
+                        ok = (kapi.validateDisplayMode(dev, display, &cand.kapiMode) != NV_FALSE);
+                    }
 
-                    // Candidate B: VBlank stretch at native pixel clock.
+                    // Candidate B: scaled pixel clock with exact native blanking.
                     if (!ok) {
                         cand = *maxMode;
                         cand.preferred = false;
-                        const uint64_t denom = static_cast<uint64_t>(baseT.hTotal) * targetHz;
-                        const uint64_t stretchedVTotal =
-                            denom ? ((static_cast<uint64_t>(baseT.pixelClockHz) + denom / 2ULL) / denom) : 0ULL;
-                        if (stretchedVTotal > baseT.vTotal &&
-                            stretchedVTotal <= static_cast<uint64_t>(baseT.vVisible) + 16384ULL) {
-                            cand.kapiMode.timings.vTotal = static_cast<NvU32>(stretchedVTotal);
-                            cand.kapiMode.timings.refreshRate = targetHz * 1000U;
-                            ok = (kapi.validateDisplayMode(dev, display, &cand.kapiMode) != NV_FALSE);
-                        }
+                        const uint64_t scaledPclk =
+                            static_cast<uint64_t>(baseT.hTotal) * baseT.vTotal * targetHz;
+                        cand.kapiMode.timings.pixelClockHz = static_cast<NvU32>(scaledPclk);
+                        cand.kapiMode.timings.refreshRate = targetHz * 1000U;
+                        ok = (scaledPclk > 0ULL && scaledPclk <= UINT32_MAX) &&
+                             (kapi.validateDisplayMode(dev, display, &cand.kapiMode) != NV_FALSE);
                     }
 
                     if (ok) {
@@ -177,6 +178,15 @@ uint32_t NVDisplayModeCatalog::collectStandard(const NvKmsKapiFunctionsTable &ka
                                  targetHz,
                                  cand.kapiMode.timings.pixelClockHz,
                                  cand.kapiMode.timings.vTotal);
+                    } else {
+                        NVRM_LOG("display 0x%x: rejected synthesized VRR mode %ux%u @%uHz (base pclk=%u, hTotal=%u, vTotal=%u)",
+                                 display,
+                                 targetW,
+                                 targetH,
+                                 targetHz,
+                                 baseT.pixelClockHz,
+                                 baseT.hTotal,
+                                 baseT.vTotal);
                     }
                 }
             }
