@@ -8,65 +8,43 @@
 #ifndef nvgeforce_nvkernel_darwin_abi_h
 #define nvgeforce_nvkernel_darwin_abi_h
 
-#include <stdint.h>
+#include "../../../../NVIOAccelABI.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define NV_KERNEL_DARWIN_ABI_MIN_VERSION 1U
 #define NV_KERNEL_DARWIN_ABI_VERSION 2U
-
-// Resource creation vendor flag: pin backing memory and register its RM handle
-// in NVShared under IOAcceleratorFamily2's acceleratorLock at resource_create time.
-#define NV_KABI_RES_FLAG_PIN_RESIDENT (1U << 14)
 
 // Vendor-private IOAccelSharedUserClient2 externalMethod selectors.
 // Selectors < 0x100 belong to Apple's IOAcceleratorFamily2 and pass straight to super.
-#define kNVSharedExtMethodBase      0x100U
-#define kNVSharedSelGetDeviceInfo   0x100U
-#define kNVSharedSelVaReserve       0x101U
-#define kNVSharedSelVaFree          0x102U
-#define kNVSharedSelVaBind          0x103U
-#define kNVSharedSelVaUnbind        0x104U
-#define kNVSharedSelResidencyPin    0x105U
-#define kNVSharedSelResidencyUnpin  0x106U
-#define kNVSharedSelReadPtimer      0x107U
+#define kNVSharedExtMethodBase 0x100U
+#define kNVSharedSelGetDeviceInfo 0x100U
+#define kNVSharedSelVaReserve 0x101U
+#define kNVSharedSelVaFree 0x102U
+#define kNVSharedSelVaBind 0x103U
+#define kNVSharedSelVaUnbind 0x104U
+#define kNVSharedSelReadPtimer 0x107U
 
 #define NV_KABI_PAGE_SMALL_BYTES 4096ULL
 #define NV_KABI_PAGE_BIG_BYTES (64ULL << 10)
 #define NV_KABI_PAGE_HUGE_BYTES (2ULL << 20)
 
-// Explicit VA reservation flags (NVKernelVaReserveIn::flags).
-#define NV_KABI_VA_FLAG_SPARSE      (1U << 0)
-#define NV_KABI_VA_FLAG_REPLAY      (1U << 1)
-#define NV_KABI_VA_FLAG_FIXED       (1U << 2)
-#define NV_KABI_VA_FLAG_GART        (1U << 3)
-#define NV_KABI_VA_FLAG_PAGE_4KB    (1U << 4)
-#define NV_KABI_VA_FLAG_PAGE_BIG    (1U << 5)
-#define NV_KABI_VA_FLAG_PAGE_HUGE   (1U << 6)
+// Reservations carry exactly one page size selected by the allocator.
+#define NV_KABI_VA_FLAG_SPARSE (1U << 0)
+#define NV_KABI_VA_FLAG_REPLAY (1U << 1)
+#define NV_KABI_VA_FLAG_FIXED (1U << 2)
+#define NV_KABI_VA_FLAG_GART (1U << 3)
+#define NV_KABI_VA_FLAG_PAGE_4KB (1U << 4)
+#define NV_KABI_VA_FLAG_PAGE_BIG (1U << 5)
+#define NV_KABI_VA_FLAG_PAGE_HUGE (1U << 6)
 
 // Explicit VA bind flags (NVKernelVaBindIn::flags).
-#define NV_KABI_BIND_FLAG_READ_ONLY         (1U << 0)
+#define NV_KABI_BIND_FLAG_READ_ONLY (1U << 0)
 #define NV_KABI_BIND_FLAG_PTE_KIND_OVERRIDE (1U << 1)
-#define NV_KABI_BIND_FLAG_PAGE_4KB          (1U << 2)
-#define NV_KABI_BIND_FLAG_PAGE_BIG          (1U << 3)
-#define NV_KABI_BIND_FLAG_PAGE_HUGE         (1U << 4)
-
-// GPFIFO wire entry flags (matching NVCommandQueue.hpp).
-#define NV_KABI_GPFIFO_SYNC             (1U << 0)
-#define NV_KABI_GPFIFO_OPTIONAL_ZCULL   (1U << 1)
-#define NV_KABI_GPFIFO_INCOMPLETE       (1U << 2)
-
-// Kernel command submit flags (NVKernelCmdGpfifoSubmit::reserved).
-#define NV_KABI_SUBMIT_EXPLICIT_COHERENCY (1U << 0)
-#define NV_KABI_SUBMIT_NEED_SYSMEM_READ   (1U << 1)
-#define NV_KABI_SUBMIT_NEED_SYSMEM_WRITE  (1U << 2)
-#define NV_KABI_SUBMIT_ASYNC_COPY         (1U << 3)
-#define NV_KABI_SUBMIT_COMPUTE_ONLY       (1U << 4)
-#define NV_KABI_SUBMIT_NVK                (1U << 9)
-
-#define NV_KABI_MAX_RESIDENCY_BATCH 64U
+#define NV_KABI_BIND_FLAG_PAGE_4KB (1U << 2)
+#define NV_KABI_BIND_FLAG_PAGE_BIG (1U << 3)
+#define NV_KABI_BIND_FLAG_PAGE_HUGE (1U << 4)
 
 typedef struct NVKernelDeviceInfoOut {
     uint32_t abiVersion;
@@ -159,12 +137,6 @@ typedef struct NVKernelVaUnbindIn {
     uint64_t vaOffsetBytes;
     uint64_t rangeBytes;
 } NVKernelVaUnbindIn;
-
-typedef struct NVKernelResidencyBatchIn {
-    uint32_t count;
-    uint32_t reserved;
-    uint32_t resourceIds[NV_KABI_MAX_RESIDENCY_BATCH];
-} NVKernelResidencyBatchIn;
 
 typedef struct NVKernelReadPtimerOut {
     uint64_t gpuTimeNs;

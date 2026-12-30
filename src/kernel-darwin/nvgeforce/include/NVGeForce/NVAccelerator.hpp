@@ -16,6 +16,7 @@
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
+#include "../../../../NVIOAccelABI.h"
 #include "ioaccel_abi/ioaccel_family2.hpp"
 #include "NVRMOpen/NVRMOpenKPI.h"
 
@@ -33,9 +34,6 @@ struct NVVramRetirement;
 struct NVPagingZeroRange;
 struct NVPagingLinearCopyRange;
 struct NVPagingTexBlitDesc;
-
-static constexpr uint32_t kNVStatusPageMagic = 0x4E565350U;
-static constexpr uint32_t kNVStatusPageVersion = 1U;
 
 class NVScopedLock {
 public:
@@ -69,18 +67,6 @@ private:
     IOLock *_lock;
     bool _locked;
 };
-
-struct NVSharedStatusPage {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t channelResetGen;
-    uint32_t reservedDisplayMask;
-    uint32_t ptimerSeq;
-    uint32_t pmResumeGen;
-    uint64_t ptimerCalibHostNs;
-    uint64_t ptimerCalibGpuNs;
-};
-static_assert(sizeof(NVSharedStatusPage) == 40U, "NVSharedStatusPage must be 40 bytes");
 
 class NVStatistics : public IOAccelStatistics2 {
     OSDeclareDefaultStructors(NVStatistics);
@@ -463,9 +449,6 @@ public:
     bool unmapImport(IOAccelMemory *backing, NVRMMemoryHandle *memory, NVRMVASpaceHandle *vaspace, uint64_t va);
     bool beginExternalMapOperation();
     void endExternalMapOperation();
-    bool isAcceleratorLockedByCurrentThread() const {
-        return __atomic_load_n(&_acceleratorLockOwner, __ATOMIC_ACQUIRE) == current_thread();
-    }
     bool redirectIdleMappings(IOAccelMemory *source,
                               IOAccelMemory *destination,
                               bool publish,

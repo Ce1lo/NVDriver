@@ -13,6 +13,7 @@
 #include <IOKit/IOLib.h>
 #include <string.h>
 
+#include "../../../../NVIOAccelABI.h"
 #include "ioaccel_abi/ioaccel_family2.hpp"
 #include "NVRMOpen/NVRMOpenKPI.h"
 
@@ -191,22 +192,6 @@ public:
     virtual uint64_t allocate(IOAccelMemoryMap const *map) APPLE_KEXT_OVERRIDE;
 };
 
-static constexpr uint32_t kNVResArgsMagic = 0x4E565231U;
-static constexpr uint32_t kNVResFlagBar1CpuVisible = (1U << 0);
-static constexpr uint32_t kNVResFlagCompressed = (1U << 1);
-static constexpr uint32_t kNVResFlagLinearShadow = (1U << 2);
-static constexpr uint32_t kNVResFlagDepthZ16 = (1U << 3);
-static constexpr uint32_t kNVResFlagDepthZ24S8 = (1U << 4);
-static constexpr uint32_t kNVResFlagDepthZ32F = (1U << 5);
-static constexpr uint32_t kNVResFlagDepthZ32FS8 = (1U << 6);
-static constexpr uint32_t kNVResFlagStencilS8 = (1U << 7);
-static constexpr uint32_t kNVResFlagStatusPage = (1U << 8);
-static constexpr uint32_t kNVResFlagBlockLinear = (1U << 10);
-static constexpr uint32_t kNVResFlagScanout = (1U << 11);
-static constexpr uint32_t kNVResFlagAppBar1 = (1U << 12);
-static constexpr uint32_t kNVResFlagManagedConstants = (1U << 13);
-static constexpr uint32_t kNVResFlagPinResident = (1U << 14);
-
 static constexpr uint32_t kNVTexMaxMipLevels = 16U;
 
 struct NVTexLinearLevelInfo {
@@ -252,27 +237,6 @@ bool nvExtractPageRangeFromAccelMemory(const IOAccelMemory *memObj,
                                        uint64_t *outBaseByteOff);
 IOMemoryDescriptor *nvGetSysMemoryDescriptor(const IOAccelMemory *memObj);
 uint32_t nvSysMemoryImportFlags(const IOAccelMemory *memObj);
-
-static constexpr uint32_t kNVResInfoMagic = 0x4E564931U;
-static constexpr uint32_t kNVResInfoFlagBar1Mapped = (1U << 0);
-static constexpr uint32_t kNVResInfoFlagCompressed = (1U << 1);
-static constexpr uint32_t kNVResInfoFlagVram = (1U << 2);
-static constexpr uint32_t kNVResInfoFlagBlockLinear = (1U << 3);
-static constexpr uint32_t kNVResInfoFlagStatusMapped = (1U << 4);
-static constexpr uint32_t kNVResInfoFlagPteVerified = (1U << 5);
-static constexpr uint32_t kNVResInfoFlagPitchLinear = (1U << 6);
-
-static constexpr uint32_t kNVDirtyVendorTexRectBase = 0x10000000U;
-
-struct NVResourceInfoReturn {
-    uint32_t magic;
-    uint32_t flags;
-    uint64_t bar1UserVa;
-    uint64_t sizeBytes;
-    uint32_t pteKind;
-    uint32_t reserved[5];
-};
-static_assert(sizeof(NVResourceInfoReturn) == 0x30U, "NVResourceInfoReturn must be 0x30 bytes");
 
 struct NVDirtyRange {
     uint64_t start;

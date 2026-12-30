@@ -58,8 +58,8 @@ static constexpr size_t kAccelSysMemOptionsOff = 0xD8;
 static constexpr size_t kAccelSysMemDmaOff = 0x148;
 static constexpr size_t kAccelVidMemOwnerResOff = 0x38;
 static constexpr size_t kAccelDevCacheSurfaceOff = 0x10;
-static constexpr size_t kAccelNewResVendorOff = 0x68;
-static constexpr size_t kAccelNewResLinShadowOff = 0x78;
+static constexpr size_t kAccelNewResVendorOff = offsetof(NVAccelNewResourceArgs, nvMagic);
+static constexpr size_t kAccelNewResLinShadowOff = sizeof(NVAccelNewResourceArgs);
 static constexpr uint64_t kBigPageSizeBytes = 64ULL << 10;
 static constexpr uint64_t kHugePageSizeBytes = 2ULL << 20;
 static constexpr uint64_t kHugePageMask = kHugePageSizeBytes - 1ULL;
@@ -3817,14 +3817,14 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
     if (_linearShadowInfo != nullptr) {
         info.flags |= hasPitchLinearCache() ? kNVResInfoFlagPitchLinear : kNVResInfoFlagBlockLinear;
         const NVTexLinearLevelInfo &lv0 = _linearShadowInfo->levels[0];
-        info.reserved[0] = lv0.tiledRowStrideBytes;
-        info.reserved[1] = static_cast<uint32_t>(lv0.yLog2) |
-                           (static_cast<uint32_t>(lv0.zLog2) << 8) |
-                           (static_cast<uint32_t>(lv0.blackwellGobKind) << 16) |
-                           ((_linearShadowInfo->bpp & 0xFFU) << 24);
-        info.reserved[2] = lv0.widthEl;
-        info.reserved[3] = lv0.heightEl;
-        info.reserved[4] = lv0.linearRowPitch;
+        info.reserved[kNVSurfaceTilePitch] = lv0.tiledRowStrideBytes;
+        info.reserved[kNVSurfaceGeometry] = static_cast<uint32_t>(lv0.yLog2) |
+                                            (static_cast<uint32_t>(lv0.zLog2) << 8) |
+                                            (static_cast<uint32_t>(lv0.blackwellGobKind) << 16) |
+                                            ((_linearShadowInfo->bpp & 0xFFU) << 24);
+        info.reserved[kNVSurfaceWidth] = lv0.widthEl;
+        info.reserved[kNVSurfaceHeight] = lv0.heightEl;
+        info.reserved[kNVSurfaceLinearPitch] = lv0.linearRowPitch;
     }
 
     memcpy(out, &info, sizeof(info));

@@ -926,9 +926,10 @@ IOReturn NVChannel::appendEntriesLocked(const NVGpfifoWireEntry *entries,
 
         if (chainEnd == i) {
             const auto &entry = entries[i++];
-            if (!entry.gpuVa || !entry.dwordCount || (!zcull && (entry.flags & kNVGpfifoOptionalZcull)))
+            if (!entry.gpu_va || !entry.dword_count || (!zcull && (entry.flags & kNVGpfifoOptionalZcull)))
                 continue;
-            const auto rc = appendGpfifoLocked(entry.gpuVa, entry.dwordCount, (entry.flags & kNVGpfifoSync) != 0, submit);
+            const auto rc =
+                appendGpfifoLocked(entry.gpu_va, entry.dword_count, (entry.flags & kNVGpfifoSync) != 0, submit);
             if (rc != kIOReturnSuccess)
                 return rc;
             ++submitted;
@@ -937,7 +938,7 @@ IOReturn NVChannel::appendEntriesLocked(const NVGpfifoWireEntry *entries,
 
         const uint32_t chainLen = (chainEnd - i) + 1U;
         for (uint32_t j = i; j <= chainEnd; ++j) {
-            if (!entries[j].gpuVa || !entries[j].dwordCount)
+            if (!entries[j].gpu_va || !entries[j].dword_count)
                 return kIOReturnBadArgument;
         }
         const uint32_t neededSlots = chainLen * maxSlotsPerEntry;
@@ -964,7 +965,7 @@ IOReturn NVChannel::appendEntriesLocked(const NVGpfifoWireEntry *entries,
 
         for (uint32_t j = i; j <= chainEnd; ++j) {
             const auto &entry = entries[j];
-            writeGpfifoNoWaitLocked(entry.gpuVa, entry.dwordCount, (entry.flags & kNVGpfifoSync) != 0);
+            writeGpfifoNoWaitLocked(entry.gpu_va, entry.dword_count, (entry.flags & kNVGpfifoSync) != 0);
             ++submitted;
         }
         i = chainEnd + 1U;
@@ -3091,7 +3092,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
             } else if (c->type == kNVKernelCmdGpfifoSubmit && size >= sizeof(NVKernelCmdGpfifoSubmit)) {
                 const auto *pkt = reinterpret_cast<const NVKernelCmdGpfifoSubmit *>(c);
                 hasGpfifo = true;
-                const uint32_t flags = pkt->reserved;
+                const uint32_t flags = pkt->header.flags;
                 isNvk |= (flags & kNVSubmitFlagNvk) != 0;
                 allExplicit &= (flags & kNVSubmitFlagExplicitCoherency) != 0;
                 allGraphics &= (flags & (kNVSubmitFlagNoCompute | kNVSubmitFlagComputeOnly | kNVSubmitFlagAsyncCopy)) ==
@@ -3099,10 +3100,10 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                 if (flags & kNVSubmitFlagExplicitCoherency) {
                     aggFlags |= flags;
                 }
-                if ((pkt->reserved & kNVSubmitFlagAsyncCopy) == 0) {
+                if ((pkt->header.flags & kNVSubmitFlagAsyncCopy) == 0) {
                     allAsyncCopy = false;
                 }
-                if ((pkt->reserved & kNVSubmitFlagComputeOnly) == 0) {
+                if ((pkt->header.flags & kNVSubmitFlagComputeOnly) == 0) {
                     allComputeOnly = false;
                 }
             } else {
@@ -3432,7 +3433,7 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
             const auto *pkt = reinterpret_cast<const NVKernelCmdGpfifoSubmit *>(cmdStart);
             const uint64_t maxEntries =
                 (cmdStart->size - offsetof(NVKernelCmdGpfifoSubmit, entries)) / sizeof(NVGpfifoWireEntry);
-            const uint32_t count = pkt->entryCount;
+            const uint32_t count = pkt->header.entryCount;
             if (count > maxEntries) {
                 failSubmission(kIOReturnBadArgument);
                 return;
@@ -3457,7 +3458,7 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
                     startTsTag,
                     false,
                     &emitted,
-                    _segNoCompute ? pkt->reserved : pkt->reserved & ~kNVSubmitFlagNoCompute,
+                    _segNoCompute ? pkt->header.flags : pkt->header.flags & ~kNVSubmitFlagNoCompute,
                     _currentCbFence);
                 if (emitPro && (emitted || rc == kIOReturnSuccess)) {
                     _needSegmentPrologue = false;

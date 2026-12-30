@@ -3023,12 +3023,7 @@ void NVAccelerator::publishPropertyMirror() {
         "NVClassEng3D",
         "NVClassCompute",
         "NVClassCopy",
-        "NVClassEng2D",
-        "NVClassM2MF",
-        "NVGPCCount",
         "NVTPCCount",
-        "NVExtendedBaseSupported",
-        "NVAsyncComputeSupported",
         "NVKernelDarwinABIVersion",
         "NVClassNvdec",
         "NVNvdecEngineCount",
@@ -3133,11 +3128,6 @@ void NVAccelerator::applyAcceleratorProperties() {
     setProperty("NVClassEng3D", static_cast<uint64_t>(_gpuInfo.classes.clsEng3D), 32);
     setProperty("NVClassCompute", static_cast<uint64_t>(_gpuInfo.classes.clsCompute), 32);
     setProperty("NVClassCopy", static_cast<uint64_t>(_gpuInfo.classes.clsCopy), 32);
-    setProperty("NVClassEng2D", static_cast<uint64_t>(_gpuInfo.classes.clsEng2D), 32);
-    setProperty("NVClassM2MF", static_cast<uint64_t>(_gpuInfo.classes.clsM2mf), 32);
-    setProperty("NVGPCCount", static_cast<uint64_t>(_gpuInfo.gpcCount), 32);
-    setProperty("NVExtendedBaseSupported", (_gpuInfo.extendedBaseSupported != 0) ? kOSBooleanTrue : kOSBooleanFalse);
-    setProperty("NVAsyncComputeSupported", (_gpuInfo.asyncComputeSupported != 0) ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("NVKernelDarwinABIVersion", static_cast<uint64_t>(NV_KERNEL_DARWIN_ABI_VERSION), 32);
     const auto decodeClass = _gpuInfo.nvdecEngineCount && _gpuInfo.classes.clsCopy ? _gpuInfo.classes.clsNvdec : 0U;
     setProperty("NVClassNvdec", static_cast<uint64_t>(decodeClass), 32);
