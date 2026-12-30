@@ -2146,6 +2146,11 @@ NvBool nvkms_ioctl_from_kapi_try_pmlock(struct nvkms_per_open *popen,
     return nvkms_ioctl_from_kapi(popen, cmd, params_address, params_size);
 }
 
+// Suspend drains KAPI device references while holding the PM transition lock.
+// Taking it here would block the callers that suspend is waiting for.
+void nvkms_lock_pm_from_kapi(void) {}
+void nvkms_unlock_pm_from_kapi(void) {}
+
 nvkms_sema_handle_t *nvkms_sema_alloc(void) {
     auto *s = static_cast<nvkms_sema_t *>(IOMalloc(sizeof(nvkms_sema_t)));
     if (s == nullptr) {

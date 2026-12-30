@@ -1056,6 +1056,10 @@ NV_STATUS NV_API_CALL os_enable_pci_req_atomics(void *handle, enum os_pci_req_at
     return NV_ERR_NOT_SUPPORTED;
 }
 
+// Darwin has no TDISP RUN state or protected BAR mapping.
+NvBool NV_API_CALL os_is_tdisp_tdi_run_state(void *) { return NV_FALSE; }
+void *NV_API_CALL os_map_device_paddr_range_protected(NvU64, NvU64) { return nullptr; }
+
 void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size_bytes, NvU32 mode) {
     if (size_bytes == 0 || !nvrmCanSleep()) {
         return nullptr;
