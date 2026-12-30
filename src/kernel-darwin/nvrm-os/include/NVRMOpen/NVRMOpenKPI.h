@@ -345,6 +345,15 @@ NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory_owned(NVRMOpenAdapter *adapter,
                                                        uint32_t flags,
                                                        NVRMMemoryHandle **outHandle);
 
+// Consumes the page array on every path and the prepared wire only on success.
+NVRM_EXPORT IOReturn nvrm_kpi_import_wired_memory(NVRMOpenAdapter *adapter,
+                                                  uint64_t *pagePhysAddrs,
+                                                  uint32_t pageCount,
+                                                  uint32_t flags,
+                                                  void *wire,
+                                                  void (*releaseWire)(void *),
+                                                  NVRMMemoryHandle **outHandle);
+
 NVRM_EXPORT bool nvrm_kpi_has_gpu_mappings(const NVRMOpenAdapter *adapter, const NVRMMemoryHandle *memory);
 
 NVRM_EXPORT void nvrm_kpi_retain_memory(NVRMMemoryHandle *handle);
@@ -377,9 +386,9 @@ NVRM_EXPORT IOReturn nvrm_kpi_vaspace_reserve_va(NVRMOpenAdapter *adapter,
                                                  uint64_t *outGpuVa,
                                                  NVRMVaRangeHandle **outVaRange);
 
-NVRM_EXPORT void nvrm_kpi_vaspace_free_va(NVRMOpenAdapter *adapter,
-                                          NVRMVASpaceHandle *vaspace,
-                                          NVRMVaRangeHandle *vaRange);
+NVRM_EXPORT IOReturn nvrm_kpi_vaspace_free_va(NVRMOpenAdapter *adapter,
+                                              NVRMVASpaceHandle *vaspace,
+                                              NVRMVaRangeHandle *vaRange);
 
 NVRM_EXPORT IOReturn nvrm_kpi_map_gpu_va_ex(NVRMOpenAdapter *adapter,
                                             NVRMVASpaceHandle *vaspace,

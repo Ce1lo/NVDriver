@@ -88,10 +88,10 @@ NVRM_EXPORT IOReturn nvrm_kpi_vaspace_reserve_va(NVRMOpenAdapter *adapter,
         adapter, vaspace, fixedGpuVa, sizeBytes, alignBytes, flags, outGpuVa, outVaRange);
 }
 
-NVRM_EXPORT void nvrm_kpi_vaspace_free_va(NVRMOpenAdapter *adapter,
-                                          NVRMVASpaceHandle *vaspace,
-                                          NVRMVaRangeHandle *vaRange) {
-    NVRMOpenRegistry::rmVaspaceFreeVa(adapter, vaspace, vaRange);
+NVRM_EXPORT IOReturn nvrm_kpi_vaspace_free_va(NVRMOpenAdapter *adapter,
+                                              NVRMVASpaceHandle *vaspace,
+                                              NVRMVaRangeHandle *vaRange) {
+    return NVRMOpenRegistry::rmVaspaceFreeVa(adapter, vaspace, vaRange);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_map_gpu_va_ex(NVRMOpenAdapter *adapter,

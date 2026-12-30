@@ -832,11 +832,14 @@ struct NVRMClientReleases {
 
     struct Batch {
         List<NVRMChannelHandle> channels;
+        List<NVRMVaRangeHandle> ranges;
         List<NVRMMemoryHandle> memory;
         List<NVRMVASpaceHandle> vaspaces;
     };
 
     IORecursiveLock *lock;
+    uint32_t depth;
+    List<NVRMMemoryHandle> completedImports;
     NVRMPendingUnmap *unmaps;
     Batch sleeping;
     Batch quarantined;
@@ -1078,15 +1081,16 @@ void rmClientShutdown(NVRMOpenAdapter *adapter);
 // Channel destruction can recursively drop ZCULL, mappings and the last VAS reference.
 class RmReleaseGuard {
 public:
-    explicit RmReleaseGuard(NVRMOpenAdapter *adapter) : lock(adapter->clientReleases.lock) {
-        IORecursiveLockLock(lock);
+    explicit RmReleaseGuard(NVRMOpenAdapter *adapter) : releases(adapter->clientReleases) {
+        IORecursiveLockLock(releases.lock);
+        ++releases.depth;
     }
-    ~RmReleaseGuard() { IORecursiveLockUnlock(lock); }
+    ~RmReleaseGuard();
     RmReleaseGuard(const RmReleaseGuard &) = delete;
     RmReleaseGuard &operator=(const RmReleaseGuard &) = delete;
 
 private:
-    IORecursiveLock *lock;
+    NVRMClientReleases &releases;
 };
 
 bool drainClientUnmaps(NVRMOpenAdapter *adapter);
@@ -1179,7 +1183,7 @@ IOReturn rmVaspaceReserveVa(NVRMOpenAdapter *adapter,
                             uint32_t flags,
                             uint64_t *outGpuVa,
                             NVRMVaRangeHandle **outVaRange);
-void rmVaspaceFreeVa(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, NVRMVaRangeHandle *vaRange);
+IOReturn rmVaspaceFreeVa(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, NVRMVaRangeHandle *vaRange);
 IOReturn rmMemoryMapGpuVaEx(NVRMOpenAdapter *adapter,
                             NVRMVASpaceHandle *vaspace,
                             NVRMVaRangeHandle *vaRange,
