@@ -12,6 +12,7 @@
 #import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <dirent.h>
@@ -26,6 +27,10 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+
+static inline bool nvmtl_optional_flag(id object, SEL selector) {
+    return [object respondsToSelector:selector] && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(object, selector);
+}
 
 typedef struct __IOAccelDevice *IOAccelDeviceRef;
 typedef struct __IOAccelShared *IOAccelSharedRef;
@@ -563,7 +568,8 @@ static inline NVMTLSegmentProvider nvmtl_segment_provider(bool begin, bool end, 
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              textureType:(MTLTextureType)textureType
                                   levels:(NSRange)levelRange
-                                  slices:(NSRange)sliceRange;
+                                  slices:(NSRange)sliceRange
+                                 swizzle:(MTLTextureSwizzleChannels)swizzle;
 - (nullable instancetype)initWithBuffer:(MTLIOAccelBuffer *)buffer
                              descriptor:(MTLTextureDescriptor *)descriptor
                            sysMemOffset:(NSUInteger)sysMemOffset
@@ -771,7 +777,13 @@ typedef struct {
 
 @interface MTLIOAccelAccelerationStructure : MTLIOAccelResource
 @property(readonly) MTLIOAccelBuffer *buffer;
+@property(readonly) NSUInteger bufferOffset;
 @end
+
+static inline bool nvmtl_is_acceleration_structure(id resource) {
+    static Class cls = objc_lookUpClass("MTLIOAccelAccelerationStructure");
+    return [resource isKindOfClass:cls] && [resource respondsToSelector:@selector(buffer)];
+}
 
 @interface _MTLDynamicLibrary : NSObject
 - (nullable instancetype)initWithLibrary:(id<MTLLibrary>)library

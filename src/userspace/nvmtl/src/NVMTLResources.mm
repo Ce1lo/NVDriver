@@ -12,6 +12,7 @@
 #include "cl9097.h"
 #include "cl9297.h"
 #include "clb097tex.h"
+#include "clb197tex.h"
 #include "clcb97.h"
 #include "clcb97tex.h"
 #include "clcd97.h"
@@ -19,6 +20,7 @@
 #include "nvidia/hwref/turing/tu102/dev_mmu.h"
 #include "drf.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 extern "C" size_t IOSurfaceGetSizeOfPlane(IOSurfaceRef surface, size_t plane) __attribute__((weak_import));
@@ -690,14 +692,19 @@ static bool validSurfacePlane(IOSurfaceRef surface, size_t plane, const NVMTLTex
     const size_t alloc = IOSurfaceGetAllocSize(surface);
     const size_t offset = planar ? IOSurfaceGetOffsetOfPlane(surface, plane) : 0;
     const size_t size = planar ? IOSurfaceGetSizeOfPlane(surface, plane) : alloc;
-    return td.width <= width &&
-           td.height <= height &&
-           pitch &&
-           pitch == IOSurfaceGetBytesPerRowOfPlane(surface, plane) &&
-           width <= pitch / bpp &&
-           offset <= alloc &&
-           size <= alloc - offset &&
-           height <= size / pitch;
+    if (td.width > width ||
+        td.height > height ||
+        !pitch ||
+        pitch != IOSurfaceGetBytesPerRowOfPlane(surface, plane) ||
+        width > pitch / bpp ||
+        offset > alloc ||
+        size > alloc)
+        return false;
+
+    // Extended pixels precede the visible origin but are included in the plane size.
+    const size_t available = std::min(size, alloc - offset);
+    const size_t rowBytes = width * bpp;
+    return height && rowBytes <= available && height - 1 <= (available - rowBytes) / pitch;
 }
 
 static bool resolveSurfaceLayout(const NVMTLDeviceInfo *dev,
@@ -1906,11 +1913,13 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                         levels:(NSRange)levelRange
                                         slices:(NSRange)sliceRange
                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
+    const MTLTextureSwizzleChannels effSwizzle = composeSwizzleChannels(parent.ticSwizzle, swizzle);
     self = [super initWithTexture:parent
                       pixelFormat:pixelFormat
                       textureType:textureType
                            levels:levelRange
-                           slices:sliceRange];
+                           slices:sliceRange
+                          swizzle:effSwizzle];
     if (!self) {
         return nil;
     }
@@ -1923,8 +1932,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _isDualBackedManaged = parent.isDualBackedManaged;
     _baseGpuVa = parent.textureGpuVa;
     _cpuBase = parent.mappedCpuBase;
-
-    const MTLTextureSwizzleChannels effSwizzle = composeSwizzleChannels(parent.ticSwizzle, swizzle);
 
     if (![self registerTicWithDevice:device
                          pixelFormat:pixelFormat
@@ -2308,27 +2315,34 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     [self getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:0u fromRegion:region mipmapLevel:level slice:0u];
 }
 
+- (nullable id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)descriptor
+    API_AVAILABLE(macos(26.0)) {
+    if (!descriptor)
+        return nil;
+    return [self newTextureViewWithPixelFormat:descriptor.pixelFormat
+                                   textureType:descriptor.textureType
+                                        levels:descriptor.levelRange
+                                        slices:descriptor.sliceRange
+                                       swizzle:descriptor.swizzle];
+}
+
 - (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat {
-    MTLTextureSwizzleChannels defSwizzle {
-        MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
     return [self newTextureViewWithPixelFormat:pixelFormat
                                    textureType:[self textureType]
                                         levels:NSMakeRange(0u, _ticNumLevels)
                                         slices:NSMakeRange(0u, _ticSliceCount)
-                                       swizzle:defSwizzle];
+                                       swizzle:MTLTextureSwizzleChannelsDefault];
 }
 
 - (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
                                              textureType:(MTLTextureType)textureType
                                                   levels:(NSRange)levelRange
                                                   slices:(NSRange)sliceRange {
-    MTLTextureSwizzleChannels defSwizzle {
-        MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
     return [self newTextureViewWithPixelFormat:pixelFormat
                                    textureType:textureType
                                         levels:levelRange
                                         slices:sliceRange
-                                       swizzle:defSwizzle];
+                                       swizzle:MTLTextureSwizzleChannelsDefault];
 }
 
 - (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
@@ -2339,6 +2353,18 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     // A rejected view must not release an uninitialized MTLIOAccelTexture.
     if (!textureRangeFits(levelRange, _ticNumLevels))
         return nil;
+    if (swizzle.red > MTLTextureSwizzleAlpha ||
+        swizzle.green > MTLTextureSwizzleAlpha ||
+        swizzle.blue > MTLTextureSwizzleAlpha ||
+        swizzle.alpha > MTLTextureSwizzleAlpha) {
+#ifdef DEBUG
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSLog(@"NVMTLDriver rejected an invalid texture view swizzle");
+        });
+#endif
+        return nil;
+    }
     const auto parentType = _ticTextureType;
     const bool sliced =
         parentType == MTLTextureType3D && (textureType == MTLTextureType2D || textureType == MTLTextureType2DArray);
@@ -2351,7 +2377,9 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         return nil;
     const NSRange slices = NSMakeRange(_ticBaseSlice + sliceRange.location, sliceRange.length);
     if (!validTextureViewGeometry(_layout, textureType, levels, slices) ||
-        !supportsTextureFormat(static_cast<NVMTLDevice *>(self.device), pixelFormat))
+        !supportsTextureFormat(static_cast<NVMTLDevice *>(self.device), pixelFormat) ||
+        ![MTLIOAccelTexture instancesRespondToSelector:@selector(initWithTexture:
+                                                                     pixelFormat:textureType:levels:slices:swizzle:)])
         return nil;
     return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initWithParentTexture:self
                                                                        pixelFormat:pixelFormat
@@ -2426,6 +2454,30 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (!device || !descriptor) {
         return nil;
     }
+    NVMTLSamplerDesc sd {};
+    if (@available(macOS 26.0, *)) {
+        constexpr float kLodBiasMin = -16.0f;
+        constexpr float kLodBiasMax = 15.999f;
+        constexpr float kLodBiasScale = 1 << 6;
+        const float bias = descriptor.lodBias;
+        const MTLSamplerReductionMode reduction = descriptor.reductionMode;
+        if (!(bias >= kLodBiasMin && bias <= kLodBiasMax) || reduction > MTLSamplerReductionModeMaximum) {
+#ifdef DEBUG
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                NSLog(@"NVMTLDriver rejected sampler reduction mode %lu or LOD bias %g", reduction, bias);
+            });
+#endif
+            return nil;
+        }
+        // Metal specifies S4.6, while the TSC stores eight fractional bits.
+        constexpr float kMaxEncodedBias = -kLodBiasMin - 1.0f / kLodBiasScale;
+        sd.lod_bias = std::min(std::round(bias * kLodBiasScale) / kLodBiasScale, kMaxEncodedBias);
+        static_assert(MTLSamplerReductionModeWeightedAverage == NVB197_TEXSAMP1_REDUCTION_FILTER_RED_NONE);
+        static_assert(MTLSamplerReductionModeMinimum == NVB197_TEXSAMP1_REDUCTION_FILTER_RED_MINIMUM);
+        static_assert(MTLSamplerReductionModeMaximum == NVB197_TEXSAMP1_REDUCTION_FILTER_RED_MAXIMUM);
+        sd.reduction_filter = static_cast<uint32_t>(reduction);
+    }
     self = [super initWithDevice:device samplerDescriptor:descriptor];
     if (!self) {
         return nil;
@@ -2433,7 +2485,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
     _nvDevice = device;
 
-    NVMTLSamplerDesc sd {};
     sd.addr_u = toHwAddressMode(descriptor.sAddressMode);
     sd.addr_v = toHwAddressMode(descriptor.tAddressMode);
     sd.addr_w = toHwAddressMode(descriptor.rAddressMode);
@@ -2502,6 +2553,11 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
 @implementation NVMTLDepthStencilState {
     NVMTLDepthStencilStateHW _hwState;
+}
+
+- (MTLResourceID)gpuResourceID {
+    // The render encoder emits registers directly. There is no GPU-addressable depth/stencil record.
+    return {};
 }
 
 - (NVMTLDepthStencilStateHW)hwState {
@@ -3764,6 +3820,12 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
         return nil;
     self = [super init];
     [self setStructType:structType withDevice:static_cast<id<MTLDevice>>(device)];
+    if (@available(macOS 26.0, *)) {
+        // The direct encoder programs depth registers. There is no indirect state handle to encode.
+        for (const auto &slot : _slots)
+            if (slot.second.dataType == MTLDataTypeDepthStencilState)
+                return nil;
+    }
     return self;
 }
 
@@ -4261,6 +4323,35 @@ static inline uint32_t icbReadU32(const uint8_t *slot, uint32_t off) {
     return val;
 }
 
+// The device's buffer-only command constructors have no descriptor object.
+static NVAirIcbHeader icbBackingHeader(NVMTLBuffer *backing) {
+    NVAirIcbHeader header {};
+    const void *base = backing.contents;
+    if (base && backing.length >= sizeof(header))
+        memcpy(&header, base, sizeof(header));
+    return header;
+}
+
+static void icbRejectCommand(NVMTLBuffer *buf, NSUInteger index, [[maybe_unused]] SEL selector) {
+    if (uint8_t *slot = icbSlotCpuPtrMut(buf, index))
+        icbWriteU32(slot, NV_ICB_OFF_CMD_TYPE, NV_ICB_CMD_REJECTED);
+#ifdef DEBUG
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSLog(@"NVMTLDriver rejected ICB command at %@", NSStringFromSelector(selector));
+    });
+#endif
+}
+
+static uint8_t *icbSlotForCommand(NVMTLBuffer *buf, NSUInteger index, uint32_t type, SEL selector) {
+    if (!(icbBackingHeader(buf).command_types & type)) {
+        icbRejectCommand(buf, index, selector);
+        return nullptr;
+    }
+    uint8_t *slot = icbSlotCpuPtrMut(buf, index);
+    return slot && icbReadU32(slot, NV_ICB_OFF_CMD_TYPE) != NV_ICB_CMD_REJECTED ? slot : nullptr;
+}
+
 static inline void icbWriteU64(uint8_t *slot, uint32_t off, uint64_t val) { memcpy(slot + off, &val, sizeof(val)); }
 
 static inline uint64_t icbReadU64(const uint8_t *slot, uint32_t off) {
@@ -4277,7 +4368,7 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
                               NSUInteger index,
                               uint32_t sizes) {
     uint32_t stride32;
-    if (index >= NV_ROOT_CBUF_MAX_BUFFERS || !nvmtlAttributeStride(stride, stride32))
+    if (!nvmtlAttributeStride(stride, stride32))
         return;
     uint8_t *slot = icbSlotCpuPtrMut(backing, command);
     if (!slot)
@@ -4313,6 +4404,8 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
 }
 
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipelineState {
+    if (icbBackingHeader(_backing).inherit_pipeline)
+        return icbRejectCommand(_backing, _index, _cmd);
     uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
     if (!slot) {
         return;
@@ -4333,6 +4426,9 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
                  offset:(NSUInteger)offset
         attributeStride:(NSUInteger)stride
                 atIndex:(NSUInteger)index {
+    const auto header = icbBackingHeader(_backing);
+    if (header.inherit_buffers || index >= header.max_kernel_bindings || index >= NV_ROOT_CBUF_MAX_BUFFERS)
+        return icbRejectCommand(_backing, _index, _cmd);
     icbSetInputBuffer(_backing, _index, buffer, offset, stride, index, NV_ICB_OFF_KERNEL_SIZES);
 }
 
@@ -4341,8 +4437,10 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
 }
 
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index >= icbBackingHeader(_backing).max_tg_bindings || index >= NV_ROOT_CBUF_MAX_TG_BUFFERS)
+        return icbRejectCommand(_backing, _index, _cmd);
     uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
-    if (!slot || index >= NV_ROOT_CBUF_MAX_TG_BUFFERS) {
+    if (!slot) {
         return;
     }
     icbWriteU32(slot,
@@ -4380,7 +4478,9 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
 }
 
 - (void)encodeDispatch:(uint32_t)kind grid:(MTLSize)grid group:(MTLSize)group {
-    uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
+    const auto type =
+        kind == NV_ICB_CMD_DISPATCH_THREADS ? NV_ICB_ALLOW_DISPATCH_THREADS : NV_ICB_ALLOW_DISPATCH_GROUPS;
+    uint8_t *slot = icbSlotForCommand(_backing, _index, type, _cmd);
     if (!slot) {
         return;
     }
@@ -4505,6 +4605,8 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
 }
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+    if (icbBackingHeader(_backing).inherit_pipeline)
+        return icbRejectCommand(_backing, _index, _cmd);
     uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
     if (!slot) {
         return;
@@ -4521,6 +4623,30 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
     icbWriteU32(slot, NV_ICB_OFF_FLAGS, icbReadU32(slot, NV_ICB_OFF_FLAGS) | NV_ICB_FLAG_HAS_PIPELINE);
 }
 
+- (void)setDepthStencilState:(nullable id<MTLDepthStencilState>)depthStencilState {
+    icbRejectCommand(_backing, _index, _cmd);
+}
+
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
+    icbRejectCommand(_backing, _index, _cmd);
+}
+
+- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {
+    icbRejectCommand(_backing, _index, _cmd);
+}
+
+- (void)setCullMode:(MTLCullMode)cullMode {
+    icbRejectCommand(_backing, _index, _cmd);
+}
+
+- (void)setFrontFacingWinding:(MTLWinding)winding {
+    icbRejectCommand(_backing, _index, _cmd);
+}
+
+- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode {
+    icbRejectCommand(_backing, _index, _cmd);
+}
+
 - (void)setVertexBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     [self setVertexBuffer:buffer offset:offset attributeStride:kNVMTLAttributeStrideStatic atIndex:index];
 }
@@ -4529,36 +4655,34 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
                  offset:(NSUInteger)offset
         attributeStride:(NSUInteger)stride
                 atIndex:(NSUInteger)index {
+    const auto header = icbBackingHeader(_backing);
+    if (header.inherit_buffers || index >= header.max_vertex_bindings || index >= NV_ROOT_CBUF_MAX_BUFFERS)
+        return icbRejectCommand(_backing, _index, _cmd);
     icbSetInputBuffer(_backing, _index, buffer, offset, stride, index, NV_ICB_OFF_VTX_SIZES);
 }
 
 - (void)setFragmentBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    const auto header = icbBackingHeader(_backing);
+    if (header.inherit_buffers || index >= header.max_fragment_bindings || index >= NV_ROOT_CBUF_MAX_BUFFERS)
+        return icbRejectCommand(_backing, _index, _cmd);
     uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
-    if (!slot || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
+    if (!slot)
         return;
-    }
     icbWriteU64(
         slot, NV_ICB_OFF_BUFS_B + static_cast<uint32_t>(index) * 8u, bufferAddress(buffer, offset, _backing.device));
     icbWriteU32(slot, NV_ICB_OFF_BUF_MASK_B, icbReadU32(slot, NV_ICB_OFF_BUF_MASK_B) | (1u << index));
 }
 
 - (void)setObjectBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    [self setVertexBuffer:buffer offset:offset atIndex:index];
+    icbRejectCommand(_backing, _index, _cmd);
 }
 
 - (void)setMeshBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    [self setVertexBuffer:buffer offset:offset atIndex:index];
+    icbRejectCommand(_backing, _index, _cmd);
 }
 
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
-    uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
-    if (!slot || index >= NV_ROOT_CBUF_MAX_TG_BUFFERS) {
-        return;
-    }
-    icbWriteU32(slot,
-                NV_ICB_OFF_TG_MEM_LENS + static_cast<uint32_t>(index) * 4u,
-                length <= UINT32_MAX ? static_cast<uint32_t>(length) : 0u);
-    icbWriteU32(slot, NV_ICB_OFF_TG_MEM_MASK, icbReadU32(slot, NV_ICB_OFF_TG_MEM_MASK) | (1u << index));
+    icbRejectCommand(_backing, _index, _cmd);
 }
 
 - (void)setBarrier {
@@ -4588,13 +4712,12 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
               factors:(id<MTLBuffer>)factors
                offset:(NSUInteger)offset
                stride:(NSUInteger)stride {
-    uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
+    const auto type = indexed ? NV_ICB_ALLOW_PATCH_INDEXED : NV_ICB_ALLOW_PATCH;
+    uint8_t *slot = icbSlotForCommand(_backing, _index, type, _cmd);
     if (!slot)
         return;
     icbWriteU32(slot, NV_ICB_OFF_CMD_TYPE, NV_ICB_CMD_NONE);
-    const auto type = indexed ? MTLIndirectCommandTypeDrawIndexedPatches : MTLIndirectCommandTypeDrawPatches;
-    if (!(_icb.icbDescriptor.commandTypes & type) ||
-        points > NVAIR_MAX_PATCH_POINTS ||
+    if (points > NVAIR_MAX_PATCH_POINTS ||
         !count ||
         !instances ||
         start > UINT32_MAX ||
@@ -4695,7 +4818,7 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
            vertexCount:(NSUInteger)vertexCount
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
-    uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
+    uint8_t *slot = icbSlotForCommand(_backing, _index, NV_ICB_ALLOW_DRAW, _cmd);
     if (!slot) {
         return;
     }
@@ -4717,7 +4840,7 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
                 instanceCount:(NSUInteger)instanceCount
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
-    uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
+    uint8_t *slot = icbSlotForCommand(_backing, _index, NV_ICB_ALLOW_DRAW_INDEXED, _cmd);
     if (!slot) {
         return;
     }
@@ -4883,12 +5006,25 @@ static void icbSetInputBuffer(NVMTLBuffer *backing,
     }
 
     static_assert(sizeof(NVAirIcbHeader) <= NV_ICB_HEADER_BYTES);
+    static_assert(MTLIndirectCommandTypeDraw == NV_ICB_ALLOW_DRAW);
+    static_assert(MTLIndirectCommandTypeDrawIndexed == NV_ICB_ALLOW_DRAW_INDEXED);
+    static_assert(MTLIndirectCommandTypeConcurrentDispatch == NV_ICB_ALLOW_DISPATCH_GROUPS);
+    static_assert(MTLIndirectCommandTypeConcurrentDispatchThreads == NV_ICB_ALLOW_DISPATCH_THREADS);
     static_assert(MTLIndirectCommandTypeDrawPatches == NV_ICB_ALLOW_PATCH);
     static_assert(MTLIndirectCommandTypeDrawIndexedPatches == NV_ICB_ALLOW_PATCH_INDEXED);
+    uint32_t maxTgBindings = NV_ROOT_CBUF_MAX_TG_BUFFERS;
+    if (@available(macOS 14.0, *))
+        maxTgBindings = static_cast<uint32_t>(descriptor.maxKernelThreadgroupMemoryBindCount);
     const NVAirIcbHeader hdr {NV_ICB_HEADER_MAGIC,
                               static_cast<uint32_t>(descriptor.commandTypes),
                               static_cast<uint32_t>(maxCount),
-                              NV_ICB_SLOT_BYTES};
+                              NV_ICB_SLOT_BYTES,
+                              maxTgBindings,
+                              static_cast<uint32_t>(descriptor.inheritPipelineState),
+                              static_cast<uint32_t>(descriptor.inheritBuffers),
+                              static_cast<uint32_t>(descriptor.maxKernelBufferBindCount),
+                              static_cast<uint32_t>(descriptor.maxVertexBufferBindCount),
+                              static_cast<uint32_t>(descriptor.maxFragmentBufferBindCount)};
     if (backing.storageMode == MTLStorageModePrivate) {
         id<MTLBuffer> header = [device newBufferWithBytes:&hdr length:sizeof(hdr) options:MTLResourceStorageModeShared];
         if (!header ||
