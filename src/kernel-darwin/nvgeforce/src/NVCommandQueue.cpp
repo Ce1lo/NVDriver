@@ -11,6 +11,7 @@
 #include <kern/clock.h>
 #include <drf.h>
 #include <nvidia/classes/clc597.h>
+#include <nvidia/classes/clc86f.h>
 #ifdef DEBUG
 #include <pexpert/pexpert.h>
 #endif
@@ -278,20 +279,15 @@ OSDefineMetaClassAndStructors(NVChannel, super);
 
 static constexpr uint32_t kHostMethodSetObject = 0x0000U;
 static constexpr uint32_t kHostMethodNonStallIntr = 0x0020U;
-static constexpr uint32_t kHostMethodMemOpA = 0x0028U;
 static constexpr uint32_t kHostMethodSemAddrLo = 0x005CU;
-static constexpr uint32_t kHostMethodWfi = 0x0078U;
+static constexpr uint32_t kHostMethodWfi = NVC86F_WFI;
+static constexpr uint32_t kHostMemOpDwords = 5U;
 static constexpr uint32_t kMethodInvalTexDataNoWfi = 0x1288U;
 static constexpr uint32_t k3DMethodInvalShCachesNoWfi = 0x0DA4U;
 static constexpr uint32_t kCompMethodInvalShCachesNoWfi = 0x1698U;
 static constexpr uint32_t kInvalGlobalAndConst = (1U << 4) | (1U << 12);
 
-static constexpr uint32_t kMemOpDOpMembar = (0x05U << 27);
-static constexpr uint32_t kMemOpDOpL2SysmemInvalidate = (0x0EU << 27);
-static constexpr uint32_t kMemOpDOpL2SysmemNcohInvalidate = (0x11U << 27);
-static constexpr uint32_t kMemOpDOpL2FlushDirty = (0x10U << 27);
-
-static constexpr uint32_t kClsGpfifoHopperA = 0xC86FU;
+static constexpr uint32_t kClsGpfifoHopperA = HOPPER_CHANNEL_GPFIFO_A;
 static constexpr uint32_t kClsGpfifoBlackwellA = 0xC96FU;
 
 static constexpr uint32_t kCopySubch = 4U;
@@ -317,12 +313,11 @@ static constexpr uint32_t kLaunchDmaRemapEnable = (1U << 10);
 static constexpr uint32_t kRemapConstA4B = (4U << 0) | (4U << 4) | (4U << 8) | (4U << 12) | (3U << 16);
 static constexpr uint32_t kRemapConstA1B = (4U << 0) | (6U << 4) | (6U << 8) | (6U << 12) | (0U << 16);
 
-static constexpr uint32_t kSemExecReleaseWfi32 =
-    0x1U | (1U << 20); // OPERATION_RELEASE | RELEASE_WFI_EN | PAYLOAD_SIZE_32BIT
 static constexpr uint32_t kSemExecReleaseNoWfi32 =
-    0x1U; // OPERATION_RELEASE | RELEASE_WFI_DIS | PAYLOAD_SIZE_32BIT (Hopper+)
+    NVDEF(NVC86F, SEM_EXECUTE, OPERATION, RELEASE) | NVDEF(NVC86F, SEM_EXECUTE, PAYLOAD_SIZE, 32BIT);
+static constexpr uint32_t kSemExecReleaseWfi32 = kSemExecReleaseNoWfi32 | NVDEF(NVC86F, SEM_EXECUTE, RELEASE_WFI, EN);
 static constexpr uint32_t kSemExecReleaseTimestamp32 =
-    0x1U | (1U << 25); // OPERATION_RELEASE | PAYLOAD_SIZE_32BIT | RELEASE_TIMESTAMP_EN | RELEASE_WFI_DIS
+    kSemExecReleaseNoWfi32 | NVDEF(NVC86F, SEM_EXECUTE, RELEASE_TIMESTAMP, EN);
 static constexpr uint32_t kSemExecAcqCircGeq32 =
     0x3U | (1U << 12); // OPERATION_ACQ_CIRC_GEQ | ACQUIRE_SWITCH_TSG_EN | PAYLOAD_SIZE_32BIT
 
@@ -339,18 +334,54 @@ static inline uint32_t makeImmdMethodHeader(uint32_t subch, uint32_t byteOffset,
     return (0x4U << 29) | ((immVal & 0x1FFFU) << 16) | ((subch & 0x7U) << 13) | ((byteOffset >> 2) & 0xFFFU);
 }
 
-static inline void emitHostMemOp(uint32_t *pb, uint32_t &n, uint32_t memOpC, uint32_t memOpD) {
+static inline void emitHostMemOp(uint32_t *pb, uint32_t &n, uint32_t operation) {
     // Hardware requires MEM_OP_A/B/C/D to be pushed together on every MEM_OP_D trigger.
-    pb[n++] = makeIncMethodHeader(0, kHostMethodMemOpA, 4);
+    pb[n++] = makeIncMethodHeader(0, NVC86F_MEM_OP_A, 4);
     pb[n++] = 0U;
     pb[n++] = 0U;
-    pb[n++] = memOpC;
-    pb[n++] = memOpD;
+    pb[n++] = NVDEF(NVC86F, MEM_OP_C, MEMBAR_TYPE, SYS_MEMBAR);
+    pb[n++] = static_cast<uint32_t>(NVVAL(NVC86F, MEM_OP_D, OPERATION, operation));
 }
 
-static inline void emitSysmemInvalidate(uint32_t *pb, uint32_t &n, uint32_t gpfifo) {
-    emitHostMemOp(
-        pb, n, 0U, gpfifo >= kClsGpfifoBlackwellA ? kMemOpDOpL2SysmemNcohInvalidate : kMemOpDOpL2SysmemInvalidate);
+static constexpr uint32_t sysmemInvalidateDwords(uint32_t gpfifo, bool wfiEmitted = false) {
+    return 3U * kHostMemOpDwords + (gpfifo >= kClsGpfifoHopperA && !wfiEmitted ? 1U : 0U);
+}
+
+static inline void emitSysmemInvalidate(uint32_t *pb, uint32_t &n, uint32_t gpfifo, bool wfiEmitted = false) {
+    if (gpfifo >= kClsGpfifoHopperA && !wfiEmitted) {
+        pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, NVC86F_WFI_SCOPE_ALL);
+    }
+    emitHostMemOp(pb, n, NVC86F_MEM_OP_D_OPERATION_MEMBAR);
+    emitHostMemOp(pb, n, NVC86F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE);
+    emitHostMemOp(pb, n, NVC86F_MEM_OP_D_OPERATION_MEMBAR);
+}
+
+static inline void emitStamp(uint32_t *pb,
+                             uint32_t &n,
+                             uint32_t gpfifo,
+                             uint64_t semVa,
+                             uint32_t value,
+                             bool sysmemWrite,
+                             bool wfiEmitted = false) {
+    const bool explicitWfi = wfiEmitted || sysmemWrite || gpfifo >= kClsGpfifoHopperA;
+    if (explicitWfi && !wfiEmitted)
+        pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, NVC86F_WFI_SCOPE_ALL);
+    if (sysmemWrite) {
+        emitHostMemOp(pb, n, NVC86F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY);
+        emitHostMemOp(pb, n, NVC86F_MEM_OP_D_OPERATION_MEMBAR);
+    }
+    pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
+    pb[n++] = static_cast<uint32_t>(semVa);
+    pb[n++] = static_cast<uint32_t>(semVa >> 32);
+    pb[n++] = value;
+    pb[n++] = 0U;
+    pb[n++] = explicitWfi ? kSemExecReleaseNoWfi32 : kSemExecReleaseWfi32;
+    pb[n++] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
+}
+
+static constexpr uint32_t stampDwords(bool sysmemWrite) {
+    // At most one WFI, a six-word release and an interrupt.
+    return 8U + (sysmemWrite ? 2U * kHostMemOpDwords : 0U);
 }
 
 static inline void emitShaderInvalidates(
@@ -450,7 +481,13 @@ NVChannel *NVChannel::withAccelerator(NVAccelerator *accel,
     return ch;
 }
 
-static constexpr uint32_t kMetalInternal = 1U;
+// IOAccel passes these values to Metal for translation into MTLCommandBufferError.
+enum NVCommandBufferCallbackError : uint32_t {
+    kIOAccelCallbackInternal = 1,
+    kIOAccelCallbackTimeout = 2,
+    kIOAccelCallbackInnocentVictim = 5,
+    kIOAccelCallbackPageFault = 11,
+};
 
 bool NVChannel::shutdown() {
     uint32_t state = Shutdown::Active;
@@ -477,7 +514,7 @@ bool NVChannel::shutdown() {
             _sleeping = true;
             if (notify || _unfenced || _stopUnconfirmed) {
                 notify = true;
-                if (!resetLocked(kMetalInternal)) {
+                if (!resetLocked(kIOAccelCallbackInternal)) {
                     // The registry retains this channel and its stamp until a confirmed stop.
                     __atomic_store_n(&_shutdownState, Shutdown::Active, __ATOMIC_RELEASE);
                     IOLockUnlock(_ringLock);
@@ -1149,7 +1186,13 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
     const bool hasStartTs = (startTsVa != 0);
     const bool bindInterlock = (submitFlags & kNVSubmitFlagFragmentInterlock) && !_interlockBound;
     const uint32_t maxDwords =
-        6U + 1U + (barrierCount * 6U) + 4U + 5U + (hasStartTs ? 6U : 0U) + (bindInterlock ? kInterlockSetupDwords : 0U);
+        6U +
+        (needInterSegmentWfi ? 1U : 0U) +
+        (barrierCount * 6U) +
+        (needSysmemRead ? sysmemInvalidateDwords(_chanInfo.clsGpfifo, needInterSegmentWfi) : 0U) +
+        4U +
+        (hasStartTs ? 6U : 0U) +
+        (bindInterlock ? kInterlockSetupDwords : 0U);
     if (maxDwords > _usablePushbufDwords) {
         return kIOReturnBadArgument;
     }
@@ -1168,7 +1211,9 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
 
     uint32_t startDword = 0;
     uint64_t baseTotal = 0;
-    const IOReturn spaceRc = reservePushbufSpaceLocked(maxDwords + 24U, &startDword, &baseTotal, submit);
+    // The prologue cannot retire until the terminal stamp and optional end timestamp fit.
+    const IOReturn spaceRc =
+        reservePushbufSpaceLocked(maxDwords + stampDwords(true) + 6U, &startDword, &baseTotal, submit);
     if (spaceRc != kIOReturnSuccess) {
         return spaceRc;
     }
@@ -1219,13 +1264,14 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
         pb[n++] = kSemExecAcqCircGeq32;
     }
 
+    if (needSysmemRead) {
+        emitSysmemInvalidate(pb, n, _chanInfo.clsGpfifo, needInterSegmentWfi);
+    }
+
     const bool invalidate = barrierCount || forceCacheInval || needInterSegmentWfi;
     if (invalidate || deferredCompute) {
         const auto &cls = _accel->getGpuInfo().classes;
         emitShaderInvalidates(pb, n, _engineType, invalidate ? cls.clsEng3D : 0U, cls.clsCompute, submitFlags);
-    }
-    if (needSysmemRead) {
-        emitSysmemInvalidate(pb, n, _chanInfo.clsGpfifo);
     }
 
     if (bindInterlock) {
@@ -1434,8 +1480,8 @@ IOReturn NVChannel::emitBarrierAndStamp(const vendevtBarrierRec *barrier,
         return kIOReturnSuccess;
     }
 
-    // Acquire: 6 each. Stamp: WFI(1) + end TS(6) + L2 flush(5) + sysmembar(5) + SEM_EXECUTE(6) + INTR(1) = 24.
-    const uint32_t maxDwords = (barrierCount * 6U) + (hasStamp ? 24U : (hasEndTs ? 7U : 0U));
+    const uint32_t maxDwords =
+        (barrierCount * 6U) + (hasEndTs ? 6U : 0U) + (hasStamp ? stampDwords(needSysmemWrite) : (hasEndTs ? 1U : 0U));
     if (maxDwords == 0 || maxDwords > _usablePushbufDwords) {
         return kIOReturnBadArgument;
     }
@@ -1471,10 +1517,8 @@ IOReturn NVChannel::emitBarrierAndStamp(const vendevtBarrierRec *barrier,
         pb[n++] = kSemExecAcqCircGeq32;
     }
 
-    bool emittedWfi = false;
     if (hasEndTs) {
-        pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-        emittedWfi = true;
+        pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, NVC86F_WFI_SCOPE_ALL);
         pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
         pb[n++] = static_cast<uint32_t>(endTsVa & 0xFFFFFFFFULL);
         pb[n++] = static_cast<uint32_t>(endTsVa >> 32);
@@ -1487,26 +1531,7 @@ IOReturn NVChannel::emitBarrierAndStamp(const vendevtBarrierRec *barrier,
     if (hasStamp) {
         const uint64_t semVa = resolveStampGpuVa(stamp->stampIndex);
         if (semVa != 0) {
-            if (needSysmemWrite) {
-                // Drain active engines, flush dirty L2 lines, and issue PCIe SYS_MEMBAR before stamp release.
-                if (!emittedWfi) {
-                    pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-                    emittedWfi = true;
-                }
-                emitHostMemOp(pb, n, 0U, kMemOpDOpL2FlushDirty);
-                emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
-            } else if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA && !emittedWfi) {
-                pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-                emittedWfi = true;
-            }
-            pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-            pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
-            pb[n++] = static_cast<uint32_t>(semVa >> 32);
-            pb[n++] = stamp->value;
-            pb[n++] = 0U;
-            pb[n++] = (emittedWfi || _chanInfo.clsGpfifo >= kClsGpfifoHopperA) ? kSemExecReleaseNoWfi32
-                                                                               : kSemExecReleaseWfi32;
-            pb[n++] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
+            emitStamp(pb, n, _chanInfo.clsGpfifo, semVa, stamp->value, needSysmemWrite, hasEndTs);
             if (stamp->stampIndex == _stampIndex) {
                 trackOwnStamp = true;
             }
@@ -1715,16 +1740,7 @@ IOReturn NVChannel::emitPagingZero(uint64_t dstGpuVa,
     if (hasStamp) {
         const uint64_t semVa = resolveStampGpuVa(stamp->stampIndex);
         if (semVa != 0) {
-            if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) {
-                pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-            }
-            pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-            pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
-            pb[n++] = static_cast<uint32_t>(semVa >> 32);
-            pb[n++] = stamp->value;
-            pb[n++] = 0U;
-            pb[n++] = (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) ? kSemExecReleaseNoWfi32 : kSemExecReleaseWfi32;
-            pb[n++] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
+            emitStamp(pb, n, _chanInfo.clsGpfifo, semVa, stamp->value, false);
             if (stamp->stampIndex == _stampIndex) {
                 trackOwnStamp = true;
             }
@@ -1891,16 +1907,7 @@ IOReturn NVChannel::emitPagingZeroRanges(uint64_t dstBaseVa,
     if (hasStamp) {
         const uint64_t semVa = resolveStampGpuVa(stamp->stampIndex);
         if (semVa != 0) {
-            if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) {
-                pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-            }
-            pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-            pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
-            pb[n++] = static_cast<uint32_t>(semVa >> 32);
-            pb[n++] = stamp->value;
-            pb[n++] = 0U;
-            pb[n++] = (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) ? kSemExecReleaseNoWfi32 : kSemExecReleaseWfi32;
-            pb[n++] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
+            emitStamp(pb, n, _chanInfo.clsGpfifo, semVa, stamp->value, false);
             if (stamp->stampIndex == _stampIndex) {
                 trackOwnStamp = true;
             }
@@ -1980,8 +1987,11 @@ IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
     if (totalChunks == 0 || totalChunks > 4096ULL) {
         return kIOReturnBadArgument;
     }
-    const uint32_t maxDwords =
-        4U + (barrierCount * 6U) + 6U + static_cast<uint32_t>(totalChunks) * 10U + (hasStamp ? 20U : 0U);
+    const uint32_t maxDwords = 2U +
+                               (barrierCount * 6U) +
+                               (srcIsSysmem ? sysmemInvalidateDwords(_chanInfo.clsGpfifo) : 0U) +
+                               static_cast<uint32_t>(totalChunks) * 10U +
+                               (hasStamp ? stampDwords(dstIsSysmem) : 0U);
     if (maxDwords > _usablePushbufDwords) {
         return kIOReturnBadArgument;
     }
@@ -2076,20 +2086,7 @@ IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
     if (hasStamp) {
         const uint64_t semVa = resolveStampGpuVa(stamp->stampIndex);
         if (semVa != 0) {
-            if (dstIsSysmem) {
-                pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-                emitHostMemOp(pb, n, 0U, kMemOpDOpL2FlushDirty);
-                emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
-            } else if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) {
-                pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-            }
-            pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-            pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
-            pb[n++] = static_cast<uint32_t>(semVa >> 32);
-            pb[n++] = stamp->value;
-            pb[n++] = 0U;
-            pb[n++] = (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) ? kSemExecReleaseNoWfi32 : kSemExecReleaseWfi32;
-            pb[n++] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
+            emitStamp(pb, n, _chanInfo.clsGpfifo, semVa, stamp->value, dstIsSysmem);
             if (stamp->stampIndex == _stampIndex) {
                 trackOwnStamp = true;
             }
@@ -2145,7 +2142,10 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
     const uint32_t barrierCount = barrier ? barrier->count : 0U;
     const uint64_t stampVa = stamp && stamp->stampIndex >= 0 ? resolveStampGpuVa(stamp->stampIndex) : 0;
     // The mapping lifetime is covered by one terminal stamp. Reserve the entire transfer before publishing any work.
-    const uint32_t overhead = 34U + barrierCount * 6U;
+    const uint32_t overhead = 2U +
+                              barrierCount * 6U +
+                              (srcIsSysmem ? sysmemInvalidateDwords(_chanInfo.clsGpfifo) : 0U) +
+                              stampDwords(dstIsSysmem);
     static constexpr uint32_t kDwordsPerBlit = 20U;
     if (!stampVa || _usablePushbufDwords < overhead || blitCount > (_usablePushbufDwords - overhead) / kDwordsPerBlit) {
         return kIOReturnBadArgument;
@@ -2253,20 +2253,7 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
                 makeImmdMethodHeader(kCopySubch, kCopyMethodLaunchDma, xferFlags | kLaunchDmaMultiLine | layoutBits);
         }
 
-        if (dstIsSysmem) {
-            pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-            emitHostMemOp(pb, n, 0U, kMemOpDOpL2FlushDirty);
-            emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
-        } else if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) {
-            pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-        }
-        pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-        pb[n++] = static_cast<uint32_t>(stampVa & 0xFFFFFFFFULL);
-        pb[n++] = static_cast<uint32_t>(stampVa >> 32);
-        pb[n++] = stamp->value;
-        pb[n++] = 0U;
-        pb[n++] = (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) ? kSemExecReleaseNoWfi32 : kSemExecReleaseWfi32;
-        pb[n++] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
+        emitStamp(pb, n, _chanInfo.clsGpfifo, stampVa, stamp->value, dstIsSysmem);
 
         const uint64_t segGpuVa = _chanInfo.pushbufGpuVa + static_cast<uint64_t>(startDword) * sizeof(uint32_t);
         rc = appendGpfifoLocked(segGpuVa, n, true, submit);
@@ -2373,9 +2360,6 @@ void NVChannel::trackSubmissionLocked(NVBlockFence *fence, const vendevtCommandR
     _submissions = &entry;
 }
 
-static constexpr uint32_t kMetalTimeout = 2U;
-static constexpr uint32_t kMetalPageFault = 3U;
-
 void NVChannel::failSubmissionsLocked(uint32_t error) {
     const uint32_t completed = getCompletedStamp();
     auto *fm = _accel->getFenceMachine();
@@ -2388,40 +2372,56 @@ void NVChannel::failSubmissionsLocked(uint32_t error) {
         owner->release();
         IOLockLock(_ringLock);
     }
+    // The list is newest first. Only a dedicated queue has a single submission order.
+    NVBlockFence::Submission *oldest = nullptr;
+    for (auto *entry = _submissions; entry;) {
+        auto *next = entry->next;
+        if (entry->stamped && static_cast<int32_t>(entry->stamp - completed) <= 0)
+            entry->unlink();
+        else
+            oldest = entry;
+        entry = next;
+    }
+
     // Latch every loss before dropping the ring lock. Notification can retire another fence in the meantime.
-    for (auto *entry = _submissions; entry; entry = entry->next) {
+    const bool queueFault = _ownerQueue && (error == kIOAccelCallbackPageFault || error == kIOAccelCallbackTimeout);
+    for (auto *entry = _submissions; entry;) {
+        auto *next = entry->next;
+        const uint32_t status = queueFault && entry != oldest ? kIOAccelCallbackInnocentVictim : error;
         uint32_t expected = 0;
-        if ((entry->stamped && static_cast<int32_t>(entry->stamp - completed) <= 0) ||
-            !__atomic_compare_exchange_n(
-                &entry->fence->_resetError, &expected, error, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ||
+        if (!__atomic_compare_exchange_n(
+                &entry->fence->_resetError, &expected, status, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ||
             !fm) {
             entry->unlink();
         }
+        entry = next;
     }
     while (_submissions) {
         auto *fence = _submissions->fence;
         _submissions->unlink();
         const auto id = reinterpret_cast<uintptr_t>(fence);
+        const uint32_t status = fence->resetError();
         auto *submitter = fence->_submitter;
         submitter->retain();
         IOLockUnlock(_ringLock);
-        fm->setErrorOnEventFenceWithID(submitter, id, error);
+        fm->setErrorOnEventFenceWithID(submitter, id, status);
         submitter->release();
         IOLockLock(_ringLock);
     }
     _recovering = false;
 }
 
-static uint32_t mapRcErrorToMetalError(uint32_t rcErrorCode) {
-    // Map NVIDIA RC error codes to MTLCommandBufferError values (1=Internal, 2=Timeout, 3=PageFault).
+static uint32_t mapRcErrorToCallbackError(uint32_t rcErrorCode, bool timedOut) {
     switch (rcErrorCode) {
     case 31U:
-        return kMetalPageFault;
+        return kIOAccelCallbackPageFault;
     case 8U:
-    case 43U:
-        return kMetalTimeout;
+        return kIOAccelCallbackTimeout;
+    case 0U:
+    case 43U: // Reset verification alone does not establish a timeout.
+        return timedOut ? kIOAccelCallbackTimeout : kIOAccelCallbackInternal;
     default:
-        return kMetalInternal;
+        return kIOAccelCallbackInternal;
     }
 }
 
@@ -2441,7 +2441,7 @@ void NVChannel::recoverIfFaulted(bool timedOut) {
     if (errCode) {
         NVGFX_LOG("NVChannel: RC fault %u on stamp %d", errCode, _stampIndex);
     }
-    restartLocked(guard, errCode ? mapRcErrorToMetalError(errCode) : kMetalTimeout);
+    restartLocked(guard, mapRcErrorToCallbackError(errCode, timedOut));
 }
 
 void NVChannel::quiesceForSleep() {
@@ -2455,7 +2455,7 @@ void NVChannel::quiesceForSleep() {
     const auto rc = waitForLastStampLocked(true);
     if (_resetGeneration == generation && (rc != kIOReturnSuccess || _unfenced || _stopUnconfirmed)) {
         submit.unlock();
-        restartLocked(ring, rc == kIOReturnTimeout ? kMetalTimeout : kMetalInternal);
+        restartLocked(ring, rc == kIOReturnTimeout ? kIOAccelCallbackTimeout : kIOAccelCallbackInternal);
     }
 }
 
@@ -2527,7 +2527,7 @@ void NVChannel::restart() {
     }
     NVScopedLock guard(_ringLock);
     if (!_recovering && __atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) == Shutdown::Active) {
-        restartLocked(guard, kMetalInternal);
+        restartLocked(guard, kIOAccelCallbackInternal);
     }
 }
 
@@ -2692,7 +2692,7 @@ void NVCommandQueue::affectedByHardwareReset(bool causedReset, unsigned int reas
     if (!causedReset) {
         return;
     }
-    const uint32_t errCode = (reason != 0) ? reason : 1U;
+    const uint32_t errCode = reason ? reason : kIOAccelCallbackInternal;
     if (_accel != nullptr) {
         if (IOAccelFenceMachine *fm = _accel->getFenceMachine()) {
             fm->guiltyForHardwareReset(this, errCode);
