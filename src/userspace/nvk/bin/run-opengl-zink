@@ -1,0 +1,17 @@
+#!/bin/bash
+# Per-app opt-in OpenGL 4.6 (Mesa Zink -> Mesa NVK Vulkan 1.4) without touching system OpenGL.
+# Usage: run-opengl-zink <command> [args...]
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NVK_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+export VK_DRIVER_FILES="${VK_DRIVER_FILES:-$NVK_DIR/icd.d/nvk_nvdriver_icd.json}"
+export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-$NVK_DIR/icd.d/nvk_nvdriver_icd.json}"
+export ZINK_DESCRIPTORS="${ZINK_DESCRIPTORS:-lazy}"
+export ZINK_DEBUG="${ZINK_DEBUG:-msaaopt}"
+if [ -z "${MESA_SHADER_CACHE_DIR:-}" ] && [ -n "${HOME:-}" ]; then
+    mkdir -p "$HOME/Library/Caches/NVDriver-MesaShaderCache"
+    export MESA_SHADER_CACHE_DIR="$HOME/Library/Caches/NVDriver-MesaShaderCache"
+    export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-2G}"
+fi
+export DYLD_INSERT_LIBRARIES="$NVK_DIR/libnvk_zink_interpose.dylib${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
+exec "$@"

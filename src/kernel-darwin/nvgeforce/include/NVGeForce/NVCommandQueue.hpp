@@ -55,6 +55,7 @@ static constexpr uint32_t kNVSubmitFlagReuseChannel = (1U << 5);
 static constexpr uint32_t kNVSubmitFlagInitChannel = (1U << 6);
 static constexpr uint32_t kNVSubmitFlagNoCompute = (1U << 7);
 static constexpr uint32_t kNVSubmitFlagFragmentInterlock = (1U << 8);
+static constexpr uint32_t kNVSubmitFlagNvk = (1U << 9);
 
 class NVBlockFence : public IOAccelBlockFence {
     OSDeclareDefaultStructors(NVBlockFence);
@@ -127,6 +128,7 @@ public:
 
 static constexpr uint32_t kNVGpfifoSync = 1U << 0;
 static constexpr uint32_t kNVGpfifoOptionalZcull = 1U << 1;
+static constexpr uint32_t kNVGpfifoIncomplete = 1U << 2;
 
 struct NVGpfifoWireEntry {
     uint64_t gpuVa; // 4-byte aligned GPU VA (up to 49-bit with Blackwell extended base)
@@ -286,6 +288,7 @@ private:
                                     const SubmitContext &submit);
     IOReturn drainGpfifoLocked(const SubmitContext &submit);
     IOReturn writeGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync, const SubmitContext &submit);
+    void writeGpfifoNoWaitLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync);
     IOReturn waitForStampValueLocked(uint32_t targetStamp, bool allowWhileSleeping, const SubmitContext &submit);
     IOReturn waitForLastStampLocked(bool allowWhileSleeping = false);
     IOReturn reservePushbufSpaceLocked(uint32_t dwords,
@@ -394,6 +397,7 @@ public:
                                    NVBlockFence *fence = nullptr);
     void abortUnsentStamp(uint32_t stampValue);
     void recoverIfFaulted(bool timedOut = false);
+    void waitIdleForTeardown();
     void quiesceForSleep();
     void resumeFromSleep();
     void setPriority(uint32_t priorityLevel);
@@ -401,6 +405,7 @@ public:
     bool metalReady(bool computeOnly) const { return __atomic_load_n(&_metalReady[computeOnly], __ATOMIC_ACQUIRE); }
     bool needsComputeInvalidate() const { return __atomic_load_n(&_computeCachesStale, __ATOMIC_ACQUIRE); }
     bool needsSubchBind() const { return __atomic_load_n(&_needSubchBind, __ATOMIC_ACQUIRE); }
+    void forceSubchRebind() { __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE); }
 
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual IOAccelEvent *getFirstPendingEvent() APPLE_KEXT_OVERRIDE;
@@ -449,9 +454,9 @@ private:
     int32_t _lastQueueStampIdx = -1;
     uint32_t _lastQueueStampVal = 0;
 
-    NVChannel *ensureGrChannel();
-    NVChannel *ensureComputeChannel();
-    NVChannel *ensureCopyChannel();
+    NVChannel *ensureGrChannel(bool isNvk = false);
+    NVChannel *ensureComputeChannel(bool isNvk = false);
+    NVChannel *ensureCopyChannel(bool isNvk = false);
     void teardownChannel(NVChannel *&ch, bool isShared);
     void flushCoalescedBatch();
     uint32_t &submissionStatus();

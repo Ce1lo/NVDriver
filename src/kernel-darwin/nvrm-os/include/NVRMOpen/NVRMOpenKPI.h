@@ -21,7 +21,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 19U
+#define NVRM_OPEN_KPI_VERSION 20U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
@@ -43,6 +43,8 @@ typedef struct NVRMGpuClassTable {
     uint32_t clsNvdec;
     uint32_t clsNvenc;
     uint32_t clsDisplay;
+    uint32_t clsEng2D;
+    uint32_t clsM2mf;
 } NVRMGpuClassTable;
 
 typedef enum NVRMDisplayCapability {
@@ -100,12 +102,15 @@ typedef struct NVRMGpuInfo {
     uint8_t rtCoreCountValid;
     NVRMZcullInfo zcull;
     uint32_t rtCoreCount;
+    uint32_t gpcCount;
+    uint32_t tpcCount;
 } NVRMGpuInfo;
 
 typedef struct NVRMOpenAdapter NVRMOpenAdapter;
 typedef struct NVRMChannelHandle NVRMChannelHandle;
 typedef struct NVRMMemoryHandle NVRMMemoryHandle;
 typedef struct NVRMVASpaceHandle NVRMVASpaceHandle;
+typedef struct NVRMVaRangeHandle NVRMVaRangeHandle;
 typedef struct NVRMDisplaySurfaceHandle NVRMDisplaySurfaceHandle;
 
 typedef void (*NVRMEventCallbackFn)(void *context, uint32_t engineMask);
@@ -348,6 +353,48 @@ NVRM_EXPORT void nvrm_kpi_free_memory(NVRMOpenAdapter *adapter, NVRMMemoryHandle
 
 NVRM_EXPORT IOReturn nvrm_kpi_query_mapping_kind(
     NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, uint64_t gpuVa, uint64_t length, uint32_t *outKind);
+
+#define NVRM_VA_FLAG_SPARSE (1U << 0)
+#define NVRM_VA_FLAG_FIXED (1U << 1)
+#define NVRM_VA_FLAG_PAGE_4KB (1U << 2)
+#define NVRM_VA_FLAG_PAGE_BIG (1U << 3)
+#define NVRM_VA_FLAG_PAGE_HUGE (1U << 4)
+
+#define NVRM_MAP_EX_FLAG_READ_ONLY (1U << 0)
+#define NVRM_MAP_EX_FLAG_PTE_KIND_OVERRIDE (1U << 1)
+#define NVRM_MAP_EX_FLAG_PAGE_4KB (1U << 2)
+#define NVRM_MAP_EX_FLAG_PAGE_BIG (1U << 3)
+#define NVRM_MAP_EX_FLAG_PAGE_HUGE (1U << 4)
+
+NVRM_EXPORT IOReturn nvrm_kpi_vaspace_reserve_va(NVRMOpenAdapter *adapter,
+                                                 NVRMVASpaceHandle *vaspace,
+                                                 uint64_t fixedGpuVa,
+                                                 uint64_t sizeBytes,
+                                                 uint64_t alignBytes,
+                                                 uint32_t flags,
+                                                 uint64_t *outGpuVa,
+                                                 NVRMVaRangeHandle **outVaRange);
+
+NVRM_EXPORT void nvrm_kpi_vaspace_free_va(NVRMOpenAdapter *adapter,
+                                          NVRMVASpaceHandle *vaspace,
+                                          NVRMVaRangeHandle *vaRange);
+
+NVRM_EXPORT IOReturn nvrm_kpi_map_gpu_va_ex(NVRMOpenAdapter *adapter,
+                                            NVRMVASpaceHandle *vaspace,
+                                            NVRMVaRangeHandle *vaRange,
+                                            NVRMMemoryHandle *memory,
+                                            uint64_t fixedGpuVa,
+                                            uint64_t offsetBytes,
+                                            uint64_t sizeBytes,
+                                            uint32_t flags,
+                                            uint32_t pteKind,
+                                            uint64_t *outGpuVa);
+
+NVRM_EXPORT IOReturn nvrm_kpi_unmap_gpu_va_range(NVRMOpenAdapter *adapter,
+                                                 NVRMVASpaceHandle *vaspace,
+                                                 NVRMVaRangeHandle *vaRange,
+                                                 uint64_t gpuVa,
+                                                 uint64_t sizeBytes);
 
 NVRM_EXPORT IOReturn nvrm_kpi_map_gpu_va(NVRMOpenAdapter *adapter,
                                          NVRMVASpaceHandle *vaspace,

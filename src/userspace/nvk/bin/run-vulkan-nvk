@@ -1,0 +1,19 @@
+#!/bin/bash
+# Launch any native Vulkan app/game (or Wine/DXVK/vkd3d-proton) on native Mesa NVK
+# via nvkmd_darwin -> IOAccelerator -> NVGeForce -> NVRMOpenKPI (0% MoltenVK).
+# Usage: run-vulkan-nvk <command> [args...]
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NVK_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+export VK_DRIVER_FILES="${VK_DRIVER_FILES:-$NVK_DIR/icd.d/nvk_nvdriver_icd.json}"
+export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-$NVK_DIR/icd.d/nvk_nvdriver_icd.json}"
+export NVK_VRAM_SPILL="${NVK_VRAM_SPILL:-1}"
+export NVK_CMDMEM_RECYCLE="${NVK_CMDMEM_RECYCLE:-32}"
+export NVK_I_WANT_A_BROKEN_VULKAN_DRIVER="${NVK_I_WANT_A_BROKEN_VULKAN_DRIVER:-1}"
+export WINE_NVK_EXPERIMENTAL="${WINE_NVK_EXPERIMENTAL:-1}"
+if [ -z "${MESA_SHADER_CACHE_DIR:-}" ] && [ -n "${HOME:-}" ]; then
+    mkdir -p "$HOME/Library/Caches/NVK-MesaShaderCache"
+    export MESA_SHADER_CACHE_DIR="$HOME/Library/Caches/NVK-MesaShaderCache"
+    export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-2G}"
+fi
+exec "$@"
