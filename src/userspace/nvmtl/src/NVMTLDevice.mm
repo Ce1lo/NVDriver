@@ -641,6 +641,7 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
         _statusPageBuffer = statusBuf;
         _statusPage = statusBuf.statusPagePtr;
     }
+    NVMTLTensorGemmEnsureInstalled();
     return self;
 }
 

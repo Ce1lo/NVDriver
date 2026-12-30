@@ -1263,4 +1263,6 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
                                     descriptor:(nullable MTLBlitPassDescriptor *)descriptor;
 @end
 
+void NVMTLTensorGemmEnsureInstalled(void);
+
 #endif
