@@ -1359,5 +1359,6 @@ id<MTLTextureViewPool> _Nullable NVMTL4CreateTextureViewPool(NVMTLDevice *device
                                                              NSError *_Nullable *_Nullable error);
 // The caller has checked that the function is visible.
 uint64_t visibleFunctionId(id<MTLFunction> function);
+void NVMTLTensorGemmEnsureInstalled(void);
 
 #endif

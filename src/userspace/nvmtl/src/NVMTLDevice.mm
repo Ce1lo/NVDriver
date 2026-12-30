@@ -720,6 +720,7 @@ struct NVMTLAddressRange {
         _statusPage = statusBuf.statusPagePtr;
     }
     nvmtl_windowserver_configure_backdrop_scale();
+    NVMTLTensorGemmEnsureInstalled();
     return self;
 }
 
