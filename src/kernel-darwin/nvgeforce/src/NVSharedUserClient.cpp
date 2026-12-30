@@ -4,15 +4,6 @@
 //
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
-// Lock-safe, O(1) NVK virtual-memory & device-info user client over IOAccelSharedUserClient2.
-//
-// INVARIANT:
-//   NVSharedUserClient::externalMethod() (selectors >= 0x100) and teardownVmState() NEVER call
-//   into IOAcceleratorFamily2 (no lookupResource, no prepare/complete, no wire, no eviction) and
-//   NEVER take acceleratorLock. Resource pinning & RM handle registration happen exclusively inside
-//   NVResource::allocMemory() / NVResource::sharedRelease() under IOAcceleratorFamily2's own
-//   acceleratorLock, publishing into NVShared's leaf-locked O(1) registry.
-//
 
 #include <stdint.h>
 #include <string.h>
@@ -29,11 +20,11 @@ static constexpr size_t kAccelSharedUcSharedOff = 0x100U;
 static constexpr size_t kAccelSharedGpuTaskOff = 0x88U;
 
 static inline IOAccelShared2 *accelSharedUcShared(const IOAccelSharedUserClient2 *uc) {
-    return *reinterpret_cast<IOAccelShared2 *const *>(reinterpret_cast<const uint8_t *>(uc) + kAccelSharedUcSharedOff);
+    return accelField<IOAccelShared2 *>(uc, kAccelSharedUcSharedOff);
 }
 
 static inline IOAccelTask *accelSharedGpuTask(const IOAccelShared2 *shared) {
-    return *reinterpret_cast<IOAccelTask *const *>(reinterpret_cast<const uint8_t *>(shared) + kAccelSharedGpuTaskOff);
+    return accelField<IOAccelTask *>(shared, kAccelSharedGpuTaskOff);
 }
 
 NVSharedUserClient *NVSharedUserClient::withAccelerator(NVAccelerator *accel) {
@@ -72,9 +63,13 @@ bool NVSharedUserClient::ensureClientBoundLocked() {
     }
     if (!_nvShared) {
         _nvShared = OSDynamicCast(NVShared, accelSharedUcShared(this));
+        if (_nvShared)
+            _nvShared->retain();
     }
     if (_nvShared && !_nvTask) {
         _nvTask = OSDynamicCast(NVTask, accelSharedGpuTask(_nvShared));
+        if (_nvTask)
+            _nvTask->retain();
     }
     return (_nvShared != nullptr && _nvTask != nullptr && _nvTask->getRmVASpace() != nullptr);
 }
@@ -107,68 +102,6 @@ NVSharedUserClient::VaNode *NVSharedUserClient::removeVaNodeLocked(uint32_t hand
     return nullptr;
 }
 
-void NVSharedUserClient::teardownVmState() {
-    if (!_vmLock) {
-        return;
-    }
-    __atomic_store_n(&_active, 0U, __ATOMIC_RELEASE);
-
-    // Detach all VA nodes under _vmLock and release _vmLock immediately so channel draining
-    // and RM unmaps never contend with _vmLock or touch IOAcceleratorFamily2 state.
-    VaNode *drainedHead = nullptr;
-    uint32_t drainedCount = 0;
-
-    IOLockLock(_vmLock);
-    for (uint32_t b = 0; b < kVaBuckets; ++b) {
-        VaNode *cur = _vaBuckets[b];
-        _vaBuckets[b] = nullptr;
-        while (cur) {
-            VaNode *next = cur->next;
-            cur->next = drainedHead;
-            drainedHead = cur;
-            ++drainedCount;
-            cur = next;
-        }
-    }
-    _vaCount = 0;
-    NVTask *task = _nvTask;
-    if (task) {
-        task->retain();
-    }
-    _nvShared = nullptr;
-    _nvTask = nullptr;
-    IOLockUnlock(_vmLock);
-
-    if (drainedCount == 0 && !drainedHead) {
-        OSSafeReleaseNULL(task);
-        return;
-    }
-
-    // Drain this client's GPU channels first so hardware never reads unmapped page tables.
-    if (task) {
-        task->waitIdleChannels();
-    }
-
-    NVRMOpenAdapter *adapter = _accel ? _accel->getRmAdapter() : nullptr;
-    NVRMVASpaceHandle *rmVas = task ? task->getRmVASpace() : nullptr;
-
-    VaNode *cur = drainedHead;
-    while (cur) {
-        VaNode *next = cur->next;
-        if (cur->rmRange && adapter) {
-            nvrm_kpi_vaspace_free_va(adapter, rmVas, cur->rmRange);
-            cur->rmRange = nullptr;
-        }
-        if (task && cur->gpuVa && cur->sizeBytes) {
-            task->freeNvkVaRange(cur->gpuVa, cur->sizeBytes, (cur->flags & NV_KABI_VA_FLAG_REPLAY) != 0);
-        }
-        IOFree(cur, sizeof(VaNode));
-        cur = next;
-    }
-
-    OSSafeReleaseNULL(task);
-}
-
 void NVSharedUserClient::sharedStop() {
     // sharedStop() runs under IOAcceleratorFamily2's acceleratorLock; never touch _vmLock here.
     __atomic_store_n(&_active, 0U, __ATOMIC_RELEASE);
@@ -177,16 +110,6 @@ void NVSharedUserClient::sharedStop() {
 
 IOReturn NVSharedUserClient::clientClose(void) {
     __atomic_store_n(&_active, 0U, __ATOMIC_RELEASE);
-    if (_accel && !_accel->isAcceleratorLockedByCurrentThread()) {
-        // Wait briefly for any in-flight NVK externalMethod to finish before draining VA mappings,
-        // so all explicit GPU VAs are unmapped before super::clientClose() releases IOAccelShared2.
-        for (uint32_t spins = 0; spins < 500U && __atomic_load_n(&_inFlightOps, __ATOMIC_ACQUIRE) != 0U; ++spins) {
-            IOSleep(1);
-        }
-        if (__atomic_load_n(&_inFlightOps, __ATOMIC_ACQUIRE) == 0U) {
-            teardownVmState();
-        }
-    }
     return super::clientClose();
 }
 
@@ -196,7 +119,14 @@ void NVSharedUserClient::stop(IOService *provider) {
 }
 
 void NVSharedUserClient::free() {
-    teardownVmState();
+    if (_nvTask) {
+        for (auto *head : _vaBuckets) {
+            if (head)
+                _nvTask->retireNvkRanges(head);
+        }
+    }
+    OSSafeReleaseNULL(_nvShared);
+    OSSafeReleaseNULL(_nvTask);
     if (_vmLock) {
         IOLockFree(_vmLock);
         _vmLock = nullptr;
@@ -281,39 +211,39 @@ IOReturn NVSharedUserClient::handleVaReserve(IOExternalMethodArguments *args) {
     NVKernelVaReserveIn in {};
     memcpy(&in, args->structureInput, sizeof(in));
 
-    if (in.sizeBytes == 0 || (in.sizeBytes & 4095ULL) != 0) {
-        return kIOReturnBadArgument;
-    }
-    uint64_t align = in.alignBytes ? in.alignBytes : 4096ULL;
-    if (align < 4096ULL || (align & (align - 1ULL)) != 0) {
-        return kIOReturnBadArgument;
-    }
     const bool isReplay = (in.flags & NV_KABI_VA_FLAG_REPLAY) != 0;
     const bool isFixed = (in.flags & NV_KABI_VA_FLAG_FIXED) != 0;
-    if (isFixed && !isReplay) {
+    const uint32_t page = in.flags & (NV_KABI_VA_FLAG_PAGE_4KB | NV_KABI_VA_FLAG_PAGE_BIG | NV_KABI_VA_FLAG_PAGE_HUGE);
+    if ((isFixed && !isReplay) ||
+        isFixed != (in.fixedGpuVa != 0) ||
+        ((in.flags & NV_KABI_VA_FLAG_GART) && page != NV_KABI_VA_FLAG_PAGE_4KB))
+        return kIOReturnBadArgument;
+
+    uint32_t rmFlags = NVRM_VA_FLAG_FIXED;
+    if (in.flags & NV_KABI_VA_FLAG_SPARSE)
+        rmFlags |= NVRM_VA_FLAG_SPARSE;
+    uint64_t pageBytes;
+    switch (page) {
+    case NV_KABI_VA_FLAG_PAGE_4KB:
+        pageBytes = NV_KABI_PAGE_SMALL_BYTES;
+        rmFlags |= NVRM_VA_FLAG_PAGE_4KB;
+        break;
+    case NV_KABI_VA_FLAG_PAGE_BIG:
+        pageBytes = NV_KABI_PAGE_BIG_BYTES;
+        rmFlags |= NVRM_VA_FLAG_PAGE_BIG;
+        break;
+    case NV_KABI_VA_FLAG_PAGE_HUGE:
+        pageBytes = NV_KABI_PAGE_HUGE_BYTES;
+        rmFlags |= NVRM_VA_FLAG_PAGE_HUGE;
+        break;
+    default:
         return kIOReturnBadArgument;
     }
-    if (_vaCount >= kMaxVaCount) {
+    const uint64_t align = in.alignBytes;
+    if (!in.sizeBytes || (in.sizeBytes & (pageBytes - 1)) || align < pageBytes || (align & (align - 1)))
+        return kIOReturnBadArgument;
+    if (_vaCount >= kMaxVaCount)
         return kIOReturnNoResources;
-    }
-
-    // Enforce GMMU page-size alignment for non-fixed non-GART VAs so OGKM virtmemAllocResources
-    // never rounds RangeLo down into an adjacent VA reservation.
-    uint32_t effFlags = in.flags;
-    if (!isFixed && !(effFlags & (NV_KABI_VA_FLAG_GART | NV_KABI_VA_FLAG_PAGE_4KB))) {
-        if (in.sizeBytes >= (2ULL << 20) && (in.sizeBytes & ((2ULL << 20) - 1ULL)) == 0) {
-            if (align < (2ULL << 20)) {
-                align = (2ULL << 20);
-            }
-        } else if (in.sizeBytes >= (64ULL << 10) && (in.sizeBytes & ((64ULL << 10) - 1ULL)) == 0) {
-            if (align < (64ULL << 10)) {
-                align = (64ULL << 10);
-            }
-            effFlags |= NV_KABI_VA_FLAG_PAGE_BIG;
-        } else {
-            effFlags |= NV_KABI_VA_FLAG_PAGE_4KB;
-        }
-    }
 
     NVRMOpenAdapter *adapter = _accel->getRmAdapter();
     NVRMVASpaceHandle *vas = _nvTask->getRmVASpace();
@@ -330,19 +260,7 @@ IOReturn NVSharedUserClient::handleVaReserve(IOExternalMethodArguments *args) {
     const IOReturn allocRc = _nvTask->allocNvkVaRange(in.fixedGpuVa, in.sizeBytes, align, isReplay, isFixed, &gpuVa);
     if (allocRc != kIOReturnSuccess || gpuVa == 0) {
         IOFree(node, sizeof(VaNode));
-        return allocRc;
-    }
-
-    uint32_t rmFlags = NVRM_VA_FLAG_FIXED;
-    if (effFlags & NV_KABI_VA_FLAG_SPARSE) {
-        rmFlags |= NVRM_VA_FLAG_SPARSE;
-    }
-    if ((effFlags & NV_KABI_VA_FLAG_PAGE_4KB) || in.sizeBytes < (64ULL << 10)) {
-        rmFlags |= NVRM_VA_FLAG_PAGE_4KB;
-    } else if (effFlags & NV_KABI_VA_FLAG_PAGE_HUGE) {
-        rmFlags |= NVRM_VA_FLAG_PAGE_HUGE;
-    } else if (effFlags & NV_KABI_VA_FLAG_PAGE_BIG) {
-        rmFlags |= NVRM_VA_FLAG_PAGE_BIG;
+        return allocRc != kIOReturnSuccess ? allocRc : kIOReturnIOError;
     }
 
     uint64_t reservedVa = 0;
@@ -350,18 +268,16 @@ IOReturn NVSharedUserClient::handleVaReserve(IOExternalMethodArguments *args) {
     const IOReturn rmRc =
         nvrm_kpi_vaspace_reserve_va(adapter, vas, gpuVa, in.sizeBytes, align, rmFlags, &reservedVa, &rmRange);
     if (rmRc != kIOReturnSuccess || !rmRange || reservedVa != gpuVa) {
-        if (rmRange) {
-            nvrm_kpi_vaspace_free_va(adapter, vas, rmRange);
-        }
-        _nvTask->freeNvkVaRange(gpuVa, in.sizeBytes, isReplay);
+        if (!rmRange || nvrm_kpi_vaspace_free_va(adapter, vas, rmRange) == kIOReturnSuccess)
+            _nvTask->freeNvkVaRange(gpuVa, in.sizeBytes, isReplay);
         IOFree(node, sizeof(VaNode));
         return (rmRc != kIOReturnSuccess) ? rmRc : kIOReturnIOError;
     }
 
-    uint32_t handleId = _nextVaHandleId++;
-    if (handleId == 0) {
+    uint32_t handleId;
+    do {
         handleId = _nextVaHandleId++;
-    }
+    } while (!handleId || findVaNodeLocked(handleId));
     const uint32_t bucket = handleId & (kVaBuckets - 1U);
     node->next = _vaBuckets[bucket];
     node->handleId = handleId;
@@ -395,13 +311,11 @@ IOReturn NVSharedUserClient::handleVaFree(IOExternalMethodArguments *args) {
 
     NVRMOpenAdapter *adapter = _accel->getRmAdapter();
     NVRMVASpaceHandle *vas = _nvTask->getRmVASpace();
-    if (node->rmRange && adapter) {
-        nvrm_kpi_vaspace_free_va(adapter, vas, node->rmRange);
-        node->rmRange = nullptr;
-    }
-    _nvTask->freeNvkVaRange(node->gpuVa, node->sizeBytes, (node->flags & NV_KABI_VA_FLAG_REPLAY) != 0);
+    const IOReturn rc = nvrm_kpi_vaspace_free_va(adapter, vas, node->rmRange);
+    if (rc == kIOReturnSuccess)
+        _nvTask->freeNvkVaRange(node->gpuVa, node->sizeBytes, (node->flags & NV_KABI_VA_FLAG_REPLAY) != 0);
     IOFree(node, sizeof(VaNode));
-    return kIOReturnSuccess;
+    return rc;
 }
 
 IOReturn NVSharedUserClient::handleVaBind(IOExternalMethodArguments *args) {
@@ -428,7 +342,7 @@ IOReturn NVSharedUserClient::handleVaBind(IOExternalMethodArguments *args) {
     uint64_t subOffset = 0;
     uint64_t logicalSize = 0;
     bool isVid = false;
-    if (!_nvShared->lookupNvkResource(in.resourceId, &rmMem, &subOffset, &logicalSize, &isVid) || !rmMem) {
+    if (!_nvShared->lookupNvkResource(in.resourceId, rmMem, subOffset, logicalSize, isVid)) {
         return kIOReturnNotFound;
     }
     if (in.memOffsetBytes > logicalSize || in.rangeBytes > logicalSize - in.memOffsetBytes) {
@@ -494,27 +408,6 @@ IOReturn NVSharedUserClient::handleVaUnbind(IOExternalMethodArguments *args) {
         _accel->getRmAdapter(), _nvTask->getRmVASpace(), va->rmRange, targetVa, in.rangeBytes);
 }
 
-IOReturn NVSharedUserClient::handleResidencyPin(IOExternalMethodArguments *args, bool pin) {
-    if (!args || !args->structureInput || args->structureInputSize < sizeof(NVKernelResidencyBatchIn)) {
-        return kIOReturnBadArgument;
-    }
-    NVKernelResidencyBatchIn in {};
-    memcpy(&in, args->structureInput, sizeof(in));
-    if (in.count == 0 || in.count > NV_KABI_MAX_RESIDENCY_BATCH) {
-        return kIOReturnBadArgument;
-    }
-    if (!pin) {
-        // Resident lifetime is bound to NVResource::allocMemory/sharedRelease under acceleratorLock.
-        return kIOReturnSuccess;
-    }
-    for (uint32_t i = 0; i < in.count; ++i) {
-        if (!_nvShared->hasNvkResource(in.resourceIds[i])) {
-            return kIOReturnNotFound;
-        }
-    }
-    return kIOReturnSuccess;
-}
-
 IOReturn NVSharedUserClient::handleReadPtimer(IOExternalMethodArguments *args) {
     if (!args || !args->structureOutput || args->structureOutputSize < sizeof(NVKernelReadPtimerOut)) {
         return kIOReturnBadArgument;
@@ -546,7 +439,6 @@ IOReturn NVSharedUserClient::externalMethod(uint32_t selector,
         return kIOReturnNotReady;
     }
 
-    __atomic_add_fetch(&_inFlightOps, 1U, __ATOMIC_ACQ_REL);
     IOReturn rc = kIOReturnNotReady;
     if (__atomic_load_n(&_active, __ATOMIC_ACQUIRE) != 0U) {
         if (selector == kNVSharedSelGetDeviceInfo) {
@@ -569,12 +461,6 @@ IOReturn NVSharedUserClient::externalMethod(uint32_t selector,
                 case kNVSharedSelVaUnbind:
                     rc = handleVaUnbind(arguments);
                     break;
-                case kNVSharedSelResidencyPin:
-                    rc = handleResidencyPin(arguments, true);
-                    break;
-                case kNVSharedSelResidencyUnpin:
-                    rc = handleResidencyPin(arguments, false);
-                    break;
                 default:
                     rc = kIOReturnUnsupported;
                     break;
@@ -583,10 +469,5 @@ IOReturn NVSharedUserClient::externalMethod(uint32_t selector,
         }
     }
 
-    const uint32_t rem = __atomic_sub_fetch(&_inFlightOps, 1U, __ATOMIC_ACQ_REL);
-    if (rem == 0U && __atomic_load_n(&_active, __ATOMIC_ACQUIRE) == 0U &&
-        !_accel->isAcceleratorLockedByCurrentThread()) {
-        teardownVmState();
-    }
     return rc;
 }

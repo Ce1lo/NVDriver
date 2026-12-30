@@ -342,6 +342,7 @@ bool nvkmd_darwin_dev_alloc_sem_slot(struct nvkmd_darwin_dev *dev,
 void nvkmd_darwin_dev_free_sem_slot(struct nvkmd_darwin_dev *dev,
                                     const struct nvkmd_darwin_sem_slot *slot);
 
+void nvkmd_darwin_release_va(struct nvkmd_darwin_dev *dev, uint32_t handle);
 void nvkmd_darwin_dev_mark_lost(struct nvkmd_darwin_dev *dev);
 bool nvkmd_darwin_dev_is_lost(struct nvkmd_darwin_dev *dev);
 

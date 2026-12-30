@@ -33,6 +33,10 @@ extern "C" {
 #define kNVSharedSelResidencyUnpin  0x106U
 #define kNVSharedSelReadPtimer      0x107U
 
+#define NV_KABI_PAGE_SMALL_BYTES 4096ULL
+#define NV_KABI_PAGE_BIG_BYTES (64ULL << 10)
+#define NV_KABI_PAGE_HUGE_BYTES (2ULL << 20)
+
 // Explicit VA reservation flags (NVKernelVaReserveIn::flags).
 #define NV_KABI_VA_FLAG_SPARSE      (1U << 0)
 #define NV_KABI_VA_FLAG_REPLAY      (1U << 1)

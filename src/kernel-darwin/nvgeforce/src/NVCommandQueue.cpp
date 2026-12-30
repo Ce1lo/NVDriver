@@ -563,6 +563,7 @@ void NVChannel::free() {
         nvrm_kpi_channel_free(_accel->getRmAdapter(), _rmChannel);
         _rmChannel = nullptr;
     }
+    OSSafeReleaseNULL(_nvkTask);
     if (_sharedSubmitLock != nullptr) {
         IOLockFree(_sharedSubmitLock);
         _sharedSubmitLock = nullptr;
@@ -2509,15 +2510,14 @@ void NVChannel::recoverIfFaulted(bool timedOut) {
     restartLocked(guard, mapRcErrorToCallbackError(errCode, timedOut));
 }
 
-void NVChannel::waitIdleForTeardown() {
-    if (_ringLock == nullptr || __atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) != Shutdown::Active) {
-        return;
+bool NVChannel::bindNvkTask(NVTask *task) {
+    if (!task)
+        return false;
+    if (!_nvkTask) {
+        task->retain();
+        _nvkTask = task;
     }
-    IOLockLock(_ringLock);
-    if (__atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) == Shutdown::Active) {
-        (void)waitForLastStampLocked(true);
-    }
-    IOLockUnlock(_ringLock);
+    return _nvkTask == task;
 }
 
 void NVChannel::quiesceForSleep() {
@@ -2740,9 +2740,6 @@ void NVCommandQueue::teardownChannel(NVChannel *&ch, bool isShared) {
         return;
     }
     if (!isShared) {
-        if (auto *nvTask = OSDynamicCast(NVTask, getGPUTask())) {
-            nvTask->unregisterChannel(ch);
-        }
         ch->detachOwnerQueue(this);
         ch->shutdown();
     }
@@ -2794,18 +2791,14 @@ NVChannel *NVCommandQueue::ensureGrChannel(bool isNvk) {
     if (_channel != nullptr) {
         _channelIsShared = false;
         _channel->attachOwnerQueue(this);
-        if (nvTask != nullptr) {
-            nvTask->registerChannel(_channel);
-        }
         if (_priorityLevel != NVRM_CHANNEL_PRIORITY_MEDIUM) {
             _channel->setPriority(_priorityLevel);
         }
         return _channel;
     }
-    // When all 128 IOAccelEventMachine2 stamps are active, fall back to a per-task shared channel.
-    // Keep NVK fallback channels strictly isolated from Metal fallback channels.
-    if (nvTask != nullptr) {
-        _channel = isNvk ? nvTask->acquireNvkFallbackChannel() : nvTask->acquireFallbackChannel();
+    // NVK keeps queue-local hardware state across submissions.
+    if (!isNvk && nvTask != nullptr) {
+        _channel = nvTask->acquireFallbackChannel();
         if (_channel != nullptr) {
             _channelIsShared = true;
             return _channel;
@@ -2833,9 +2826,6 @@ NVChannel *NVCommandQueue::ensureComputeChannel(bool isNvk) {
         NVChannel::withAccelerator(_accel, NVRM_ENGINE_ASYNC_COMPUTE, 1024, vas, stampBaseVa, false, tsPoolBaseVa);
     if (_computeChannel != nullptr) {
         _computeChannel->attachOwnerQueue(this);
-        if (nvTask != nullptr) {
-            nvTask->registerChannel(_computeChannel);
-        }
         if (_priorityLevel != NVRM_CHANNEL_PRIORITY_MEDIUM) {
             _computeChannel->setPriority(_priorityLevel);
         }
@@ -2862,9 +2852,6 @@ NVChannel *NVCommandQueue::ensureCopyChannel(bool isNvk) {
     _copyChannel = NVChannel::withAccelerator(_accel, NVRM_ENGINE_COPY, 1024, vas, stampBaseVa, false, tsPoolBaseVa);
     if (_copyChannel != nullptr) {
         _copyChannel->attachOwnerQueue(this);
-        if (nvTask != nullptr) {
-            nvTask->registerChannel(_copyChannel);
-        }
         if (_priorityLevel != NVRM_CHANNEL_PRIORITY_MEDIUM) {
             _copyChannel->setPriority(_priorityLevel);
         }
@@ -3072,6 +3059,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     bool allExplicit = true;
     bool allGraphics = true;
     bool hasGpfifo = false;
+    bool isNvk = false;
     bool needsChannel = false;
     bool hasKernelSyncCmd = false;
     bool allAsyncCopy = true;
@@ -3104,6 +3092,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                 const auto *pkt = reinterpret_cast<const NVKernelCmdGpfifoSubmit *>(c);
                 hasGpfifo = true;
                 const uint32_t flags = pkt->reserved;
+                isNvk |= (flags & kNVSubmitFlagNvk) != 0;
                 allExplicit &= (flags & kNVSubmitFlagExplicitCoherency) != 0;
                 allGraphics &= (flags & (kNVSubmitFlagNoCompute | kNVSubmitFlagComputeOnly | kNVSubmitFlagAsyncCopy)) ==
                                kNVSubmitFlagNoCompute;
@@ -3138,7 +3127,6 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
             return;
         }
     }
-    const bool isNvk = (aggFlags & kNVSubmitFlagNvk) != 0;
     NVChannel *activeCh = wantAsyncCopy ? ensureCopyChannel(isNvk)
                                         : (wantComputeOnly ? ensureComputeChannel(isNvk) : ensureGrChannel(isNvk));
 
@@ -3155,14 +3143,13 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     }
 
     const bool usingSharedCh = (_channelIsShared && activeCh != nullptr && activeCh == _channel);
+    if (isNvk && activeCh && (usingSharedCh || !activeCh->bindNvkTask(OSDynamicCast(NVTask, getGPUTask())))) {
+        failSubmission(kIOReturnNoResources);
+        return;
+    }
     if (usingSharedCh) {
         flushCoalescedBatch();
         activeCh->lockSharedSubmit();
-        if (isNvk) {
-            // Re-isolate subchannel bindings and shader caches across shared fallback NVK submitters.
-            activeCh->forceSubchRebind();
-            _segForeign = true;
-        }
     }
 
     const bool isContinuation =

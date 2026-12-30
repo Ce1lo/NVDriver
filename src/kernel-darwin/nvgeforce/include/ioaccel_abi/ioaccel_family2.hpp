@@ -10,6 +10,14 @@
 
 #include "ioaccel_types.hpp"
 
+template <typename T> static inline T &accelField(void *obj, size_t off) {
+    return *reinterpret_cast<T *>(static_cast<uint8_t *>(obj) + off);
+}
+
+template <typename T> static inline const T &accelField(const void *obj, size_t off) {
+    return *reinterpret_cast<const T *>(static_cast<const uint8_t *>(obj) + off);
+}
+
 class IOGraphicsAccelerator2 : public IOAccelerator {
     OSDeclareAbstractStructors(IOGraphicsAccelerator2);
 
@@ -693,8 +701,6 @@ public:
     virtual void _RESERVEDIOAccelShared3();
     virtual void _RESERVEDIOAccelShared4();
     virtual void _RESERVEDIOAccelShared5();
-
-    bool lookupResource(unsigned int, void **);
 
 protected:
     uint8_t _ioaccel_opaque_IOAccelShared2[296];

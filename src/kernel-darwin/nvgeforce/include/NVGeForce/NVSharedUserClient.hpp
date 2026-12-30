@@ -14,25 +14,17 @@
 #include "ioaccel_abi/ioaccel_family2.hpp"
 #include "NVRMOpen/NVRMOpenKPI.h"
 #include "NVGeForce/NVKernelDarwinABI.h"
+#include "NVGeForce/NVDisplayAndMemory.hpp"
 
 class NVAccelerator;
 class NVShared;
-class NVTask;
 
 class NVSharedUserClient : public IOAccelSharedUserClient2 {
     OSDeclareDefaultStructors(NVSharedUserClient);
     typedef IOAccelSharedUserClient2 super;
 
 private:
-    struct VaNode {
-        VaNode *next;
-        uint32_t handleId;
-        uint32_t flags;
-        uint64_t gpuVa;
-        uint64_t sizeBytes;
-        NVRMVaRangeHandle *rmRange;
-    };
-
+    using VaNode = NVTask::NvkVaNode;
     static constexpr uint32_t kVaBuckets = 512U;
     static constexpr uint32_t kMaxVaCount = 65536U;
 
@@ -41,14 +33,12 @@ private:
     NVTask *_nvTask = nullptr;
     IOLock *_vmLock = nullptr;
     uint32_t _active = 0;
-    uint32_t _inFlightOps = 0;
 
     VaNode *_vaBuckets[kVaBuckets] {};
     uint32_t _vaCount = 0;
     uint32_t _nextVaHandleId = 1U;
 
     bool ensureClientBoundLocked();
-    void teardownVmState();
 
     VaNode *findVaNodeLocked(uint32_t handleId);
     VaNode *removeVaNodeLocked(uint32_t handleId);
@@ -58,7 +48,6 @@ private:
     IOReturn handleVaFree(IOExternalMethodArguments *args);
     IOReturn handleVaBind(IOExternalMethodArguments *args);
     IOReturn handleVaUnbind(IOExternalMethodArguments *args);
-    IOReturn handleResidencyPin(IOExternalMethodArguments *args, bool pin);
     IOReturn handleReadPtimer(IOExternalMethodArguments *args);
 
 public:

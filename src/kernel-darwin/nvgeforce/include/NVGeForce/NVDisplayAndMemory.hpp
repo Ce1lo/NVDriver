@@ -116,26 +116,22 @@ private:
     NVAccelerator *_accel = nullptr;
     IOLock *_nvkResLock = nullptr;
     NvkPinnedResource *_nvkResBuckets[kNvkResBuckets] {};
+    NvkPinnedResource **nvkResourceSlotLocked(uint32_t resourceId);
+    void releaseNvkResource(NvkPinnedResource *resource);
 
 public:
     static NVShared *withAccelerator(NVAccelerator *accel);
     virtual void free() APPLE_KEXT_OVERRIDE;
 
-    // Lock-safe O(1) NVK pinned resource registry:
-    // register/unregister run under IOAcceleratorFamily2's acceleratorLock from NVResource::allocMemory/sharedRelease;
-    // lookup/has acquire ONLY the pure leaf lock _nvkResLock and NEVER touch IOAcceleratorFamily2 state.
-    bool registerNvkResource(uint32_t resourceId,
-                             NVRMMemoryHandle *rmMem,
-                             uint64_t subOffset,
-                             uint64_t logicalSize,
-                             bool isVidMem);
+    bool registerNvkResource(
+        uint32_t resourceId, NVRMMemoryHandle *rmMem, uint64_t subOffset, uint64_t logicalSize, bool isVidMem);
     void unregisterNvkResource(uint32_t resourceId);
+    // Lookup retains the RM handle without taking the accelerator lock.
     bool lookupNvkResource(uint32_t resourceId,
-                           NVRMMemoryHandle **outRmMem,
-                           uint64_t *outSubOffset,
-                           uint64_t *outLogicalSize,
-                           bool *outIsVidMem);
-    bool hasNvkResource(uint32_t resourceId);
+                           NVRMMemoryHandle *&outRmMem,
+                           uint64_t &outSubOffset,
+                           uint64_t &outLogicalSize,
+                           bool &outIsVidMem);
 };
 
 class NVTask : public IOAccelTask {
@@ -147,6 +143,15 @@ public:
     // Partition into automatic IOAccelResource VAs [64 GiB, 512 GiB) and explicit NVK VA heaps [512 GiB, 1016 GiB).
     static constexpr uint64_t kGpuVaStart = 0x0000001000000000ULL;
     static constexpr uint64_t kAutoGpuVaLimit = 0x0000008000000000ULL;
+    struct NvkVaNode {
+        NvkVaNode *next;
+        uint32_t handleId;
+        uint32_t flags;
+        uint64_t gpuVa;
+        uint64_t sizeBytes;
+        NVRMVaRangeHandle *rmRange;
+    };
+
     static constexpr uint64_t kNvkVaStart = 0x0000008000000000ULL;
     static constexpr uint64_t kNvkVaEnd = 0x000000E000000000ULL;
     static constexpr uint64_t kNvkReplayVaStart = 0x000000E000000000ULL;
@@ -160,12 +165,9 @@ private:
     uint64_t _tsPoolGpuVa = 0;
     bool _isKernelTask = false;
     bool _taskInitialized = false;
-    static constexpr uint32_t kMaxTaskChannels = 64U;
     IOLock *_fallbackChLock = nullptr;
     NVChannel *_fallbackChannel = nullptr;
-    NVChannel *_nvkFallbackChannel = nullptr;
-    NVChannel *_taskChannels[kMaxTaskChannels] {};
-    uint32_t _taskChannelCount = 0;
+    NvkVaNode *_retiredNvkRanges = nullptr;
     IOLock *_nvkVaLock = nullptr;
     IORangeAllocator *_nvkVaAlloc = nullptr;
     IORangeAllocator *_nvkReplayVaAlloc = nullptr;
@@ -179,16 +181,9 @@ public:
     uint64_t getStampBaseGpuVa() const { return _stampGpuVa; }
     uint64_t getTsPoolBaseGpuVa() const { return _tsPoolGpuVa; }
     NVChannel *acquireFallbackChannel();
-    NVChannel *acquireNvkFallbackChannel();
-    void registerChannel(NVChannel *ch);
-    void unregisterChannel(NVChannel *ch);
-    void waitIdleChannels();
-    IOReturn allocNvkVaRange(uint64_t fixedGpuVa,
-                             uint64_t sizeBytes,
-                             uint64_t alignBytes,
-                             bool replay,
-                             bool fixed,
-                             uint64_t *outGpuVa);
+    void retireNvkRanges(NvkVaNode *head);
+    IOReturn allocNvkVaRange(
+        uint64_t fixedGpuVa, uint64_t sizeBytes, uint64_t alignBytes, bool replay, bool fixed, uint64_t *outGpuVa);
     void freeNvkVaRange(uint64_t gpuVa, uint64_t sizeBytes, bool replay);
 
     virtual void release() const APPLE_KEXT_OVERRIDE;
@@ -361,8 +356,7 @@ private:
     IOMemoryDescriptor *_bar1UserDesc = nullptr;
     IOMemoryMap *_bar1UserMap = nullptr;
     NVVidMemory *_bar1PinnedVidMem = nullptr;
-    IOAccelMemory *_nvkPinnedMem = nullptr;
-    NVShared *_nvkOwnerShared = nullptr;
+    NVVidMemory *_nvkPinnedVidMem = nullptr;
     uint32_t _nvkRegisteredId = 0;
     IOMemoryMap *_statusUserMap = nullptr;
     NVTexLinearShadowInfo *_linearShadowInfo = nullptr;

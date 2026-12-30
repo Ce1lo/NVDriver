@@ -16,6 +16,7 @@
 
 class NVAccelerator;
 class NVChannel;
+class NVTask;
 class NVCommandQueue;
 class NVScopedLock;
 
@@ -209,6 +210,7 @@ private:
     static constexpr uint32_t kTsSlotBytes = 32U;
 
     NVAccelerator *_accel = nullptr;
+    NVTask *_nvkTask = nullptr;
     NVRMChannelHandle *_rmChannel = nullptr;
     NVRMChannelInfo _chanInfo {};
     IOLock *_submitLock = nullptr;
@@ -397,7 +399,7 @@ public:
                                    NVBlockFence *fence = nullptr);
     void abortUnsentStamp(uint32_t stampValue);
     void recoverIfFaulted(bool timedOut = false);
-    void waitIdleForTeardown();
+    bool bindNvkTask(NVTask *task);
     void quiesceForSleep();
     void resumeFromSleep();
     void setPriority(uint32_t priorityLevel);
@@ -405,7 +407,6 @@ public:
     bool metalReady(bool computeOnly) const { return __atomic_load_n(&_metalReady[computeOnly], __ATOMIC_ACQUIRE); }
     bool needsComputeInvalidate() const { return __atomic_load_n(&_computeCachesStale, __ATOMIC_ACQUIRE); }
     bool needsSubchBind() const { return __atomic_load_n(&_needSubchBind, __ATOMIC_ACQUIRE); }
-    void forceSubchRebind() { __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE); }
 
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual IOAccelEvent *getFirstPendingEvent() APPLE_KEXT_OVERRIDE;
