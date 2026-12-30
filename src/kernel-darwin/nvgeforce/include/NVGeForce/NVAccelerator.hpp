@@ -463,6 +463,9 @@ public:
     bool unmapImport(IOAccelMemory *backing, NVRMMemoryHandle *memory, NVRMVASpaceHandle *vaspace, uint64_t va);
     bool beginExternalMapOperation();
     void endExternalMapOperation();
+    bool isAcceleratorLockedByCurrentThread() const {
+        return __atomic_load_n(&_acceleratorLockOwner, __ATOMIC_ACQUIRE) == current_thread();
+    }
     bool redirectIdleMappings(IOAccelMemory *source,
                               IOAccelMemory *destination,
                               bool publish,
@@ -500,6 +503,7 @@ public:
     virtual bool submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAccelResource2 *dst) APPLE_KEXT_OVERRIDE;
 
     virtual IOAccelShared2 *newShared() APPLE_KEXT_OVERRIDE;
+    virtual IOAccelSharedUserClient2 *newSharedUserClient() APPLE_KEXT_OVERRIDE;
     virtual IOAccelCommandQueue *newCommandQueue() APPLE_KEXT_OVERRIDE;
     virtual IOAccelBlockFence *newBlockFence() APPLE_KEXT_OVERRIDE;
     virtual IOAccelDisplayPipe *newDisplayPipe() APPLE_KEXT_OVERRIDE;

@@ -820,21 +820,12 @@ IOReturn NVChannel::appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool
     return writeGpfifoLocked(gpuVa, dwordCount, sync, submit);
 }
 
-IOReturn NVChannel::writeGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync, const SubmitContext &submit) {
+void NVChannel::writeGpfifoNoWaitLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync) {
     auto *ring = static_cast<volatile uint64_t *>(_chanInfo.gpfifoCpuAddr);
     const uint32_t mask = _chanInfo.gpfifoEntries - 1U;
 
     const bool needExtBase = (_chanInfo.extendedBaseSupported != 0) &&
                              (!_extBaseValid || static_cast<uint32_t>((gpuVa >> 40) & 0x1FFFFULL) != _extendedBase);
-    const IOReturn spaceRc = waitForGpfifoSpaceLocked(needExtBase ? 2U : 1U, submit);
-    if (spaceRc != kIOReturnSuccess) {
-        return spaceRc;
-    }
-
-    // Space waits drop the ring lock. A different channel can fail the same fence without changing our generation.
-    if (!canSubmitLocked(submit)) {
-        return kIOReturnNotReady;
-    }
     if (needExtBase) {
         const uint32_t extBase = static_cast<uint32_t>((gpuVa >> 40) & 0x1FFFFULL);
         // SET_PB_SEGMENT_EXTENDED_BASE: entry0[24:8] = gpuVa[56:40], entry1[7:0] = 0x4, length = 0.
@@ -854,6 +845,21 @@ IOReturn NVChannel::writeGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool 
     ring[_gpPut & mask] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
     _gpPut = (_gpPut + 1U) & mask;
     _unfenced = true;
+}
+
+IOReturn NVChannel::writeGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync, const SubmitContext &submit) {
+    const bool needExtBase = (_chanInfo.extendedBaseSupported != 0) &&
+                             (!_extBaseValid || static_cast<uint32_t>((gpuVa >> 40) & 0x1FFFFULL) != _extendedBase);
+    const IOReturn spaceRc = waitForGpfifoSpaceLocked(needExtBase ? 2U : 1U, submit);
+    if (spaceRc != kIOReturnSuccess) {
+        return spaceRc;
+    }
+
+    // Space waits drop the ring lock. A different channel can fail the same fence without changing our generation.
+    if (!canSubmitLocked(submit)) {
+        return kIOReturnNotReady;
+    }
+    writeGpfifoNoWaitLocked(gpuVa, dwordCount, sync);
     return kIOReturnSuccess;
 }
 
@@ -863,16 +869,67 @@ IOReturn NVChannel::appendEntriesLocked(const NVGpfifoWireEntry *entries,
                                         uint32_t &submitted,
                                         const SubmitContext &submit) {
     const bool zcull = _chanInfo.zcullReady && *_chanInfo.zcullReady;
-    for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t maxSlotsPerEntry = _chanInfo.extendedBaseSupported ? 2U : 1U;
+    const uint32_t mask = _chanInfo.gpfifoEntries - 1U;
+
+    for (uint32_t i = 0; i < count;) {
         if (_resetGeneration != generation)
             return kIOReturnAborted;
-        const auto &entry = entries[i];
-        if (!entry.gpuVa || !entry.dwordCount || (!zcull && (entry.flags & kNVGpfifoOptionalZcull)))
+
+        // Group contiguous kNVGpfifoIncomplete entries into an atomic chain so an incomplete
+        // method is never split across a GPFIFO drain, wrap, or extended-base wait.
+        uint32_t chainEnd = i;
+        while (chainEnd < count && (entries[chainEnd].flags & kNVGpfifoIncomplete) != 0) {
+            ++chainEnd;
+        }
+        if (chainEnd >= count) {
+            return kIOReturnBadArgument;
+        }
+
+        if (chainEnd == i) {
+            const auto &entry = entries[i++];
+            if (!entry.gpuVa || !entry.dwordCount || (!zcull && (entry.flags & kNVGpfifoOptionalZcull)))
+                continue;
+            const auto rc = appendGpfifoLocked(entry.gpuVa, entry.dwordCount, (entry.flags & kNVGpfifoSync) != 0, submit);
+            if (rc != kIOReturnSuccess)
+                return rc;
+            ++submitted;
             continue;
-        const auto rc = appendGpfifoLocked(entry.gpuVa, entry.dwordCount, (entry.flags & kNVGpfifoSync) != 0, submit);
-        if (rc != kIOReturnSuccess)
-            return rc;
-        ++submitted;
+        }
+
+        const uint32_t chainLen = (chainEnd - i) + 1U;
+        for (uint32_t j = i; j <= chainEnd; ++j) {
+            if (!entries[j].gpuVa || !entries[j].dwordCount)
+                return kIOReturnBadArgument;
+        }
+        const uint32_t neededSlots = chainLen * maxSlotsPerEntry;
+        if (neededSlots + maxSlotsPerEntry > mask) {
+            return kIOReturnBadArgument;
+        }
+        if (!hasHardwareGpGet()) {
+            const uint32_t unstamped = (_gpPut - _lastStampGpPut) & mask;
+            if (_progressTarget || unstamped + neededSlots + maxSlotsPerEntry > mask) {
+                const IOReturn drc = drainGpfifoLocked(submit);
+                if (drc != kIOReturnSuccess)
+                    return drc;
+                if (_resetGeneration != generation)
+                    return kIOReturnAborted;
+            }
+        }
+        const IOReturn spaceRc = waitForGpfifoSpaceLocked(neededSlots, submit);
+        if (spaceRc != kIOReturnSuccess)
+            return spaceRc;
+        if (_resetGeneration != generation)
+            return kIOReturnAborted;
+        if (!canSubmitLocked(submit))
+            return kIOReturnNotReady;
+
+        for (uint32_t j = i; j <= chainEnd; ++j) {
+            const auto &entry = entries[j];
+            writeGpfifoNoWaitLocked(entry.gpuVa, entry.dwordCount, (entry.flags & kNVGpfifoSync) != 0);
+            ++submitted;
+        }
+        i = chainEnd + 1U;
     }
     return kIOReturnSuccess;
 }
@@ -1149,7 +1206,7 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
     const bool hasStartTs = (startTsVa != 0);
     const bool bindInterlock = (submitFlags & kNVSubmitFlagFragmentInterlock) && !_interlockBound;
     const uint32_t maxDwords =
-        6U + 1U + (barrierCount * 6U) + 4U + 5U + (hasStartTs ? 6U : 0U) + (bindInterlock ? kInterlockSetupDwords : 0U);
+        10U + 1U + (barrierCount * 6U) + 4U + 5U + (hasStartTs ? 6U : 0U) + (bindInterlock ? kInterlockSetupDwords : 0U);
     if (maxDwords > _usablePushbufDwords) {
         return kIOReturnBadArgument;
     }
@@ -1187,6 +1244,14 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
             if (cls.clsCompute != 0) {
                 pb[n++] = makeIncMethodHeader(1, kHostMethodSetObject, 1);
                 pb[n++] = cls.clsCompute;
+            }
+            if (cls.clsM2mf != 0) {
+                pb[n++] = makeIncMethodHeader(2, kHostMethodSetObject, 1);
+                pb[n++] = cls.clsM2mf;
+            }
+            if (cls.clsEng2D != 0) {
+                pb[n++] = makeIncMethodHeader(3, kHostMethodSetObject, 1);
+                pb[n++] = cls.clsEng2D;
             }
         } else if (_engineType == NVRM_ENGINE_ASYNC_COMPUTE) {
             if (cls.clsCompute != 0) {
@@ -2444,6 +2509,17 @@ void NVChannel::recoverIfFaulted(bool timedOut) {
     restartLocked(guard, errCode ? mapRcErrorToMetalError(errCode) : kMetalTimeout);
 }
 
+void NVChannel::waitIdleForTeardown() {
+    if (_ringLock == nullptr || __atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) != Shutdown::Active) {
+        return;
+    }
+    IOLockLock(_ringLock);
+    if (__atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) == Shutdown::Active) {
+        (void)waitForLastStampLocked(true);
+    }
+    IOLockUnlock(_ringLock);
+}
+
 void NVChannel::quiesceForSleep() {
     NVScopedLock submit(_submitLock);
     NVScopedLock ring(_ringLock);
@@ -2664,6 +2740,9 @@ void NVCommandQueue::teardownChannel(NVChannel *&ch, bool isShared) {
         return;
     }
     if (!isShared) {
+        if (auto *nvTask = OSDynamicCast(NVTask, getGPUTask())) {
+            nvTask->unregisterChannel(ch);
+        }
         ch->detachOwnerQueue(this);
         ch->shutdown();
     }
@@ -2700,7 +2779,7 @@ void NVCommandQueue::affectedByHardwareReset(bool causedReset, unsigned int reas
     }
 }
 
-NVChannel *NVCommandQueue::ensureGrChannel() {
+NVChannel *NVCommandQueue::ensureGrChannel(bool isNvk) {
     if (_channel != nullptr) {
         return _channel;
     }
@@ -2715,14 +2794,18 @@ NVChannel *NVCommandQueue::ensureGrChannel() {
     if (_channel != nullptr) {
         _channelIsShared = false;
         _channel->attachOwnerQueue(this);
+        if (nvTask != nullptr) {
+            nvTask->registerChannel(_channel);
+        }
         if (_priorityLevel != NVRM_CHANNEL_PRIORITY_MEDIUM) {
             _channel->setPriority(_priorityLevel);
         }
         return _channel;
     }
     // When all 128 IOAccelEventMachine2 stamps are active, fall back to a per-task shared channel.
+    // Keep NVK fallback channels strictly isolated from Metal fallback channels.
     if (nvTask != nullptr) {
-        _channel = nvTask->acquireFallbackChannel();
+        _channel = isNvk ? nvTask->acquireNvkFallbackChannel() : nvTask->acquireFallbackChannel();
         if (_channel != nullptr) {
             _channelIsShared = true;
             return _channel;
@@ -2731,15 +2814,15 @@ NVChannel *NVCommandQueue::ensureGrChannel() {
     return nullptr;
 }
 
-NVChannel *NVCommandQueue::ensureComputeChannel() {
+NVChannel *NVCommandQueue::ensureComputeChannel(bool isNvk) {
     if (_computeChannel != nullptr) {
         return _computeChannel;
     }
     if (_channel != nullptr || _accel == nullptr || _accel->getGpuInfo().asyncComputeSupported == 0) {
-        return ensureGrChannel();
+        return ensureGrChannel(isNvk);
     }
     if (_computeChannelTried) {
-        return ensureGrChannel();
+        return ensureGrChannel(isNvk);
     }
     _computeChannelTried = true;
     auto *nvTask = OSDynamicCast(NVTask, getGPUTask());
@@ -2750,15 +2833,18 @@ NVChannel *NVCommandQueue::ensureComputeChannel() {
         NVChannel::withAccelerator(_accel, NVRM_ENGINE_ASYNC_COMPUTE, 1024, vas, stampBaseVa, false, tsPoolBaseVa);
     if (_computeChannel != nullptr) {
         _computeChannel->attachOwnerQueue(this);
+        if (nvTask != nullptr) {
+            nvTask->registerChannel(_computeChannel);
+        }
         if (_priorityLevel != NVRM_CHANNEL_PRIORITY_MEDIUM) {
             _computeChannel->setPriority(_priorityLevel);
         }
         return _computeChannel;
     }
-    return ensureGrChannel();
+    return ensureGrChannel(isNvk);
 }
 
-NVChannel *NVCommandQueue::ensureCopyChannel() {
+NVChannel *NVCommandQueue::ensureCopyChannel(bool isNvk) {
     if (_copyChannel != nullptr) {
         return _copyChannel;
     }
@@ -2766,7 +2852,7 @@ NVChannel *NVCommandQueue::ensureCopyChannel() {
         if (_computeChannel != nullptr) {
             return _computeChannel;
         }
-        return ensureGrChannel();
+        return ensureGrChannel(isNvk);
     }
     _copyChannelTried = true;
     auto *nvTask = OSDynamicCast(NVTask, getGPUTask());
@@ -2776,6 +2862,9 @@ NVChannel *NVCommandQueue::ensureCopyChannel() {
     _copyChannel = NVChannel::withAccelerator(_accel, NVRM_ENGINE_COPY, 1024, vas, stampBaseVa, false, tsPoolBaseVa);
     if (_copyChannel != nullptr) {
         _copyChannel->attachOwnerQueue(this);
+        if (nvTask != nullptr) {
+            nvTask->registerChannel(_copyChannel);
+        }
         if (_priorityLevel != NVRM_CHANNEL_PRIORITY_MEDIUM) {
             _copyChannel->setPriority(_priorityLevel);
         }
@@ -2784,7 +2873,7 @@ NVChannel *NVCommandQueue::ensureCopyChannel() {
     if (_computeChannel != nullptr) {
         return _computeChannel;
     }
-    return ensureGrChannel();
+    return ensureGrChannel(isNvk);
 }
 
 static uint32_t mapQueuePriorityToRm(eIOAccelCommandQueuePriority priority) {
@@ -3049,8 +3138,9 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
             return;
         }
     }
-    NVChannel *activeCh =
-        wantAsyncCopy ? ensureCopyChannel() : (wantComputeOnly ? ensureComputeChannel() : ensureGrChannel());
+    const bool isNvk = (aggFlags & kNVSubmitFlagNvk) != 0;
+    NVChannel *activeCh = wantAsyncCopy ? ensureCopyChannel(isNvk)
+                                        : (wantComputeOnly ? ensureComputeChannel(isNvk) : ensureGrChannel(isNvk));
 
     if (_inCoalescedBatch &&
         _coalescedChannel != nullptr &&
@@ -3068,6 +3158,11 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     if (usingSharedCh) {
         flushCoalescedBatch();
         activeCh->lockSharedSubmit();
+        if (isNvk) {
+            // Re-isolate subchannel bindings and shader caches across shared fallback NVK submitters.
+            activeCh->forceSubchRebind();
+            _segForeign = true;
+        }
     }
 
     const bool isContinuation =

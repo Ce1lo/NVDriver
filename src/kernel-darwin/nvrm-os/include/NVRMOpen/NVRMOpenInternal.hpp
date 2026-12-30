@@ -1155,6 +1155,31 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
 void rmMemoryRetain(NVRMMemoryHandle *handle);
 void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
 
+IOReturn rmVaspaceReserveVa(NVRMOpenAdapter *adapter,
+                            NVRMVASpaceHandle *vaspace,
+                            uint64_t fixedGpuVa,
+                            uint64_t sizeBytes,
+                            uint64_t alignBytes,
+                            uint32_t flags,
+                            uint64_t *outGpuVa,
+                            NVRMVaRangeHandle **outVaRange);
+void rmVaspaceFreeVa(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, NVRMVaRangeHandle *vaRange);
+IOReturn rmMemoryMapGpuVaEx(NVRMOpenAdapter *adapter,
+                            NVRMVASpaceHandle *vaspace,
+                            NVRMVaRangeHandle *vaRange,
+                            NVRMMemoryHandle *memory,
+                            uint64_t fixedGpuVa,
+                            uint64_t offsetBytes,
+                            uint64_t sizeBytes,
+                            uint32_t flags,
+                            uint32_t pteKind,
+                            uint64_t *outGpuVa);
+IOReturn rmMemoryUnmapGpuVaRange(NVRMOpenAdapter *adapter,
+                                 NVRMVASpaceHandle *vaspace,
+                                 NVRMVaRangeHandle *vaRange,
+                                 uint64_t gpuVa,
+                                 uint64_t sizeBytes);
+
 IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
                           NVRMVASpaceHandle *vaspace,
                           NVRMMemoryHandle *memory,
