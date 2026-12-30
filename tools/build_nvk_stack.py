@@ -858,6 +858,29 @@ def build_cgl(args) -> None:
     ])
 
 
+def package_bundle(args) -> None:
+    contents = args.bundle / "Contents"
+    resources = contents / "Resources"
+    resources.mkdir(exist_ok=True)
+    header = (args.mesa / "include/vulkan/vulkan_core.h").read_text()
+    patch = re.search(r"^#define VK_HEADER_VERSION (\d+)$", header, re.M).group(1)
+    manifest = {"file_format_version": "1.0.0", "ICD": {
+        "library_path": f"../MacOS/{ICD_NAME}", "api_version": f"1.4.{patch}",
+    }}
+    write_if_changed(resources / "nvk_nvdriver_icd.json", json.dumps(manifest, indent=2) + "\n")
+    info = {
+        "CFBundleExecutable": ICD_NAME,
+        "CFBundleIdentifier": "com.lzhoang2801.NVK",
+        "CFBundleName": "NVK",
+        "CFBundlePackageType": "BNDL",
+        "CFBundleVersion": os.environ.get("MODULE_VERSION", "1.0.0"),
+        "LSMinimumSystemVersion": args.minos,
+    }
+    write_if_changed(contents / "Info.plist", plistlib.dumps(info).decode())
+    run_checked(["codesign", "--force", "--sign", args.sign, "--timestamp=none", str(args.bundle)])
+    run_checked(["codesign", "--verify", "--deep", "--strict", str(args.bundle)])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", choices=("Debug", "Release"), default=os.environ.get("CONFIGURATION", "Debug"))
@@ -886,6 +909,7 @@ def main() -> None:
     build_nvk(args)
     build_zink(args)
     build_cgl(args)
+    package_bundle(args)
 
 
 if __name__ == "__main__":
