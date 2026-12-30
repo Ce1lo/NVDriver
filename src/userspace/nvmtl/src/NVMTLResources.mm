@@ -19,7 +19,20 @@
 #include "nvidia/hwref/turing/tu102/dev_mmu.h"
 #include "drf.h"
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
+
+static bool nvmtlAllowWindowServerCompression() {
+    static std::atomic<int> cached {-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char *env = std::getenv("NVMTL_WS_COMPRESS");
+        v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
 
 extern "C" size_t IOSurfaceGetSizeOfPlane(IOSurfaceRef surface, size_t plane) __attribute__((weak_import));
 extern "C" Boolean IOSurfaceIsDisplayable(IOSurfaceRef surface) __attribute__((weak_import));
@@ -1412,9 +1425,10 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
     const uint32_t depthFlag = useVidMem ? depthAllocationFlags(layout) : 0u;
     const char *process = getprogname();
+    const bool allowProcess =
+        process && (std::strcmp(process, "WindowServer") != 0 || nvmtlAllowWindowServerCompression());
     const bool reqCompressed = device.compressionSupported &&
-                               process &&
-                               std::strcmp(process, "WindowServer") &&
+                               allowProcess &&
                                canUseCompressedVramTexture(*device.hwInfo, descriptor, layout, depthFlag);
     const uint64_t vidAlignedSize = isPrivate ? privateVramSize(layout.size_bytes, reqCompressed || depthFlag)
                                               : (isManaged ? pageAlign4K(layout.size_bytes) : 0);

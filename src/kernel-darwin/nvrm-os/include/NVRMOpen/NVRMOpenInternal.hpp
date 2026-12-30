@@ -976,6 +976,9 @@ struct NVRMOpenAdapter {
     thread_call_t perfBoostCall;
     thread_call_t perfBoostIdleCall;
     volatile uint64_t lastPerfBoostNs;
+    volatile uint64_t perfBoostBurstWindowNs;
+    volatile uint32_t perfBoostBurstCount;
+    uint32_t perfBoostBurstThreshold;
     volatile uint32_t perfBoostInFlight;
     volatile uint32_t perfBoostEnterState;
     volatile bool perfBoostCallPending;

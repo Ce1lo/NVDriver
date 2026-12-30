@@ -314,6 +314,8 @@ static constexpr uint32_t kPerfBoostIdleMs = kPerfBoostDurationSec * 1000U;
 static constexpr uint64_t kPerfBoostIdleNs = static_cast<uint64_t>(kPerfBoostDurationSec) * 1000000000ULL;
 static constexpr uint64_t kPerfBoostIdleClearNs = kPerfBoostIdleNs - 200000000ULL;
 static constexpr uint64_t kPerfBoostRefreshNs = 1500000000ULL;
+static constexpr uint64_t kPerfBoostBurstWindowNs = 250000000ULL;
+static constexpr uint32_t kDefaultPerfBoostBurstThreshold = 8U;
 static constexpr uint32_t kPerfBoostStopped = 0x80000000U;
 
 static void freeThreadCallSafe(thread_call_t call) {
@@ -1963,6 +1965,18 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     const bool enableBoost = !(PE_parse_boot_argn("nvrmboost", &boostArg, sizeof(boostArg)) && boostArg == 0);
     adapter->perfBoostAppsOnly =
         PE_parse_boot_argn("nvrmboost", boostMode, sizeof(boostMode)) && (strcmp(boostMode, "apps") == 0);
+    uint32_t burstThresh = kDefaultPerfBoostBurstThreshold;
+    uint32_t threshArg = 0;
+    if (PE_parse_boot_argn("nvrmboost_thresh", &threshArg, sizeof(threshArg))) {
+        if (threshArg < 1U)
+            threshArg = 1U;
+        else if (threshArg > 128U)
+            threshArg = 128U;
+        burstThresh = threshArg;
+    }
+    adapter->perfBoostBurstThreshold = burstThresh;
+    __atomic_store_n(&adapter->perfBoostBurstWindowNs, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->perfBoostBurstCount, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&adapter->perfBoostEnabled, enableBoost, __ATOMIC_RELEASE);
     __atomic_store_n(&adapter->perfBoostUnsupported, false, __ATOMIC_RELEASE);
     __atomic_store_n(&adapter->ratedTdpFloorActive, false, __ATOMIC_RELEASE);
@@ -4114,14 +4128,29 @@ void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint
             clock_get_uptime(&abstime);
             absolutetime_to_nanoseconds(abstime, &nowNs);
             const bool floorWake = __atomic_load_n(&adapter->ratedTdpWakeImmediate, __ATOMIC_RELAXED);
+            bool burstOk = floorWake || adapter->perfBoostBurstThreshold <= 1U;
+            if (!burstOk) {
+                uint64_t winNs = __atomic_load_n(&adapter->perfBoostBurstWindowNs, __ATOMIC_RELAXED);
+                if (nowNs < winNs || (nowNs - winNs) >= kPerfBoostBurstWindowNs) {
+                    __atomic_store_n(&adapter->perfBoostBurstWindowNs, nowNs, __ATOMIC_RELAXED);
+                    __atomic_store_n(&adapter->perfBoostBurstCount, 1U, __ATOMIC_RELAXED);
+                } else {
+                    const uint32_t count =
+                        __atomic_add_fetch(&adapter->perfBoostBurstCount, 1U, __ATOMIC_RELAXED);
+                    if (count >= adapter->perfBoostBurstThreshold) {
+                        burstOk = true;
+                    }
+                }
+            }
             uint64_t prevNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_RELAXED);
             const bool elapsed = (nowNs >= prevNs) && ((nowNs - prevNs) >= kPerfBoostRefreshNs);
-            if ((floorWake || elapsed) && rmTryAcquirePerfBoostEnter(adapter)) {
+            if (burstOk && (floorWake || elapsed) && rmTryAcquirePerfBoostEnter(adapter)) {
                 const uint64_t nextNs = (nowNs >= prevNs) ? nowNs : prevNs;
                 if (adapter->perfBoostCall != nullptr &&
                     __atomic_compare_exchange_n(
                         &adapter->lastPerfBoostNs, &prevNs, nextNs, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) &&
                     !__atomic_exchange_n(&adapter->perfBoostCallPending, true, __ATOMIC_ACQ_REL)) {
+                    __atomic_store_n(&adapter->perfBoostBurstCount, 0U, __ATOMIC_RELAXED);
                     thread_call_enter(adapter->perfBoostCall);
                 }
                 rmReleasePerfBoostEnter(adapter);
