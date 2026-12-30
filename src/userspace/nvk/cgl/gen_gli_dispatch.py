@@ -1,97 +1,44 @@
 #!/usr/bin/env python3
-"""
-Generates pure-C, type-safe GLIFunctionDispatch -> Mesa glapi wrapper thunks
-directly from the active macOS SDK's <OpenGL/gliDispatch.h> and Mesa's
-generated shared_glapi_mapi_tmp.h (case-insensitive exact matching).
-"""
+"""Generate CGL dispatch from the SDK and Mesa glapi entrypoints."""
 
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 
-def parse_mesa_gl_names(mapi_tmp_h: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """Extract all gl* entrypoint names from Mesa's shared_glapi_mapi_tmp.h."""
-    txt = mapi_tmp_h.read_text(encoding="utf-8")
-    # Pool entries look like: "glClearColor\0" or "ClearColor\0" inside public_string_pool
-    # Also MAPI_TMP_PUBLIC_STUBS has `"ClearColor\0"` (without "gl" prefix).
-    exact_map: dict[str, str] = {}
-    compact_map: dict[str, str] = {}
-
-    m = re.search(r"static const char public_string_pool\[\]\s*=\s*(.*?);", txt, re.S)
-    if not m:
+def parse_mesa_gl_names(mapi_tmp_h: Path) -> dict[str, str | None]:
+    text = mapi_tmp_h.read_text(encoding="utf-8")
+    pool = re.search(r"static const char public_string_pool\[\]\s*=\s*(.*?);", text, re.S)
+    if not pool:
         raise RuntimeError(f"Could not find public_string_pool in {mapi_tmp_h}")
 
-    for s in re.findall(r'"([^"\\]+)\\0"', m.group(1)):
-        full = s if s.startswith("gl") else ("gl" + s)
-        bare = full[2:]
-        exact_map[bare.lower()] = full
-        compact_map[bare.replace("_", "").lower()] = full
-    return exact_map, compact_map
+    names = {}
+    for name in re.findall(r'"([^"\\]+)\\0"', pool.group(1)):
+        symbol = name if name.startswith("gl") else "gl" + name
+        key = symbol[2:].replace("_", "").lower()
+        if names.setdefault(key, symbol) != symbol:
+            names[key] = None
+    return names
 
 
-MANUAL_ALIASES = {
+# GLI suffixes can change the signature even when the base names match.
+ALIASES = {
     "get_integer64v_sync": "glGetInteger64v",
-    "get_integer64i_v": "glGetInteger64i_v",
-    "get_integeri_v": "glGetIntegeri_v",
-    "get_booleani_v": "glGetBooleani_v",
-    "get_floati_v": "glGetFloati_v",
-    "get_doublei_v": "glGetDoublei_v",
     "flush_render_APPLE": "glFlush",
     "finish_render_APPLE": "glFinish",
-    "blend_func_i": "glBlendFunci",
-    "blend_func_separate_i": "glBlendFuncSeparatei",
-    "blend_equation_i": "glBlendEquationi",
-    "blend_equation_separate_i": "glBlendEquationSeparatei",
+    "flush_mapped_buffer_range_APPLE": "glFlushMappedBufferRange",
     "multi_draw_elements_indirect_APPLE": "glMultiDrawElementsIndirect",
     "bind_vertex_array_EXT": "glBindVertexArray",
     "delete_vertex_arrays_EXT": "glDeleteVertexArrays",
     "gen_vertex_arrays_EXT": "glGenVertexArrays",
     "is_vertex_array_EXT": "glIsVertexArray",
-    "texture_barrier_NV": "glTextureBarrierNV",
-    "clear_depth": "glClearDepth",
-    "depth_range": "glDepthRange",
+    "bind_vertex_array_ARB": "glBindVertexArray",
+    "delete_vertex_arrays_ARB": "glDeleteVertexArrays",
+    "gen_vertex_arrays_ARB": "glGenVertexArrays",
+    "is_vertex_array_ARB": "glIsVertexArray",
 }
-
-VENDOR_SUFFIXES = ("_ARB", "_EXT", "_APPLE", "_NV", "_ATI", "_OES", "_SGI", "_SGIS", "_SGIX", "_IBM", "_SUN", "_MESA", "_KHR")
-
-
-def resolve_gl_name(field: str, exact_map: dict[str, str], compact_map: dict[str, str]) -> str | None:
-    if field in MANUAL_ALIASES:
-        cand = MANUAL_ALIASES[field]
-        bare = cand[2:]
-        if bare.lower() in exact_map:
-            return exact_map[bare.lower()]
-        if bare.replace("_", "").lower() in compact_map:
-            return compact_map[bare.replace("_", "").lower()]
-
-    # 1. Exact lowercase match (preserves underscores like i_v)
-    low = field.lower()
-    if low in exact_map:
-        return exact_map[low]
-
-    # 2. Compact lowercase match (strips all underscores)
-    comp = field.replace("_", "").lower()
-    if comp in compact_map:
-        return compact_map[comp]
-
-    # 3. Strip vendor suffix and retry (e.g., bind_framebuffer_EXT -> glBindFramebuffer)
-    for suf in VENDOR_SUFFIXES:
-        if field.endswith(suf):
-            stem = field[: -len(suf)]
-            if stem.lower() in exact_map:
-                return exact_map[stem.lower()]
-            scomp = stem.replace("_", "").lower()
-            if scomp in compact_map:
-                return compact_map[scomp]
-            # Also try swapping vendor suffix (e.g. _ARB <-> _EXT <-> core)
-            for alt in ("arb", "ext", "nv", "ati", "oes"):
-                if (scomp + alt) in compact_map:
-                    return compact_map[scomp + alt]
-    return None
 
 
 def split_params(param_str: str) -> list[tuple[str, str]]:
@@ -120,8 +67,11 @@ def split_params(param_str: str) -> list[tuple[str, str]]:
     return out
 
 
-def generate(gli_dispatch_h: Path, mapi_tmp_h: Path, out_c: Path) -> None:
-    exact_map, compact_map = parse_mesa_gl_names(mapi_tmp_h)
+def generate(gli_dispatch_h: Path, mapi_tmp_h: Path) -> str:
+    symbols = parse_mesa_gl_names(mapi_tmp_h)
+    missing = set(ALIASES.values()).difference(symbols.values())
+    if missing:
+        raise ValueError(f"Missing Mesa aliases: {sorted(missing)}")
     txt = gli_dispatch_h.read_text(encoding="utf-8")
 
     # Strip C comments
@@ -143,22 +93,19 @@ def generate(gli_dispatch_h: Path, mapi_tmp_h: Path, out_c: Path) -> None:
         params_str = " ".join(m.group(3).split())
         fields.append((ret, name, params_str))
 
-    resolved = 0
-    unresolved = []
-
     lines: list[str] = [
         "// Auto-generated by gen_gli_dispatch.py from macOS SDK <OpenGL/gliDispatch.h>.",
-        "// Pure-C type-safe thunks dropping leading GLIContext and forwarding to Mesa glapi.",
         "#define GL_SILENCE_DEPRECATION 1",
         "#include <OpenGL/CGLContext.h>",
         "#include <OpenGL/gltypes.h>",
         "#include <OpenGL/glext.h>",
+        "#include <pthread.h>",
         "#include <stddef.h>",
         "#include <stdint.h>",
         "#include \"nvk_zink_api.h\"",
         "",
         "extern __thread GLIContext g_nvk_cgl_tls_rend;",
-        "extern void nvk_cgl_ensure_current_from_rend(GLIContext rend);",
+        "extern const GLIFunctionDispatch *nvk_cgl_native_dispatch(GLIContext rend);",
         "extern void nvk_cgl_swap_from_rend(GLIContext rend);",
         "",
     ]
@@ -170,10 +117,9 @@ def generate(gli_dispatch_h: Path, mapi_tmp_h: Path, out_c: Path) -> None:
         if name == "swap_APPLE":
             lines.append("static void thunk_swap_APPLE(GLIContext ctx) { nvk_cgl_swap_from_rend(ctx); }")
             disp_assigns.append("   disp->swap_APPLE = thunk_swap_APPLE;")
-            resolved += 1
             continue
 
-        gl_sym = resolve_gl_name(name, exact_map, compact_map)
+        gl_sym = ALIASES.get(name) or symbols.get(name.replace("_", "").lower())
         params = split_params(params_str)
         c_params_with_ctx = ", ".join(["GLIContext ctx"] + [d for d, _ in params])
         c_params_no_ctx = ", ".join([d for d, _ in params]) if params else "void"
@@ -183,60 +129,43 @@ def generate(gli_dispatch_h: Path, mapi_tmp_h: Path, out_c: Path) -> None:
         is_ptr = ret.endswith("*") or ret in ("GLsync", "GLhandleARB")
         zero_ret = "NULL" if is_ptr else "0"
 
+        lines.append(f"static {ret} stub_{name}({c_params_with_ctx}) {{")
+        if not is_void:
+            lines.append(f"   return ({ret}){zero_ret};")
+        lines.append("}")
         if gl_sym is not None:
-            resolved += 1
             lines.append(f"typedef {ret} (*pfn_t_{name})({c_params_no_ctx});")
             lines.append(f"static pfn_t_{name} g_pfn_{name} = NULL;")
-            lines.append(f"static {ret} stub_{name}({c_params_with_ctx}) {{")
-            lines.append("   (void)ctx;")
-            for _, a in params:
-                lines.append(f"   (void){a};")
-            if not is_void:
-                lines.append(f"   return ({ret}){zero_ret};")
-            lines.append("}")
             lines.append(f"static {ret} thunk_{name}({c_params_with_ctx}) {{")
-            lines.append("   if (__builtin_expect(ctx != g_nvk_cgl_tls_rend, 0))")
-            lines.append("      nvk_cgl_ensure_current_from_rend(ctx);")
-            if is_void:
-                lines.append(f"   g_pfn_{name}({c_args});")
-            else:
-                lines.append(f"   return g_pfn_{name}({c_args});")
+            prefix = "" if is_void else "return "
+            args = f"ctx, {c_args}" if c_args else "ctx"
+            lines.append("   if (ctx != g_nvk_cgl_tls_rend) {")
+            lines.append("      const GLIFunctionDispatch *native = nvk_cgl_native_dispatch(ctx);")
+            lines.append(f"      if (native && native->{name})")
+            lines.append(f"         {prefix}native->{name}({args});")
+            lines.append("      return;" if is_void else f"      return ({ret}){zero_ret};")
+            lines.append("   }")
+            lines.append(f"   {prefix}g_pfn_{name}({c_args});")
             lines.append("}")
             pfn_inits.append(f'   g_pfn_{name} = (pfn_t_{name})nvk_zink_get_proc_address("{gl_sym}");')
             disp_assigns.append(f"   disp->{name} = g_pfn_{name} ? thunk_{name} : stub_{name};")
         else:
-            unresolved.append(name)
-            lines.append(f"static {ret} stub_{name}({c_params_with_ctx}) {{")
-            lines.append("   (void)ctx;")
-            for _, a in params:
-                lines.append(f"   (void){a};")
-            if not is_void:
-                lines.append(f"   return ({ret}){zero_ret};")
-            lines.append("}")
             disp_assigns.append(f"   disp->{name} = stub_{name};")
 
     lines.append("")
-    lines.append("void nvk_cgl_init_gli_procs(void) {")
-    lines.append("   static int s_done = 0;")
-    lines.append("   if (s_done) return;")
-    lines.append("   s_done = 1;")
+    lines.append("static void nvk_cgl_init_gli_procs(void) {")
     lines.extend(pfn_inits)
     lines.append("}")
     lines.append("")
     lines.append("void nvk_cgl_fill_gli_dispatch(GLIFunctionDispatch *disp) {")
-    lines.append("   nvk_cgl_init_gli_procs();")
+    lines.append("   static pthread_once_t once = PTHREAD_ONCE_INIT;")
+    lines.append("   pthread_once(&once, nvk_cgl_init_gli_procs);")
     lines.extend(disp_assigns)
     lines.append("}")
     lines.append("")
 
-    out_c.parent.mkdir(parents=True, exist_ok=True)
-    out_c.write_text("\n".join(lines), encoding="utf-8")
-    print(f"[cgl-gen] parsed {len(fields)} GLIFunctionDispatch entries: {resolved} wired to Mesa glapi, {len(unresolved)} Apple-legacy stubs", flush=True)
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":
-    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
-    gli_h = Path(sdk) / "System/Library/Frameworks/OpenGL.framework/Headers/gliDispatch.h"
-    mapi_h = Path(sys.argv[1])
-    out_c = Path(sys.argv[2])
-    generate(gli_h, mapi_h, out_c)
+    sys.stdout.write(generate(Path(sys.argv[1]), Path(sys.argv[2])))
