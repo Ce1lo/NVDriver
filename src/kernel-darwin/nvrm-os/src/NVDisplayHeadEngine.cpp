@@ -1118,6 +1118,26 @@ IOReturn NVDisplayHeadController::reconcile(
     }
 
     const bool keepPrimary = colorOnly || transition == Transition::RetimeKeepPrimary;
+    size_t clearBytes = 0;
+    if (!keepPrimary && reuseStorage && !depthSwitchClearSize(old, depth, clearBytes)) {
+        return kIOReturnBadArgument;
+    }
+    if (clearBytes) {
+        // Zero-clear old scanout BEFORE reprogramming the head to depth=1 (A2B10G10R10 + RB swap),
+        // so opaque 8-bit black (0xFF000000) is never scanned out as solid red for a frame.
+        void *clearCpu = old.scanout.aperture.cpu;
+        head.clearing = true;
+        flipGuard.unlock();
+        IOLockUnlock(_fbLock);
+        memset(clearCpu, 0, clearBytes);
+        __asm__ volatile("sfence" ::: "memory");
+        IOLockLock(_fbLock);
+        flipGuard.lock();
+        head.clearing = false;
+        if (!__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE))
+            return kIOReturnNotReady;
+    }
     if (_gammaDirty && transition == Transition::FullModeset) {
         head.preparingScanout = true;
         const bool ready = NVRMOpenRegistry::nvkmsPrepareLutsLocked(_adapter, dev, _headIndex, true, false, _fbLock);
@@ -1143,11 +1163,7 @@ IOReturn NVDisplayHeadController::reconcile(
     hc.modeSetConfig.colorBpc = color.bpc;
     hc.flags.colorFormatChanged = formatChanged;
     hc.flags.colorBpcChanged = bpcChanged;
-    size_t clearBytes = 0;
     if (!keepPrimary) {
-        if (reuseStorage && !depthSwitchClearSize(old, depth, clearBytes)) {
-            return kIOReturnBadArgument;
-        }
         configureScanoutPrimary(hc, entry, depth, (reuseStorage ? old.scanout : td.scanout).view(depth));
     }
     const auto rc = applyHeadUpdate(dev, entry, transition, color.limited, reuseStorage && !old.modeActive);
@@ -1178,17 +1194,6 @@ IOReturn NVDisplayHeadController::reconcile(
 #endif
     td.syncRouting = hc.flags.modeChanged;
     td.restorePanel = hc.flags.modeChanged;
-    if (clearBytes) {
-        // Finish consuming shared scratch before opening the gates. Reject flips until the accepted depth is black.
-        head.clearing = true;
-        flipGuard.unlock();
-        IOLockUnlock(_fbLock);
-        memset(old.scanout.aperture.cpu, 0, clearBytes);
-        __asm__ volatile("sfence" ::: "memory");
-        IOLockLock(_fbLock);
-        flipGuard.lock();
-        head.clearing = false;
-    }
     flipGuard.unlock();
     if (handoff) {
         IOLockUnlock(_fbLock);
