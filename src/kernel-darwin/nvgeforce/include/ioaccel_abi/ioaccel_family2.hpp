@@ -694,6 +694,8 @@ public:
     virtual void _RESERVEDIOAccelShared4();
     virtual void _RESERVEDIOAccelShared5();
 
+    bool lookupResource(unsigned int, void **);
+
 protected:
     uint8_t _ioaccel_opaque_IOAccelShared2[296];
 };

@@ -113,6 +113,8 @@
 				include/NVGeForce/NVCommandQueue.hpp,
 				include/NVGeForce/NVDisplayAndMemory.hpp,
 				include/NVGeForce/NVEventMachine.hpp,
+				include/NVGeForce/NVKernelDarwinABI.h,
+				include/NVGeForce/NVSharedUserClient.hpp,
 				Info.plist,
 			);
 			target = CCF435E130C6459900B7FB76 /* NVGeForce */;
