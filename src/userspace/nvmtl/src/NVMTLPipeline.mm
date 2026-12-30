@@ -704,16 +704,23 @@ static bool prepareAirInput(NVMTLAirInput &input,
             if (!mtlb || mtlb.length < 4u) {
                 continue;
             }
+            constexpr uint32_t kInitialEntryCap = 256u;
+            std::vector<NVAirMetallibEntry> slices(kInitialEntryCap);
             uint32_t total = 0u;
-            if (nvair_metallib_list(mtlb.bytes, mtlb.length, nullptr, 0u, &total) != NVAIR_OK || total == 0u) {
+            if (nvair_metallib_list(mtlb.bytes, mtlb.length, slices.data(), kInitialEntryCap, &total) != NVAIR_OK ||
+                total == 0u) {
                 continue;
             }
-            std::vector<NVAirMetallibEntry> slices(total);
-            uint32_t readCount = 0u;
-            if (nvair_metallib_list(mtlb.bytes, mtlb.length, slices.data(), total, &readCount) != NVAIR_OK) {
-                continue;
+            if (total > kInitialEntryCap) {
+                slices.resize(total);
+                uint32_t readCount = 0u;
+                if (nvair_metallib_list(mtlb.bytes, mtlb.length, slices.data(), total, &readCount) != NVAIR_OK) {
+                    continue;
+                }
+                slices.resize(readCount);
+            } else {
+                slices.resize(total);
             }
-            slices.resize(readCount);
             [linkedPayloads addObject:mtlb];
             for (const NVAirMetallibEntry &sl : slices) {
                 if (sl.name[0] == '\0') {
@@ -3099,7 +3106,9 @@ struct NVMTLComputeVariant {
     }
 
     MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
-    desc.label = label;
+    if (label) {
+        desc.label = label;
+    }
     self = [super initWithDevice:device pipelineStateDescriptor:desc];
     if (!self) {
         nvair_result_destroy(result);
