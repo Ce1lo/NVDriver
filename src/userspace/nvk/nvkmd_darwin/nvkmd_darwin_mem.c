@@ -6,10 +6,15 @@
 //
 
 #include "nvkmd_darwin.h"
+#include "wsi/nvk_darwin_wsi.h"
 
 #include "nvidia/hwref/turing/tu102/dev_mmu.h"
 #include "util/u_math.h"
 
+#include "nvk_device.h"
+#include "nvk_physical_device.h"
+#include "nvk_device_memory.h"
+#include "util/u_atomic.h"
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
@@ -326,3 +331,39 @@ const struct nvkmd_mem_ops nvkmd_darwin_mem_ops = {
     .export_dma_buf = nvkmd_darwin_mem_export_dma_buf,
     .log_handle = nvkmd_darwin_mem_log_handle,
 };
+
+// Match NVK's allocation accounting so vkFreeMemory owns the imported mapping.
+VkResult nvk_darwin_import_userptr(VkDevice device, const VkMemoryAllocateInfo *info, void *ptr, VkDeviceMemory *out) {
+    VK_FROM_HANDLE(nvk_device, dev, device);
+    struct nvk_physical_device *pdev = nvk_device_physical_mut(dev);
+    const uint32_t align_B = pdev->nvkmd->bind_align_B;
+    if (!ptr ||
+        ((uintptr_t)ptr % align_B) ||
+        !info->allocationSize ||
+        info->allocationSize % align_B ||
+        info->memoryTypeIndex >= pdev->mem_type_count)
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    struct nvk_device_memory *mem = vk_device_memory_create(&dev->vk, info, NULL, sizeof(*mem));
+    if (!mem)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkResult result = alloc_mem(dev->nvkmd,
+                                &dev->vk.base,
+                                info->allocationSize,
+                                align_B,
+                                0,
+                                NVKMD_MEM_GART | NVKMD_MEM_SHARED | NVKMD_MEM_CAN_MAP,
+                                ptr,
+                                &mem->mem);
+    if (result != VK_SUCCESS) {
+        vk_device_memory_destroy(&dev->vk, NULL, &mem->vk);
+        return result;
+    }
+    // nvkmd_mem_unref removes every allocation from this list, including native imports.
+    simple_mtx_lock(&dev->nvkmd->mems_mutex);
+    list_addtail(&mem->mem->link, &dev->nvkmd->mems);
+    simple_mtx_unlock(&dev->nvkmd->mems_mutex);
+    uint32_t heap = pdev->mem_types[info->memoryTypeIndex].heapIndex;
+    p_atomic_add(&pdev->mem_heaps[heap].used, mem->mem->size_B);
+    *out = nvk_device_memory_to_handle(mem);
+    return VK_SUCCESS;
+}
