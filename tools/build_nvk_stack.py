@@ -862,6 +862,7 @@ def package_bundle(args) -> None:
     contents = args.bundle / "Contents"
     resources = contents / "Resources"
     resources.mkdir(exist_ok=True)
+    shutil.copy(NVK_DIR / "bin/nvk", resources)
     header = (args.mesa / "include/vulkan/vulkan_core.h").read_text()
     patch = re.search(r"^#define VK_HEADER_VERSION (\d+)$", header, re.M).group(1)
     manifest = {"file_format_version": "1.0.0", "ICD": {
