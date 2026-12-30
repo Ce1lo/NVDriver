@@ -20,6 +20,7 @@
 
 extern "C" {
 #include <os/nv_memory_type.h>
+NvBool NV_API_CALL os_is_administrator(void);
 #include <nvos.h>
 #include <nv-kernel-rmapi-ops.h>
 #include <nvmisc.h>
