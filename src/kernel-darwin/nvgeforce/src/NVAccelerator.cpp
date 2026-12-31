@@ -178,13 +178,10 @@ void NVAccelerator::initPagingStageRing() {
         static_cast<NVPagingLinearCopyRange *>(IOMallocZero(sizeof(NVPagingLinearCopyRange) * kPagingMaxStagedOps));
     auto *stageBlits =
         static_cast<NVPagingTexBlitDesc *>(IOMallocZero(sizeof(NVPagingTexBlitDesc) * kPagingMaxStagedOps));
-    auto *stageBounce = static_cast<uint8_t *>(IOMallocZero(kPagingStageMaxOpBytes));
     IOLock *uploadLock = IOLockAlloc();
-    if (stageRanges == nullptr || stageBlits == nullptr || stageBounce == nullptr || uploadLock == nullptr) {
+    if (stageRanges == nullptr || stageBlits == nullptr || uploadLock == nullptr) {
         if (uploadLock != nullptr)
             IOLockFree(uploadLock);
-        if (stageBounce != nullptr)
-            IOFree(stageBounce, kPagingStageMaxOpBytes);
         if (stageRanges != nullptr)
             IOFree(stageRanges, sizeof(NVPagingLinearCopyRange) * kPagingMaxStagedOps);
         if (stageBlits != nullptr)
@@ -197,7 +194,6 @@ void NVAccelerator::initPagingStageRing() {
     _pagingUploadLock = uploadLock;
     _pagingStageRm = stageRm;
     _pagingStageCpu = static_cast<uint8_t *>(mem->getBytesNoCopy());
-    _pagingStageBounce = stageBounce;
     _pagingStageGpuVa = gpuVa;
     _pagingStagePutTotal = 0;
     _pagingStageRetiredTotal = 0;
@@ -209,10 +205,6 @@ void NVAccelerator::destroyPagingStageRing() {
     if (_pagingUploadLock != nullptr) {
         IOLockFree(_pagingUploadLock);
         _pagingUploadLock = nullptr;
-    }
-    if (_pagingStageBounce != nullptr) {
-        IOFree(_pagingStageBounce, kPagingStageMaxOpBytes);
-        _pagingStageBounce = nullptr;
     }
     if (_pagingStageRanges != nullptr) {
         IOFree(_pagingStageRanges, sizeof(NVPagingLinearCopyRange) * kPagingMaxStagedOps);
@@ -585,17 +577,6 @@ uint32_t NVAccelerator::getStampOffset(int stampIndex) const {
     return offset;
 }
 
-uint64_t NVAccelerator::getStampGpuVa(int stampIndex) const {
-    if (_stampGpuVa == 0) {
-        return 0;
-    }
-    const uint32_t offset = getStampOffset(stampIndex);
-    if (offset == UINT32_MAX) {
-        return 0;
-    }
-    return _stampGpuVa + static_cast<uint64_t>(offset);
-}
-
 int NVAccelerator::allocStampIndex(bool allowReserve) {
     if (!_stampAllocLock) {
         return 0;
@@ -857,6 +838,8 @@ void NVAccelerator::writeTelemetryStats(OSDictionary *dict) {
             setDictNumber64(dict, "Pending paging retirements", outstanding);
         }
     }
+    setDictNumber64(dict, "Paging staged bytes", __atomic_load_n(&_pagingStagedBytes, __ATOMIC_RELAXED));
+    setDictNumber64(dict, "Paging range import pages", __atomic_load_n(&_pagingRangeImportPages, __ATOMIC_RELAXED));
     setDictNumber64(dict, "Paging mapping cache hits", __atomic_load_n(&_sysPagingCacheHits, __ATOMIC_RELAXED));
     setDictNumber64(dict,
                     "Paging mappings retained on promotion",
@@ -1012,13 +995,9 @@ bool NVAccelerator::drainImports() {
 
 void NVAccelerator::releasePagingSlot(NVPagingSlot &slot) {
     if (_rmAdapter != nullptr && slot.rmMem != nullptr && !slot.cachedSysPin) {
-        if (slot.gpuVa != 0 && !slot.cachedPagingVa) {
-            if (slot.accelMem)
-                unmapImport(slot.accelMem, slot.rmMem, nullptr, slot.gpuVa);
-            else
-                nvrm_kpi_unmap_gpu_va(_rmAdapter, nullptr, slot.rmMem, slot.gpuVa);
-        }
         if (slot.accelMem != nullptr) {
+            if (slot.gpuVa != 0)
+                unmapImport(slot.accelMem, slot.rmMem, nullptr, slot.gpuVa);
             nvrm_kpi_free_memory(_rmAdapter, slot.rmMem);
         } else {
             nvrm_kpi_release_memory(_rmAdapter, slot.rmMem);
@@ -1061,7 +1040,6 @@ void NVAccelerator::releasePagingRetireEntries(NVPagingRetireOp *ops, uint32_t c
     for (uint32_t i = 0; i < count; ++i) {
         releasePagingSlot(ops[i].slots[0]);
         releasePagingSlot(ops[i].slots[1]);
-        ops[i].active = false;
     }
 }
 
@@ -1073,21 +1051,19 @@ uint32_t NVAccelerator::collectRetiredPagingOpsLocked(NVPagingRetireOp *outOps, 
     uint32_t collected = 0;
     while (_pagingRetireHead != _pagingRetireTail && collected < maxOps) {
         NVPagingRetireOp &op = _pagingRetireRing[_pagingRetireHead & (kPagingRetireRingSize - 1U)];
-        if (op.active && static_cast<int32_t>(curStamp - op.stampValue) < 0) {
+        if (static_cast<int32_t>(curStamp - op.stampValue) < 0) {
             break;
         }
-        if (op.active) {
-            if (op.stageEndTotal > _pagingStageRetiredTotal) {
-                _pagingStageRetiredTotal = op.stageEndTotal;
-            }
-            if (op.scrub) {
-                const bool completed = _pagingChannel->stampCompletedByHardware(op.stampValue);
-                NVScopedLock guard(_vramSlabLock);
-                op.scrub->finishScrub(completed);
-            }
-            outOps[collected++] = op;
-            memset(&op, 0, sizeof(op));
+        if (op.stageEndTotal > _pagingStageRetiredTotal) {
+            _pagingStageRetiredTotal = op.stageEndTotal;
         }
+        if (op.scrub) {
+            const bool completed = _pagingChannel->stampCompletedByHardware(op.stampValue);
+            NVScopedLock guard(_vramSlabLock);
+            op.scrub->finishScrub(completed);
+        }
+        outOps[collected++] = op;
+        memset(&op, 0, sizeof(op));
         ++_pagingRetireHead;
     }
     return collected;
@@ -1114,13 +1090,15 @@ bool NVAccelerator::waitForPendingPagingMemLocked(IOAccelMemory *mem) {
     uint32_t targetStamp = 0;
     for (uint64_t idx = _pagingRetireHead; idx != _pagingRetireTail; ++idx) {
         const NVPagingRetireOp &op = _pagingRetireRing[idx & (kPagingRetireRingSize - 1U)];
-        if (op.active && (op.slots[0].accelMem == mem || op.slots[1].accelMem == mem)) {
+        if (op.slots[0].accelMem == mem || op.slots[1].accelMem == mem) {
             if (!found || static_cast<int32_t>(op.stampValue - targetStamp) > 0) {
                 targetStamp = op.stampValue;
                 found = true;
             }
         }
     }
+    // Capture the source stamp before retirement can discard a forced completion.
+    flushCompletedPagingOpsLocked();
     if (!found) {
         return true;
     }
@@ -1246,12 +1224,17 @@ void NVAccelerator::releaseSysPagingPin(NVSysMemory *sysMem) {
     if (sysMem == nullptr || _sysPagingCacheLock == nullptr) {
         return;
     }
-    IOLockLock(_sysPagingCacheLock);
-    if (sysMem->_pagingActivePins)
-        --sysMem->_pagingActivePins;
-    const bool retire = !sysMem->_pagingActivePins && !sysMem->_pagingCached;
-    IOLockUnlock(_sysPagingCacheLock);
-    if (retire)
+    NVScopedLock guard(_sysPagingCacheLock);
+    if (!sysMem->_pagingActivePins)
+        return;
+    --sysMem->_pagingActivePins;
+    const bool cached = sysMem->_pagingCached;
+    if (sysMem->_pagingActivePins || (cached && !sysPagingOverBudgetLocked()))
+        return;
+    guard.unlock();
+    if (cached)
+        evictSysPagingOverBudget();
+    else
         evictSysPagingCacheEntry(sysMem, false);
 }
 
@@ -1269,8 +1252,7 @@ void NVAccelerator::finishSysPagingPromotion(NVSysMemory *sysMem, IOAccelSysMemo
                           sysMem->_pagingGpuVa &&
                           length != 0 &&
                           sysMem->_pagingMappedBytes >= length &&
-                          _sysPagingCacheBytes <= kSysPagingMaxTotalBytes &&
-                          _sysPagingCacheCount <= kSysPagingMaxEntries;
+                          !sysPagingOverBudgetLocked();
 #ifdef DEBUG
         if (keep) {
             __atomic_add_fetch(&_sysPagingPromotionsRetained, 1ULL, __ATOMIC_RELAXED);
@@ -1354,14 +1336,8 @@ void NVAccelerator::evictSysPagingOverBudget() {
     for (;;) {
         uint32_t count = 0;
         IOLockLock(_sysPagingCacheLock);
-        if (_sysPagingCacheCount <= kSysPagingMaxEntries && _sysPagingCacheBytes <= kSysPagingMaxTotalBytes) {
-            IOLockUnlock(_sysPagingCacheLock);
-            break;
-        }
         NVSysMemory *cur = _sysPagingCacheTail;
-        while (cur != nullptr &&
-               count < kSysPagingEvictBatch &&
-               (_sysPagingCacheCount > kSysPagingMaxEntries || _sysPagingCacheBytes > kSysPagingMaxTotalBytes)) {
+        while (cur != nullptr && count < kSysPagingEvictBatch && sysPagingOverBudgetLocked()) {
             NVSysMemory *prev = cur->_pagingCachePrev;
             if (cur->_pagingActivePins == 0 && !cur->_pagingTeardownOwner) {
                 cur->retain();
@@ -1409,7 +1385,8 @@ void NVAccelerator::flushSysPagingCache(bool disableFuture) {
     }
 }
 
-bool NVAccelerator::getOrCacheSysPagingSlot(NVSysMemory *sysMem, uint64_t fullBytes, NVPagingSlot *outSlot) {
+bool NVAccelerator::getOrCacheSysPagingSlot(
+    NVSysMemory *sysMem, uint64_t fullBytes, uint64_t mapBytes, bool readback, NVPagingSlot *outSlot) {
     if (sysMem == nullptr ||
         outSlot == nullptr ||
         _rmAdapter == nullptr ||
@@ -1444,11 +1421,12 @@ bool NVAccelerator::getOrCacheSysPagingSlot(NVSysMemory *sysMem, uint64_t fullBy
         outSlot->gpuVa = va;
         outSlot->baseByteOff = 0;
         outSlot->accelMem = sysMem;
-        outSlot->cachedPagingVa = true;
         outSlot->cachedSysPin = true;
         return true;
     }
-    if (sysMem->_pagingTeardownOwner) {
+    // Only repeated readbacks need a full mapping for small windows. Uploads can use the staging ring.
+    const bool smallWindow = mapBytes <= kPagingStageMaxOpBytes && fullBytes > kPagingStageMaxOpBytes;
+    if (sysMem->_pagingTeardownOwner || (smallWindow && (!readback || sysMem->bumpPagingTouchCount() < 2U))) {
         IOLockUnlock(_sysPagingCacheLock);
         return false;
     }
@@ -1505,7 +1483,6 @@ bool NVAccelerator::getOrCacheSysPagingSlot(NVSysMemory *sysMem, uint64_t fullBy
             outSlot->gpuVa = sysMem->_pagingGpuVa;
             outSlot->baseByteOff = 0;
             outSlot->accelMem = sysMem;
-            outSlot->cachedPagingVa = true;
             outSlot->cachedSysPin = true;
             sysMem->retain();
             duplicateCached = true;
@@ -1521,10 +1498,8 @@ bool NVAccelerator::getOrCacheSysPagingSlot(NVSysMemory *sysMem, uint64_t fullBy
             outSlot->gpuVa = gpuVa;
             outSlot->baseByteOff = 0;
             outSlot->accelMem = sysMem;
-            outSlot->cachedPagingVa = true;
             outSlot->cachedSysPin = true;
-            outSlot->trimCache =
-                _sysPagingCacheCount > kSysPagingMaxEntries || _sysPagingCacheBytes > kSysPagingMaxTotalBytes;
+            outSlot->trimCache = sysPagingOverBudgetLocked();
             IOLockUnlock(_sysPagingCacheLock);
             return true;
         }
@@ -1543,14 +1518,13 @@ bool NVAccelerator::getOrCacheSysPagingSlot(NVSysMemory *sysMem, uint64_t fullBy
     outSlot->gpuVa = gpuVa;
     outSlot->baseByteOff = 0;
     outSlot->accelMem = sysMem;
-    outSlot->cachedPagingVa = false;
     outSlot->cachedSysPin = false;
     return true;
 }
 
 bool NVAccelerator::preparePagingSlot(IOAccelMemory *accelMem,
                                       NVRMMemoryHandle *vidRm,
-                                      bool isSysmem,
+                                      bool readback,
                                       uint64_t mapStartOff,
                                       uint64_t mapBytes,
                                       NVPagingSlot *outSlot) {
@@ -1559,20 +1533,13 @@ bool NVAccelerator::preparePagingSlot(IOAccelMemory *accelMem,
     }
     memset(outSlot, 0, sizeof(*outSlot));
 
-    if (!isSysmem && vidRm != nullptr) {
+    if (vidRm != nullptr) {
         uint64_t gpuVa = 0;
-        if (auto *vidMem = OSDynamicCast(NVVidMemory, accelMem)) {
-            if (!vidMem->acquirePagingGpuVa(vidRm, &gpuVa, outSlot->slabSlot) || gpuVa == 0) {
-                return false;
-            }
-            outSlot->pagingTag = vidMem->getPagingTag();
-            outSlot->cachedPagingVa = true;
-        } else {
-            const IOReturn mapRc = nvrm_kpi_map_gpu_va(_rmAdapter, nullptr, vidRm, 0, 0, mapBytes, 0, &gpuVa);
-            if (mapRc != kIOReturnSuccess || gpuVa == 0) {
-                return false;
-            }
+        auto *vidMem = OSDynamicCast(NVVidMemory, accelMem);
+        if (!vidMem || !vidMem->acquirePagingGpuVa(vidRm, &gpuVa, outSlot->slabSlot) || gpuVa == 0) {
+            return false;
         }
+        outSlot->pagingTag = vidMem->getPagingTag();
         nvrm_kpi_retain_memory(vidRm);
         outSlot->rmMem = vidRm;
         outSlot->gpuVa = gpuVa;
@@ -1588,7 +1555,7 @@ bool NVAccelerator::preparePagingSlot(IOAccelMemory *accelMem,
             fullBytes <= kSysPagingMaxEntryBytes &&
             mapStartOff <= fullBytes &&
             mapBytes <= fullBytes - mapStartOff &&
-            getOrCacheSysPagingSlot(nvSys, fullBytes, outSlot)) {
+            getOrCacheSysPagingSlot(nvSys, fullBytes, mapBytes, readback, outSlot)) {
             return true;
         }
     }
@@ -1627,11 +1594,13 @@ bool NVAccelerator::preparePagingSlot(IOAccelMemory *accelMem,
         return false;
     }
 
+#ifdef DEBUG
+    __atomic_add_fetch(&_pagingRangeImportPages, pageCount, __ATOMIC_RELAXED);
+#endif
     outSlot->rmMem = sysRm;
     outSlot->gpuVa = gpuVa;
     outSlot->baseByteOff = baseByteOff;
     outSlot->accelMem = accelMem;
-    outSlot->cachedPagingVa = false;
     outSlot->cachedSysPin = false;
     return true;
 }
@@ -1691,7 +1660,6 @@ bool NVAccelerator::submitPagingZero(NVVidMemory *vidMem,
         }
         NVPagingRetireOp &entry = _pagingRetireRing[_pagingRetireTail & (kPagingRetireRingSize - 1U)];
         memset(&entry, 0, sizeof(entry));
-        entry.active = true;
         entry.stampValue = stampRec.value;
         entry.slots[0] = dstSlot;
         ++_pagingRetireTail;
@@ -1782,19 +1750,16 @@ bool NVAccelerator::submitVramScrub(NVVramSlab &slab,
     vendevtCommandRec stamp {};
     stamp.stampIndex = -1;
     _pagingChannel->writeStampCommand(nullptr, &stamp);
-    if (_pagingChannel->emitPagingZeroRanges(slab.backing.pagingVa, ranges, count, nullptr, &stamp) !=
-        kIOReturnSuccess) {
+    if (_pagingChannel->emitPagingZeroRanges(slab.backing.pagingVa, ranges, count, &stamp) != kIOReturnSuccess) {
         guard.unlock();
         if (stamp.stampIndex >= 0)
             _pagingChannel->abortUnsentStamp(stamp.value);
         return false;
     }
     auto &entry = _pagingRetireRing[_pagingRetireTail++ & (kPagingRetireRingSize - 1)];
-    entry.active = true;
     entry.stampValue = stamp.value;
     entry.scrub = &slab;
     entry.slots[0].rmMem = slab.backing.rm;
-    entry.slots[0].cachedPagingVa = true;
     nvrm_kpi_retain_memory(slab.backing.rm);
     return true;
 }
@@ -2077,10 +2042,6 @@ __attribute__((noinline)) bool NVAccelerator::waitForPagingRetireProgressLocked(
     }
     const uint64_t waitedHead = _pagingRetireHead;
     const NVPagingRetireOp &headOp = _pagingRetireRing[waitedHead & (kPagingRetireRingSize - 1U)];
-    if (!headOp.active) {
-        ++_pagingRetireHead;
-        return true;
-    }
     const uint32_t oldest = headOp.stampValue;
     IOLockUnlock(_pagingLock);
     const auto rc = _pagingChannel->waitForStampValue(oldest);
@@ -2093,40 +2054,13 @@ __attribute__((noinline)) bool NVAccelerator::waitForPagingRetireProgressLocked(
     return _pagingRetireHead != waitedHead;
 }
 
-__attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitStagedLinearUpload(
-    IOAccelMemory *srcMem,
-    IOAccelMemory *dstMem,
-    NVRMMemoryHandle *dstVidRm,
-    uint64_t dstTotalBytes,
-    uint64_t minSrcOff,
-    uint64_t maxSrcEnd,
-    const NVPagingLinearCopyRange *ranges,
-    uint32_t rangeCount,
-    const IOAccelEvent *waitEv,
-    IOAccelEvent *outStampEv,
-    NVBlockFence *fence) {
-    IOMemoryDescriptor *srcMd = nvGetSysMemoryDescriptor(srcMem);
-    if (srcMd == nullptr) {
-        return StagedUpload::Fallback;
-    }
-    NVPagingSlot dstSlot {};
-    if (!preparePagingSlot(dstMem, dstVidRm, false, 0ULL, dstTotalBytes, &dstSlot)) {
-        return StagedUpload::Fallback;
-    }
-    srcMem->retain();
-    IOLockLock(_pagingUploadLock);
-    IOLockLock(_pagingLock);
-    flushCompletedPagingOpsLocked();
-    const bool ready = waitForPendingPagingMemLocked(srcMem);
-    IOLockUnlock(_pagingLock);
-    if (!ready) {
-        IOLockUnlock(_pagingUploadLock);
-        srcMem->release();
-        releasePagingSlot(dstSlot);
-        return StagedUpload::Failed;
-    }
-
-    // Copy from pageable sysmem outside _pagingLock so VM faults cannot re-enter pageoff.
+uint32_t NVAccelerator::packStagedLinearUpload(IOMemoryDescriptor *srcMd,
+                                               uint8_t *stage,
+                                               uint32_t packedBytes,
+                                               uint64_t minSrcOff,
+                                               uint64_t maxSrcEnd,
+                                               const NVPagingLinearCopyRange *ranges,
+                                               uint32_t rangeCount) {
     bool stageOk = true;
     uint32_t stagedCount = 0;
     uint32_t localOff = 0;
@@ -2147,12 +2081,12 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
                 const uint64_t len = ranges[i].length;
                 if (relOff > winLen ||
                     len > winLen - relOff ||
-                    localOff > kPagingStageMaxOpBytes ||
-                    len > kPagingStageMaxOpBytes - localOff) {
+                    localOff > packedBytes ||
+                    len > packedBytes - localOff) {
                     stageOk = false;
                     break;
                 }
-                memcpy(_pagingStageBounce + localOff, winPtr + relOff, static_cast<size_t>(len));
+                memcpy(stage + localOff, winPtr + relOff, static_cast<size_t>(len));
                 _pagingStageRanges[stagedCount].srcOff = localOff;
                 _pagingStageRanges[stagedCount].dstOff = ranges[i].dstOff;
                 _pagingStageRanges[stagedCount].length = len;
@@ -2167,7 +2101,7 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
                 continue;
             }
             const uint64_t len = ranges[i].length;
-            if (localOff > kPagingStageMaxOpBytes || len > kPagingStageMaxOpBytes - localOff) {
+            if (localOff > packedBytes || len > packedBytes - localOff) {
                 stageOk = false;
                 break;
             }
@@ -2181,7 +2115,7 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
                 break;
             }
             const uint64_t relOff = ranges[i].srcOff - sliceBaseOff;
-            memcpy(_pagingStageBounce + localOff, slicePtr + relOff, static_cast<size_t>(len));
+            memcpy(stage + localOff, slicePtr + relOff, static_cast<size_t>(len));
             sliceMap->release();
             _pagingStageRanges[stagedCount].srcOff = localOff;
             _pagingStageRanges[stagedCount].dstOff = ranges[i].dstOff;
@@ -2191,69 +2125,119 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
         }
     }
 
-    IOReturn rc = kIOReturnError;
-    bool hasAbortedStamp = false;
-    uint32_t abortedStampVal = 0;
-    if (stageOk && stagedCount > 0 && localOff > 0 && localOff <= kPagingStageMaxOpBytes) {
-        IOLockLock(_pagingLock);
-        flushCompletedPagingOpsLocked();
+    return stageOk && localOff == packedBytes ? stagedCount : 0;
+}
+
+__attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitStagedUpload(
+    IOAccelMemory *srcMem,
+    IOAccelMemory *dstMem,
+    NVRMMemoryHandle *dstVidRm,
+    uint64_t dstTotalBytes,
+    uint64_t minSrcOff,
+    uint64_t maxSrcEnd,
+    const NVPagingLinearCopyRange *ranges,
+    const NVPagingTexBlitDesc *blits,
+    uint32_t count,
+    uint32_t packedBytes,
+    const IOAccelEvent *waitEv,
+    IOAccelEvent *outStampEv,
+    NVBlockFence *fence) {
+    if (waitEv) {
+        if (!_eventMachine)
+            return StagedUpload::Failed;
+        alignas(8) IOAccelEvent prior = *waitEv;
+        if (!_eventMachine->testEvent(&prior))
+            return StagedUpload::Fallback;
+        // A forced stamp releases waiters but cannot authorize a CPU read.
+        if (!_eventMachine->isEventHardwareComplete(&prior))
+            return StagedUpload::Failed;
+    }
+    const uint64_t fullBytes = srcMem->getLength();
+    if (fullBytes <= kSysPagingMaxEntryBytes) {
+        if (auto *sys = OSDynamicCast(NVSysMemory, srcMem)) {
+            if (isSysPagingCached(sys) || (fullBytes <= kPagingStageMaxOpBytes && sys->bumpPagingTouchCount() >= 2U))
+                return StagedUpload::Fallback;
+        }
+    }
+    IOMemoryDescriptor *srcMd = nvGetSysMemoryDescriptor(srcMem);
+    if (!srcMd)
+        return StagedUpload::Fallback;
+    NVPagingSlot dstSlot {};
+    if (!preparePagingSlot(dstMem, dstVidRm, false, 0ULL, dstTotalBytes, &dstSlot))
+        return StagedUpload::Fallback;
+
+    srcMem->retain();
+    vendevtCommandRec stampRec {};
+    stampRec.stampIndex = -1;
+    const auto submit = [&]() -> StagedUpload {
+        NVScopedLock upload(_pagingUploadLock);
+        NVScopedLock paging(_pagingLock);
         uint32_t ringOff = 0;
         uint64_t stageEndTotal = 0;
-        if (reservePagingStageLocked(localOff, &ringOff, &stageEndTotal)) {
-            memcpy(_pagingStageCpu + ringOff, _pagingStageBounce, localOff);
-            __asm__ __volatile__("sfence" ::: "memory");
-            vendevtBarrierRec barrier {};
-            if (waitEv != nullptr && _eventMachine != nullptr) {
-                IOAccelEvent filtered {};
-                _eventMachine->initEvent(&filtered);
-                _pagingChannel->mergeEventExcluding(const_cast<IOAccelEvent *>(waitEv), &filtered);
-                _pagingChannel->writeEventBarrierCommand(nullptr, &filtered, &barrier);
-            }
+        if (!waitForPendingPagingMemLocked(srcMem) || !reservePagingStageLocked(packedBytes, &ringOff, &stageEndTotal))
+            return StagedUpload::Failed;
 
-            _pagingChannel->incrementStamp();
-            vendevtCommandRec stampRec {};
-            stampRec.stampIndex = -1;
-            _pagingChannel->writeStampCommand(nullptr, &stampRec);
+        // Only the upload lock owns the unpublished span. Pageable reads may fault back into paging.
+        paging.unlock();
+        uint8_t *stage = _pagingStageCpu + ringOff;
+        const uint32_t stagedCount =
+            blits ? packStagedTextureUpload(srcMd, stage, packedBytes, minSrcOff, maxSrcEnd, blits, count)
+                  : packStagedLinearUpload(srcMd, stage, packedBytes, minSrcOff, maxSrcEnd, ranges, count);
+        // Drain WC stores even if a later mapping failed and the span will be reused.
+        __asm__ __volatile__("sfence" ::: "memory");
+        if (!stagedCount)
+            return StagedUpload::Fallback;
 
-            rc = _pagingChannel->emitPagingCopyLinearMulti(_pagingStageGpuVa + ringOff,
-                                                           dstSlot.gpuVa,
-                                                           _pagingStageRanges,
-                                                           stagedCount,
-                                                           true,
-                                                           false,
-                                                           &barrier,
-                                                           &stampRec,
-                                                           fence);
-            if (rc == kIOReturnSuccess) {
-                _pagingStagePutTotal = stageEndTotal;
-                if (outStampEv != nullptr) {
-                    _pagingChannel->setEventStamp(outStampEv);
-                }
-                NVPagingRetireOp &entry = _pagingRetireRing[_pagingRetireTail & (kPagingRetireRingSize - 1U)];
-                memset(&entry, 0, sizeof(entry));
-                entry.active = true;
-                entry.stampValue = stampRec.value;
-                entry.stageEndTotal = stageEndTotal;
-                entry.slots[0] = dstSlot;
-                ++_pagingRetireTail;
-            } else if (stampRec.stampIndex >= 0) {
-                hasAbortedStamp = true;
-                abortedStampVal = stampRec.value;
-            }
+        paging.lock();
+        flushCompletedPagingOpsLocked();
+        // Other CE producers can fill the retirement FIFO while the source is mapped.
+        while (_pagingRetireTail - _pagingRetireHead >= kPagingRetireRingSize) {
+            if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE) || !waitForPagingRetireProgressLocked("stage"))
+                return StagedUpload::Failed;
         }
-        IOLockUnlock(_pagingLock);
-    }
-    IOLockUnlock(_pagingUploadLock);
-    srcMem->release();
+        if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE))
+            return StagedUpload::Failed;
 
-    if (rc == kIOReturnSuccess) {
+        vendevtBarrierRec barrier {};
+        if (waitEv) {
+            IOAccelEvent filtered {};
+            _eventMachine->initEvent(&filtered);
+            _pagingChannel->mergeEventExcluding(const_cast<IOAccelEvent *>(waitEv), &filtered);
+            _pagingChannel->writeEventBarrierCommand(nullptr, &filtered, &barrier);
+        }
+        _pagingChannel->incrementStamp();
+        _pagingChannel->writeStampCommand(nullptr, &stampRec);
+        const uint64_t srcVa = _pagingStageGpuVa + ringOff;
+        const auto rc =
+            blits ? _pagingChannel->emitPagingCopyTexture(
+                        srcVa, dstSlot.gpuVa, _pagingStageBlits, stagedCount, true, false, &barrier, &stampRec, fence)
+                  : _pagingChannel->emitPagingCopyLinearMulti(
+                        srcVa, dstSlot.gpuVa, _pagingStageRanges, stagedCount, true, false, &barrier, &stampRec, fence);
+        if (rc != kIOReturnSuccess)
+            return StagedUpload::Failed;
+
+        _pagingStagePutTotal = stageEndTotal;
+        if (outStampEv)
+            _pagingChannel->setEventStamp(outStampEv);
+        NVPagingRetireOp &entry = _pagingRetireRing[_pagingRetireTail & (kPagingRetireRingSize - 1U)];
+        memset(&entry, 0, sizeof(entry));
+        entry.stampValue = stampRec.value;
+        entry.stageEndTotal = stageEndTotal;
+        entry.slots[0] = dstSlot;
+        ++_pagingRetireTail;
+#ifdef DEBUG
+        __atomic_add_fetch(&_pagingStagedBytes, packedBytes, __ATOMIC_RELAXED);
+#endif
         return StagedUpload::Submitted;
+    };
+    const auto result = submit();
+    srcMem->release();
+    if (result != StagedUpload::Submitted) {
+        if (stampRec.stampIndex >= 0)
+            _pagingChannel->abortUnsentStamp(stampRec.value);
+        releasePagingSlot(dstSlot);
     }
-    if (hasAbortedStamp) {
-        _pagingChannel->abortUnsentStamp(abortedStampVal);
-    }
-    releasePagingSlot(dstSlot);
-    return hasAbortedStamp ? StagedUpload::Failed : StagedUpload::Fallback;
+    return result;
 }
 
 __attribute__((noinline)) bool NVAccelerator::emitPagingLinearCopy(const NVPagingSlot &srcSlot,
@@ -2321,7 +2305,6 @@ __attribute__((noinline)) bool NVAccelerator::emitPagingLinearCopy(const NVPagin
             }
             NVPagingRetireOp &entry = _pagingRetireRing[_pagingRetireTail & (kPagingRetireRingSize - 1U)];
             memset(&entry, 0, sizeof(entry));
-            entry.active = true;
             entry.stampValue = stampRec.value;
             entry.slots[0] = srcSlot;
             entry.slots[1] = dstSlot;
@@ -2409,44 +2392,32 @@ bool NVAccelerator::submitPagingCopyLinearMulti(IOAccelMemory *srcMem,
         return false;
     }
 
-    // CPU staging must not read sysmem before the last GPU producer completes.
-    const bool waitEvCompleted =
-        (waitEv == nullptr || _eventMachine == nullptr || _eventMachine->testEvent(const_cast<IOAccelEvent *>(waitEv)));
-    bool useStagingRing = (waitEvCompleted &&
-                           srcIsSysmem &&
-                           !dstIsSysmem &&
-                           _pagingStageCpu != nullptr &&
-                           _pagingStageGpuVa != 0 &&
-                           _pagingStageBounce != nullptr &&
-                           _pagingStageRanges != nullptr &&
-                           _pagingUploadLock != nullptr &&
-                           srcMem != nullptr &&
-                           rangeCount <= kPagingMaxStagedOps &&
-                           totalCopyBytes <= kPagingStageMaxOpBytes &&
-                           packedStageBytes > 0 &&
-                           packedStageBytes <= kPagingStageMaxOpBytes);
-    if (useStagingRing && srcTotalBytes <= kSysPagingMaxEntryBytes) {
-        if (auto *srcSys = OSDynamicCast(NVSysMemory, srcMem)) {
-            if (isSysPagingCached(srcSys) || srcSys->bumpPagingTouchCount() >= 2U) {
-                useStagingRing = false;
-            }
-        }
-    }
-    if (useStagingRing) {
-        const auto result = trySubmitStagedLinearUpload(srcMem,
-                                                        dstMem,
-                                                        dstVidRm,
-                                                        dstTotalBytes,
-                                                        minSrcOff,
-                                                        maxSrcEnd,
-                                                        ranges,
-                                                        rangeCount,
-                                                        waitEv,
-                                                        outStampEv,
-                                                        fence);
-        if (result != StagedUpload::Fallback) {
+    if (srcIsSysmem &&
+        !dstIsSysmem &&
+        _pagingStageCpu &&
+        _pagingStageGpuVa &&
+        _pagingStageRanges &&
+        _pagingUploadLock &&
+        srcMem &&
+        rangeCount <= kPagingMaxStagedOps &&
+        totalCopyBytes <= kPagingStageMaxOpBytes &&
+        packedStageBytes > 0 &&
+        packedStageBytes <= kPagingStageMaxOpBytes) {
+        const auto result = trySubmitStagedUpload(srcMem,
+                                                  dstMem,
+                                                  dstVidRm,
+                                                  dstTotalBytes,
+                                                  minSrcOff,
+                                                  maxSrcEnd,
+                                                  ranges,
+                                                  nullptr,
+                                                  rangeCount,
+                                                  packedStageBytes,
+                                                  waitEv,
+                                                  outStampEv,
+                                                  fence);
+        if (result != StagedUpload::Fallback)
             return result == StagedUpload::Submitted;
-        }
     }
 
     const uint64_t srcMapStart = srcIsSysmem ? minSrcOff : 0ULL;
@@ -2456,48 +2427,22 @@ bool NVAccelerator::submitPagingCopyLinearMulti(IOAccelMemory *srcMem,
 
     NVPagingSlot srcSlot {};
     NVPagingSlot dstSlot {};
-    if (!preparePagingSlot(srcMem, srcVidRm, srcIsSysmem, srcMapStart, srcMapLen, &srcSlot)) {
+    if (!preparePagingSlot(srcMem, srcVidRm, false, srcMapStart, srcMapLen, &srcSlot)) {
         return false;
     }
     const bool submitted =
-        preparePagingSlot(dstMem, dstVidRm, dstIsSysmem, dstMapStart, dstMapLen, &dstSlot) &&
+        preparePagingSlot(dstMem, dstVidRm, !srcIsSysmem, dstMapStart, dstMapLen, &dstSlot) &&
         emitPagingLinearCopy(srcSlot, dstSlot, ranges, rangeCount, srcIsSysmem, dstIsSysmem, waitEv, outStampEv, fence);
     return finishPagingCopy(srcSlot, dstSlot, submitted);
 }
 
-__attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitStagedTextureUpload(
-    IOAccelMemory *linearMem,
-    IOAccelMemory *tiledMem,
-    NVRMMemoryHandle *tiledVidRm,
-    uint64_t tiledBytes,
-    uint64_t minLinOff,
-    uint64_t maxLinEnd,
-    const NVPagingTexBlitDesc *blits,
-    uint32_t blitCount,
-    const IOAccelEvent *waitEv,
-    IOAccelEvent *outStampEv,
-    NVBlockFence *fence) {
-    IOMemoryDescriptor *srcMd = nvGetSysMemoryDescriptor(linearMem);
-    if (srcMd == nullptr) {
-        return StagedUpload::Fallback;
-    }
-    NVPagingSlot tiledSlot {};
-    if (!preparePagingSlot(tiledMem, tiledVidRm, false, 0ULL, tiledBytes, &tiledSlot)) {
-        return StagedUpload::Fallback;
-    }
-    linearMem->retain();
-    IOLockLock(_pagingUploadLock);
-    IOLockLock(_pagingLock);
-    flushCompletedPagingOpsLocked();
-    const bool ready = waitForPendingPagingMemLocked(linearMem);
-    IOLockUnlock(_pagingLock);
-    if (!ready) {
-        IOLockUnlock(_pagingUploadLock);
-        linearMem->release();
-        releasePagingSlot(tiledSlot);
-        return StagedUpload::Failed;
-    }
-
+uint32_t NVAccelerator::packStagedTextureUpload(IOMemoryDescriptor *srcMd,
+                                                uint8_t *stage,
+                                                uint32_t packedBytes,
+                                                uint64_t minLinOff,
+                                                uint64_t maxLinEnd,
+                                                const NVPagingTexBlitDesc *blits,
+                                                uint32_t blitCount) {
     bool stageOk = true;
     uint32_t stagedCount = 0;
     uint32_t localOff = 0;
@@ -2517,11 +2462,11 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
                 const uint32_t packedPitch = (blits[i].lineBytes + 63U) & ~63U;
                 const uint32_t sliceBytes =
                     (packedPitch * blits[i].heightEl + kPagingStageAlign - 1U) & ~(kPagingStageAlign - 1U);
-                if (localOff > kPagingStageMaxOpBytes || sliceBytes > kPagingStageMaxOpBytes - localOff) {
+                if (localOff > packedBytes || sliceBytes > packedBytes - localOff) {
                     stageOk = false;
                     break;
                 }
-                uint8_t *dstBase = _pagingStageBounce + localOff;
+                uint8_t *dstBase = stage + localOff;
                 if (blits[i].linearRowPitch == packedPitch) {
                     const uint64_t span =
                         (blits[i].heightEl > 1U)
@@ -2570,9 +2515,7 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
                     ? (static_cast<uint64_t>(blits[i].heightEl - 1U) * static_cast<uint64_t>(blits[i].linearRowPitch) +
                        static_cast<uint64_t>(blits[i].lineBytes))
                     : static_cast<uint64_t>(blits[i].lineBytes);
-            if (span > kPagingStageMaxOpBytes ||
-                localOff > kPagingStageMaxOpBytes ||
-                sliceBytes > kPagingStageMaxOpBytes - localOff) {
+            if (span > kPagingStageMaxOpBytes || localOff > packedBytes || sliceBytes > packedBytes - localOff) {
                 stageOk = false;
                 break;
             }
@@ -2585,7 +2528,7 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
                 stageOk = false;
                 break;
             }
-            uint8_t *dstBase = _pagingStageBounce + localOff;
+            uint8_t *dstBase = stage + localOff;
             if (blits[i].linearRowPitch == packedPitch) {
                 const uint64_t relOff = blits[i].linearOffsetBytes - blitBaseOff;
                 memcpy(dstBase, blitPtr + relOff, static_cast<size_t>(span));
@@ -2606,69 +2549,7 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
         }
     }
 
-    IOReturn rc = kIOReturnError;
-    bool hasAbortedStamp = false;
-    uint32_t abortedStampVal = 0;
-    if (stageOk && stagedCount > 0 && localOff > 0 && localOff <= kPagingStageMaxOpBytes) {
-        IOLockLock(_pagingLock);
-        flushCompletedPagingOpsLocked();
-        uint32_t ringOff = 0;
-        uint64_t stageEndTotal = 0;
-        if (reservePagingStageLocked(localOff, &ringOff, &stageEndTotal)) {
-            memcpy(_pagingStageCpu + ringOff, _pagingStageBounce, localOff);
-            __asm__ __volatile__("sfence" ::: "memory");
-            vendevtBarrierRec barrier {};
-            if (waitEv != nullptr && _eventMachine != nullptr) {
-                IOAccelEvent filtered {};
-                _eventMachine->initEvent(&filtered);
-                _pagingChannel->mergeEventExcluding(const_cast<IOAccelEvent *>(waitEv), &filtered);
-                _pagingChannel->writeEventBarrierCommand(nullptr, &filtered, &barrier);
-            }
-
-            _pagingChannel->incrementStamp();
-            vendevtCommandRec stampRec {};
-            stampRec.stampIndex = -1;
-            _pagingChannel->writeStampCommand(nullptr, &stampRec);
-
-            rc = _pagingChannel->emitPagingCopyTexture(_pagingStageGpuVa + ringOff,
-                                                       tiledSlot.gpuVa,
-                                                       _pagingStageBlits,
-                                                       stagedCount,
-                                                       true,
-                                                       false,
-                                                       &barrier,
-                                                       &stampRec,
-                                                       fence);
-            if (rc == kIOReturnSuccess) {
-                _pagingStagePutTotal = stageEndTotal;
-                if (outStampEv != nullptr) {
-                    _pagingChannel->setEventStamp(outStampEv);
-                }
-                NVPagingRetireOp &entry = _pagingRetireRing[_pagingRetireTail & (kPagingRetireRingSize - 1U)];
-                memset(&entry, 0, sizeof(entry));
-                entry.active = true;
-                entry.stampValue = stampRec.value;
-                entry.stageEndTotal = stageEndTotal;
-                entry.slots[0] = tiledSlot;
-                ++_pagingRetireTail;
-            } else if (stampRec.stampIndex >= 0) {
-                hasAbortedStamp = true;
-                abortedStampVal = stampRec.value;
-            }
-        }
-        IOLockUnlock(_pagingLock);
-    }
-    IOLockUnlock(_pagingUploadLock);
-    linearMem->release();
-
-    if (rc == kIOReturnSuccess) {
-        return StagedUpload::Submitted;
-    }
-    if (hasAbortedStamp) {
-        _pagingChannel->abortUnsentStamp(abortedStampVal);
-    }
-    releasePagingSlot(tiledSlot);
-    return hasAbortedStamp ? StagedUpload::Failed : StagedUpload::Fallback;
+    return stageOk && localOff == packedBytes ? stagedCount : 0;
 }
 
 __attribute__((noinline)) bool NVAccelerator::emitPagingTextureCopy(const NVPagingSlot &linearSlot,
@@ -2747,7 +2628,6 @@ __attribute__((noinline)) bool NVAccelerator::emitPagingTextureCopy(const NVPagi
             }
             NVPagingRetireOp &entry = _pagingRetireRing[_pagingRetireTail & (kPagingRetireRingSize - 1U)];
             memset(&entry, 0, sizeof(entry));
-            entry.active = true;
             entry.stampValue = stampRec.value;
             entry.slots[0] = linearSlot;
             entry.slots[1] = tiledSlot;
@@ -2832,43 +2712,32 @@ bool NVAccelerator::submitPagingCopyTexture(IOAccelMemory *linearMem,
         return false;
     }
 
-    const bool waitEvCompleted =
-        (waitEv == nullptr || _eventMachine == nullptr || _eventMachine->testEvent(const_cast<IOAccelEvent *>(waitEv)));
-    bool useTexStagingRing = (waitEvCompleted &&
-                              linearToTiled &&
-                              linearIsSysmem &&
-                              !tiledIsSysmem &&
-                              _pagingStageCpu != nullptr &&
-                              _pagingStageGpuVa != 0 &&
-                              _pagingStageBounce != nullptr &&
-                              _pagingStageBlits != nullptr &&
-                              _pagingUploadLock != nullptr &&
-                              linearMem != nullptr &&
-                              blitCount <= kPagingMaxStagedOps &&
-                              totalPackedStageBytes > 0 &&
-                              totalPackedStageBytes <= kPagingStageMaxOpBytes);
-    if (useTexStagingRing && linearBytes <= kSysPagingMaxEntryBytes) {
-        if (auto *linSys = OSDynamicCast(NVSysMemory, linearMem)) {
-            if (isSysPagingCached(linSys) || linSys->bumpPagingTouchCount() >= 2U) {
-                useTexStagingRing = false;
-            }
-        }
-    }
-    if (useTexStagingRing) {
-        const auto result = trySubmitStagedTextureUpload(linearMem,
-                                                         tiledMem,
-                                                         tiledVidRm,
-                                                         tiledBytes,
-                                                         minLinOff,
-                                                         maxLinEnd,
-                                                         blits,
-                                                         blitCount,
-                                                         waitEv,
-                                                         outStampEv,
-                                                         fence);
-        if (result != StagedUpload::Fallback) {
+    if (linearToTiled &&
+        linearIsSysmem &&
+        !tiledIsSysmem &&
+        _pagingStageCpu &&
+        _pagingStageGpuVa &&
+        _pagingStageBlits &&
+        _pagingUploadLock &&
+        linearMem &&
+        blitCount <= kPagingMaxStagedOps &&
+        totalPackedStageBytes > 0 &&
+        totalPackedStageBytes <= kPagingStageMaxOpBytes) {
+        const auto result = trySubmitStagedUpload(linearMem,
+                                                  tiledMem,
+                                                  tiledVidRm,
+                                                  tiledBytes,
+                                                  minLinOff,
+                                                  maxLinEnd,
+                                                  nullptr,
+                                                  blits,
+                                                  blitCount,
+                                                  static_cast<uint32_t>(totalPackedStageBytes),
+                                                  waitEv,
+                                                  outStampEv,
+                                                  fence);
+        if (result != StagedUpload::Fallback)
             return result == StagedUpload::Submitted;
-        }
     }
 
     const uint64_t linMapStart = linearIsSysmem ? minLinOff : 0ULL;
@@ -2876,10 +2745,11 @@ bool NVAccelerator::submitPagingCopyTexture(IOAccelMemory *linearMem,
 
     NVPagingSlot linearSlot {};
     NVPagingSlot tiledSlot {};
-    if (!preparePagingSlot(linearMem, linearVidRm, linearIsSysmem, linMapStart, linMapLen, &linearSlot)) {
+    const bool readback = !linearToTiled && !tiledIsSysmem;
+    if (!preparePagingSlot(linearMem, linearVidRm, readback, linMapStart, linMapLen, &linearSlot)) {
         return false;
     }
-    const bool submitted = preparePagingSlot(tiledMem, tiledVidRm, tiledIsSysmem, 0ULL, tiledBytes, &tiledSlot) &&
+    const bool submitted = preparePagingSlot(tiledMem, tiledVidRm, false, 0ULL, tiledBytes, &tiledSlot) &&
                            emitPagingTextureCopy(linearSlot,
                                                  tiledSlot,
                                                  blits,
@@ -2904,9 +2774,9 @@ bool NVAccelerator::drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem) {
     uint32_t stamp = 0;
     for (uint64_t idx = first; idx != _pagingRetireTail; ++idx) {
         const auto &op = _pagingRetireRing[idx & (kPagingRetireRingSize - 1U)];
-        if (op.active && ((!tag && !rmMem) ||
-                          (tag && (op.slots[0].pagingTag == tag || op.slots[1].pagingTag == tag)) ||
-                          (rmMem && (op.slots[0].rmMem == rmMem || op.slots[1].rmMem == rmMem)))) {
+        if ((!tag && !rmMem) ||
+            (tag && (op.slots[0].pagingTag == tag || op.slots[1].pagingTag == tag)) ||
+            (rmMem && (op.slots[0].rmMem == rmMem || op.slots[1].rmMem == rmMem))) {
             required = idx - first + 1;
             stamp = op.stampValue;
         }
@@ -2929,7 +2799,6 @@ bool NVAccelerator::drainPagingForAccelMem(IOAccelMemory *mem) {
         return false;
     }
     NVScopedLock guard(_pagingLock);
-    flushCompletedPagingOpsLocked();
     return waitForPendingPagingMemLocked(mem);
 }
 
@@ -3456,8 +3325,7 @@ IOAccelStatistics2 *NVAccelerator::newStatistics() {
 IOAccelMemoryMap *NVAccelerator::newMemoryMap() { return NVMemoryMap::withAccelerator(this); }
 
 unsigned int NVAccelerator::resourceTypeForIOSurface(IOSurface *surface) {
-    if (_rmAdapter != nullptr &&
-        nvClassifyIOSurfaceForVram(surface, _gpuInfo.smVersion, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+    if (_rmAdapter != nullptr && nvClassifyIOSurfaceForVram(surface, nullptr, nullptr, nullptr, nullptr, nullptr)) {
         return 0xC0U;
     }
     return 0x80U;
@@ -3507,10 +3375,10 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
 
         void gather(NVEventMachine *events, IOAccelEvent *wait) const {
             IOAccelEvent pending {};
-            storage->gatherResourceEvents(&pending);
+            storage->gatherPriorEvents(&pending);
             events->mergeEvent(&pending, wait);
             if (wrapper) {
-                wrapper->gatherResourceEvents(&pending);
+                wrapper->gatherPriorEvents(&pending);
                 events->mergeEvent(&pending, wait);
             }
         }

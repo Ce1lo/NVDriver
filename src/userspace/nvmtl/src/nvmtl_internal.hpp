@@ -76,6 +76,8 @@ static inline bool nvmtlAttributeStride(NSUInteger value, uint32_t &stride) {
 
 static constexpr uint32_t kNVMTLPageBytes = 4096;
 static constexpr uint32_t kNVMTLSlabAlignment = 256;
+static constexpr uint32_t kNVMTLComputeTemplateStride =
+    __builtin_align_up(sizeof(NVAirIcbComputeTemplate), kNVMTLSlabAlignment);
 static constexpr uint32_t kNVMTLSlabMask = kNVMTLSlabAlignment - 1;
 static constexpr size_t kNVMTLCacheKeyBytes = sizeof(NVAirShaderResult::cache_key);
 
@@ -290,13 +292,10 @@ struct NVMTLFenceOrder {
 - (NVMTLShaderCodeSlice)uploadShaderResult:(const NVAirShaderResult *_Nullable)result
                                 includeSph:(BOOL)includeSph
                                      error:(NSError *_Nullable *_Nullable)error;
-- (NVMTLShaderCodeSlice)builtinShaderSlice:(NVAirBuiltinShader)kind error:(NSError *_Nullable *_Nullable)error;
 - (NVMTLShaderCodeSlice)builtinShaderSlice:(NVAirBuiltinShader)kind;
-- (const NVAirShaderResult *_Nullable)builtinIndirectDispatchPrepResult;
-- (const NVAirShaderResult *_Nullable)builtinIcbComputePrepResult;
-- (const NVAirShaderResult *_Nullable)builtinIcbRenderPrepResult;
-- (const NVAirShaderResult *_Nullable)builtinBufferCopyResult;
-- (const NVAirShaderResult *_Nullable)builtinBufferFillResult;
+- (NVMTLShaderCodeSlice)builtinShaderSlice:(NVAirBuiltinShader)kind
+                                    result:(const NVAirShaderResult *_Nullable *_Nullable)outResult
+                                     error:(NSError *_Nullable *_Nullable)error;
 
 - (NVMTLGpuSlabAlloc)allocIcbTemplateForRender:(BOOL)render backing:(NVMTLBuffer *__strong _Nullable *_Nullable)backing;
 - (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data
@@ -607,7 +606,6 @@ struct NVMTLLinearShadowLayout {
                                        offset:(NSUInteger)offset;
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor;
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset;
-- (NSArray<id<MTLResource>> *)trackedResources;
 @end
 
 bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuffer *));
@@ -649,7 +647,6 @@ struct NVMTLFenceProducer {
     uint64_t generation;
     NVMTLCommandQueue *pendingQueue;
     uint32_t value;
-    std::shared_ptr<NVMTLFenceProducer> rejectedPredecessor;
 };
 
 struct NVMTLFenceUse {
@@ -909,8 +906,6 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) const uint32_t *meshInlineSamplers;
 @property(nonatomic, readonly) const NVMTLStageHwCbufs *vsHwCbufs;
 @property(nonatomic, readonly) const NVMTLStageHwCbufs *fsHwCbufs;
-@property(nonatomic, readonly) const NVMTLStageHwCbufs *objHwCbufs;
-@property(nonatomic, readonly) const NVMTLStageHwCbufs *meshHwCbufs;
 @property(nonatomic, readonly) BOOL isMeshPipeline;
 @property(nonatomic, readonly) BOOL hasObjectShader;
 @property(nonatomic, readonly) MTLSize requiredThreadsPerObjectThreadgroup;
@@ -922,14 +917,10 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
 @property(nonatomic, readonly, nullable) MTLRenderPipelineReflection *synthesizedReflection;
 @property(nonatomic, readonly) uint64_t reflectionUsageFlags;
-- (uint64_t)icbNoHwCbufTemplateGpuVa;
 - (NVMTLRenderPipelineState *)icbNoHwCbufPipeline;
 - (nullable NVMTLRenderPipelineState *)existingIcbNoHwCbufVariant;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
-- (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads
-                                                         meshThreads:(MTLSize)meshThreads
-                                                            bindings:(const NVMTLMeshBindings **)bindings;
 - (MTLSize)defaultMeshGroup:(bool)object;
 - (bool)matchesObjectThreads:(MTLSize)objectThreads meshThreads:(MTLSize)meshThreads;
 - (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads
@@ -989,16 +980,16 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *icbTemplateBacking;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *icbShaderBuffer;
+@property(nonatomic, readonly, nullable) const NVAirShaderResult *icbShaderResult;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
 
-- (const NVAirShaderResult *_Nullable)
-    airResultForThreadsPerGroup:(MTLSize)threads
-                     nonuniform:(BOOL)nonuniform
-                disjointBuffers:(BOOL)disjointBuffers
-                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
-                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
-              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary;
+- (const NVAirShaderResult *_Nullable)airResultForThreadsPerGroup:(MTLSize)threads
+                                                       nonuniform:(BOOL)nonuniform
+                                                  disjointBuffers:(BOOL)disjointBuffers
+                                                     outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
+                                                outBindingSummary:
+                                                    (const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary;
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                                function:(id<MTLFunction>)function
@@ -1083,14 +1074,15 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (BOOL)trackCompressedAttachment:(NVMTLTexture *)texture;
 - (void)trackResource:(nullable id)resource;
 - (void)trackInternalResource:(id)resource;
-- (void)trackResource:(nullable id)resource access:(uint32_t)access;
-- (void)trackRawResource:(nullable id)resource access:(uint32_t)access;
+- (void)trackResource:(nullable __unsafe_unretained id)resource access:(uint32_t)access;
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access;
 - (void)markNeedsSysmemWrite;
 - (void)markUsedComputeEngine;
 - (void)markUsedGraphicsEngine;
 - (void)markUsedFragmentInterlock;
 - (void)recordRenderTemplateDemand:(NVAirIcbRenderPrepParams *)params;
+- (uint64_t)recordComputeTemplateDemand;
+- (void)admitComputeTemplateSlabs:(nullable NSArray<NVMTLBuffer *> *)templates lastBytes:(size_t)lastBytes;
 - (NVMTLComputeHazardState *)computeHazardState;
 - (void)resetComputeHazardState;
 - (void)addBlitBytes:(uint64_t)bytes;

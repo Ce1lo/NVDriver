@@ -9,10 +9,12 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -25,6 +27,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "nouveau/compiler/nak_private.h"
+#include "nouveau/headers/nvidia/classes/clc5c0.h"
 #include "util/ralloc.h"
 
 namespace nvair {
@@ -52,37 +55,13 @@ static void preprocess_air_nir(nir_shader *nir, const nak_compiler *nak) {
     image.lower_cube_size = true;
     nir_lower_image(nir, &image);
     nir_lower_global_vars_to_local(nir);
-    nak_nir_lower_cmat(nir, nak);
-    nir_split_struct_vars(nir, nir_var_function_temp);
     nak_optimize_nir(nir, nak);
     nir_lower_var_copies(nir);
-    nir_lower_system_values(nir);
     nir_lower_compute_system_values(nir, nullptr);
     if (nir->info.stage == MESA_SHADER_FRAGMENT) {
         nir_shader_gather_info(nir, entry);
         nir_opt_move_discards_to_top(nir);
         nir_lower_terminate_to_demote(nir);
-    }
-}
-
-std::mutex g_glsl_types_mutex;
-uint32_t g_glsl_types_refs = 0;
-
-void acquire_glsl_types() {
-    std::lock_guard<std::mutex> lock(g_glsl_types_mutex);
-    if (g_glsl_types_refs == 0) {
-        glsl_type_singleton_init_or_ref();
-    }
-    ++g_glsl_types_refs;
-}
-
-void release_glsl_types() {
-    std::lock_guard<std::mutex> lock(g_glsl_types_mutex);
-    if (g_glsl_types_refs > 0) {
-        --g_glsl_types_refs;
-        if (g_glsl_types_refs == 0) {
-            glsl_type_singleton_decref();
-        }
     }
 }
 
@@ -212,7 +191,6 @@ static NVAirStatus effective_options(const NVAirCompiler *compiler,
 
 ResultHolder *alloc_error_result(NVAirStatus status, uint8_t sm, const std::string &msg) {
     auto *h = new ResultHolder();
-    std::memset(&h->pub, 0, sizeof(h->pub));
     h->pub.status = status;
     h->pub.sm = sm;
     h->pub.stage = NVAIR_STAGE_UNKNOWN;
@@ -249,10 +227,6 @@ bool lower_nvair_sysval_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void
     };
 
     switch (intrin->intrinsic) {
-    case nir_intrinsic_load_base_workgroup_id:
-    case nir_intrinsic_load_base_global_invocation_id:
-        val = nir_imm_zero(b, intrin->def.num_components, intrin->def.bit_size);
-        break;
     case nir_intrinsic_load_num_workgroups:
         if (b->shader->info.stage == MESA_SHADER_MESH && has_task) {
             return false;
@@ -260,58 +234,40 @@ bool lower_nvair_sysval_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void
         val = ldc_root(intrin->def.num_components, 32, NV_ROOT_CBUF_GRID_GROUPS_OFFSET);
         break;
     case nir_intrinsic_load_workgroup_size:
-        if (mesa_shader_stage_is_mesh(b->shader->info.stage) ||
-            (b->shader->info.stage == MESA_SHADER_COMPUTE && !b->shader->info.workgroup_size_variable)) {
-            nir_def *wg = nir_imm_ivec3(b,
-                                        b->shader->info.workgroup_size[0],
-                                        b->shader->info.workgroup_size[1],
-                                        b->shader->info.workgroup_size[2]);
-            val = (intrin->def.num_components < 3) ? nir_trim_vector(b, wg, intrin->def.num_components) : wg;
-            break;
-        }
+        if (!b->shader->info.workgroup_size_variable)
+            return false;
         val = ldc_root(intrin->def.num_components, 32, NV_ROOT_CBUF_TG_THREADS_OFFSET);
         break;
     case nir_intrinsic_load_num_subgroups:
-        if (b->shader->info.stage != MESA_SHADER_COMPUTE) {
+    case nir_intrinsic_load_subgroup_id: {
+        if (b->shader->info.stage != MESA_SHADER_COMPUTE)
             return false;
+        const bool count = intrin->intrinsic == nir_intrinsic_load_num_subgroups;
+        const auto &size = b->shader->info.workgroup_size;
+        const uint32_t threads = nvair_workgroup_threads(size[0], size[1], size[2]);
+        // Variable groups carry the entry's thread limit, not the launch dimensions.
+        if (!b->shader->info.workgroup_size_variable || (threads && threads <= NVAIR_WARP_SIZE)) {
+            if (!count && threads > NVAIR_WARP_SIZE)
+                return false;
+            val = nir_imm_int(b, count ? (threads + NVAIR_WARP_SIZE - 1u) / NVAIR_WARP_SIZE : 0u);
+            break;
         }
-        if (!b->shader->info.workgroup_size_variable) {
-            const uint32_t wg_threads = static_cast<uint32_t>(b->shader->info.workgroup_size[0]) *
-                                        static_cast<uint32_t>(b->shader->info.workgroup_size[1]) *
-                                        static_cast<uint32_t>(b->shader->info.workgroup_size[2]);
-            val = nir_imm_int(b, static_cast<int32_t>((wg_threads + NVAIR_WARP_SIZE - 1u) / NVAIR_WARP_SIZE));
+        nir_def *wg = ldc_root(3, 32, NV_ROOT_CBUF_TG_THREADS_OFFSET);
+        nir_def *wx = nir_channel(b, wg, 0);
+        nir_def *wy = nir_channel(b, wg, 1);
+        if (count) {
+            nir_def *total = nir_imul(b, nir_imul(b, wx, wy), nir_channel(b, wg, 2));
+            val = nir_udiv_imm(b, nir_iadd_imm(b, total, NVAIR_WARP_SIZE - 1u), NVAIR_WARP_SIZE);
         } else {
-            nir_def *wg = ldc_root(3, 32, NV_ROOT_CBUF_TG_THREADS_OFFSET);
-            nir_def *total =
-                nir_imul(b, nir_imul(b, nir_channel(b, wg, 0), nir_channel(b, wg, 1)), nir_channel(b, wg, 2));
-            val = nir_ushr_imm(b, nir_iadd_imm(b, total, 31), 5);
-        }
-        break;
-    case nir_intrinsic_load_subgroup_id:
-        if (b->shader->info.stage != MESA_SHADER_COMPUTE) {
-            return false;
-        }
-        if (!b->shader->info.workgroup_size_variable) {
-            const uint32_t wg_threads = static_cast<uint32_t>(b->shader->info.workgroup_size[0]) *
-                                        static_cast<uint32_t>(b->shader->info.workgroup_size[1]) *
-                                        static_cast<uint32_t>(b->shader->info.workgroup_size[2]);
-            if (wg_threads <= NVAIR_WARP_SIZE) {
-                val = nir_imm_int(b, 0);
-                break;
-            }
-            return false;
-        } else {
-            nir_def *wg = ldc_root(3, 32, NV_ROOT_CBUF_TG_THREADS_OFFSET);
             nir_def *lid = nir_load_local_invocation_id(b);
-            nir_def *wx = nir_channel(b, wg, 0);
-            nir_def *wy = nir_channel(b, wg, 1);
             nir_def *lin =
                 nir_iadd(b,
                          nir_channel(b, lid, 0),
                          nir_imul(b, wx, nir_iadd(b, nir_channel(b, lid, 1), nir_imul(b, wy, nir_channel(b, lid, 2)))));
-            val = nir_ushr_imm(b, lin, 5);
+            val = nir_udiv_imm(b, lin, NVAIR_WARP_SIZE);
         }
         break;
+    }
     case nir_intrinsic_load_local_invocation_id:
         if (b->shader->info.stage == MESA_SHADER_COMPUTE &&
             !b->shader->info.workgroup_size_variable &&
@@ -427,23 +383,6 @@ void lower_nvair_mesh_task_payload(nir_shader *nir, bool has_task) {
         uint32_t off = kMeshGridBytes;
         nir->info.task_payload_size += kMeshGridBytes;
         nir_shader_intrinsics_pass(nir, shift_task_payload_base_intrin, nir_metadata_all, &off);
-    }
-}
-
-mesa_shader_stage to_mesa_stage(NVAirStage st) {
-    switch (st) {
-    case NVAIR_STAGE_VERTEX:
-        return MESA_SHADER_VERTEX;
-    case NVAIR_STAGE_FRAGMENT:
-        return MESA_SHADER_FRAGMENT;
-    case NVAIR_STAGE_COMPUTE:
-        return MESA_SHADER_COMPUTE;
-    case NVAIR_STAGE_MESH:
-        return MESA_SHADER_MESH;
-    case NVAIR_STAGE_OBJECT:
-        return MESA_SHADER_TASK;
-    default:
-        return MESA_SHADER_COMPUTE;
     }
 }
 
@@ -850,11 +789,12 @@ static bool lookup_shader(NVAirCompiler *compiler,
                           const uint8_t key[32],
                           const NVAirCompileOptions &opts,
                           NVAirStage declared,
-                          CacheRecord &rec) {
+                          CacheRecord &rec,
+                          bool memory_only = false) {
     if (opts.skip_cache || opts.dump_nir)
         return false;
     const bool resident = compiler->cache.load(key, rec);
-    if (!resident && !cache_load_record(opts.cache_dir, key, rec))
+    if (!resident && (memory_only || !cache_load_record(opts.cache_dir, key, rec)))
         return false;
     const auto &r = rec.reflection;
     if (rec.sm != compiler->dev.sm ||
@@ -1215,6 +1155,75 @@ static void append_bounds_stats(std::string &dump, nir_function_impl *impl) {
 }
 #endif
 
+static bool has_dynamic_private_scratch(nir_function_impl *impl) {
+    bool load = false, store = false;
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr(ins, block) {
+            if (ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto *op = nir_instr_as_intrinsic(ins);
+            const bool write = op->intrinsic == nir_intrinsic_store_scratch;
+            if (!write && op->intrinsic != nir_intrinsic_load_scratch)
+                continue;
+            const auto *value = write ? op->src[0].ssa : &op->def;
+            if (value->bit_size != 32 || value->num_components != 1 || nir_src_is_const(op->src[write ? 1 : 0]))
+                return false;
+            store |= write;
+            load |= !write;
+        }
+    }
+    return load && store;
+}
+
+using CompileKey = std::tuple<NVAirCompiler *, NVAirStage, std::array<uint8_t, sizeof(NVAirShaderResult::cache_key)>>;
+
+struct PendingCompile {
+    std::condition_variable completed;
+    bool done = false;
+    NVAirStatus status = NVAIR_ERR_OUT_OF_MEMORY;
+    char error[sizeof(NVAirShaderResult::error_msg)] {};
+    std::unique_ptr<CacheRecord> record;
+};
+
+static std::mutex compile_mutex;
+static std::map<CompileKey, std::shared_ptr<PendingCompile>> pending_compiles;
+
+struct CompileOwner {
+    CompileKey key {};
+    std::shared_ptr<PendingCompile> pending;
+    NVAirShaderResult **result;
+
+    ~CompileOwner() {
+        if (!pending)
+            return;
+        {
+            std::lock_guard lock(compile_mutex);
+            pending_compiles.erase(key);
+            if (pending.use_count() == 1)
+                return;
+        }
+        // Snapshot only for joiners. The caller owns its result and the LRU may already have evicted it.
+        if (auto *shader = *result) {
+            pending->status = shader->status;
+            if (shader->status != NVAIR_OK) {
+                std::memcpy(pending->error, shader->error_msg, sizeof(pending->error));
+            } else {
+                try {
+                    pending->record = std::make_unique<CacheRecord>();
+                    populate_cache_record(*shader, *pending->record);
+                } catch (const std::bad_alloc &) {
+                    pending->status = NVAIR_ERR_OUT_OF_MEMORY;
+                }
+            }
+        }
+        {
+            std::lock_guard lock(compile_mutex);
+            pending->done = true;
+        }
+        pending->completed.notify_all();
+    }
+};
+
 NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                  const uint8_t *bc,
                                  size_t bc_size,
@@ -1237,17 +1246,46 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         return settings;
     }
     opts = &effective;
-    const uint8_t matrix_k = opts && opts->disable_tensor_cores ? 0u : compiler->matrix_k;
+    const uint8_t matrix_k = opts->disable_tensor_cores ? 0u : compiler->matrix_k;
     uint8_t cache_key[32] {};
 
     const bool want_cache = !opts->skip_cache && !opts->dump_nir;
     compute_compile_cache_key(compiler->dev.sm, compiler->dev.chipset, bc, bc_size, opts, cache_key);
-    auto rec = want_cache ? std::make_unique<CacheRecord>() : nullptr;
-    if (rec && lookup_shader(compiler, cache_key, effective, declared, *rec)) {
-        auto *h = new ResultHolder();
-        fill_pub_from_cache(h, *rec, cache_key);
-        *out_result = &h->pub;
-        return NVAIR_OK;
+    std::unique_ptr<CacheRecord> rec;
+    CompileOwner owner {.result = out_result};
+    if (want_cache) {
+        try {
+            rec = std::make_unique<CacheRecord>();
+            auto hit = [&] {
+                auto *h = new ResultHolder();
+                fill_pub_from_cache(h, *rec, cache_key);
+                *out_result = &h->pub;
+                return NVAIR_OK;
+            };
+            if (lookup_shader(compiler, cache_key, effective, declared, *rec, true))
+                return hit();
+
+            owner.key = CompileKey {compiler, declared, std::to_array(cache_key)};
+            std::unique_lock lock(compile_mutex);
+            if (auto it = pending_compiles.find(owner.key); it != pending_compiles.end()) {
+                auto pending = it->second;
+                pending->completed.wait(lock, [&] { return pending->done; });
+                lock.unlock();
+                if (pending->status != NVAIR_OK) {
+                    *out_result = &alloc_error_result(pending->status, compiler->dev.sm, pending->error)->pub;
+                    return pending->status;
+                }
+                *rec = *pending->record;
+                return hit();
+            }
+            owner.pending = pending_compiles.emplace(owner.key, std::make_shared<PendingCompile>()).first->second;
+            lock.unlock();
+            // A previous owner may have published between our memory miss and registration.
+            if (lookup_shader(compiler, cache_key, effective, declared, *rec))
+                return hit();
+        } catch (const std::bad_alloc &) {
+            return NVAIR_ERR_OUT_OF_MEMORY;
+        }
     }
     AirModule mod;
     AirEntryPoint chosen;
@@ -1285,7 +1323,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     refl.entry = constraints;
     refl.object_storage = chosen.object_storage;
     refl.max_threads_per_threadgroup = chosen.max_threads_per_threadgroup;
-    if (opts && opts->opencl_mode) {
+    if (opts->opencl_mode) {
         nir_lower_convert_alu_types(nir, nullptr);
     }
     refl.can_pair_threadgroups = can_pair_threadgroups(nir);
@@ -1294,20 +1332,28 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     struct CompilePolicy {
         bool allow_partial_scratch_promote;
         uint32_t max_if_else_tree_size;
-        bool allow_smem_scratch;
         uint32_t max_unroll_override;
         bool sink_loads_and_copies;
     };
 
-    const bool has_loops = nir_has_loops(nir);
+    struct RetryLimits {
+        uint32_t min_warps = 0;
+        uint32_t max_slm = UINT32_MAX;
+    };
+
     nir_function_impl *init_impl = nir_shader_get_entrypoint(nir);
+    const bool has_loops = init_impl && nir_find_next_loop(nir_start_block(init_impl));
+    if (has_loops && nir->info.stage == MESA_SHADER_COMPUTE)
+        nvair_lower_byte_pitch_reads(init_impl);
     const bool has_locals = (init_impl && !exec_list_is_empty(&init_impl->locals));
     const bool has_scratch = (nir->scratch_size > 0u);
     constexpr uint32_t kRetryInstructionThreshold = 128u;
     constexpr uint32_t kRetryCodeBytes = 32u * 1024u;
+    constexpr uint32_t kInstructionBytes = 16u;
     constexpr uint32_t kRetryRegisterThreshold = 64u;
     uint32_t init_instrs = 0u;
-    if (init_impl && !has_loops && !has_scratch && !has_locals) {
+    const bool has_retry_work = has_loops || has_scratch || has_locals;
+    if (init_impl && !has_retry_work) {
         nir_foreach_block(blk, init_impl) {
             nir_foreach_instr(ins, blk) {
                 (void)ins;
@@ -1320,29 +1366,52 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
         }
     }
-    const bool can_retry_occupancy =
-        (has_loops || has_scratch || has_locals || init_instrs >= kRetryInstructionThreshold);
+    const bool can_retry_occupancy = has_retry_work || init_instrs >= kRetryInstructionThreshold;
     nir_shader *backup_nir = can_retry_occupancy ? nir_shader_clone(nullptr, nir) : nullptr;
 
     NVAirStatus preflight_err_st = NVAIR_OK;
     std::string preflight_err_msg;
 
+    const uint32_t shared_bytes = 1024u * compiler->dev.sm_smem_sizes_kB[compiler->dev.sm_smem_size_count - 1u];
+    const bool has_fixed_group = nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.workgroup_size_variable;
+    const auto &size = nir->info.workgroup_size;
+    const uint32_t group_warps =
+        has_fixed_group ? DIV_ROUND_UP(nvair_workgroup_threads(size[0], size[1], size[2]), NVAIR_WARP_SIZE) : 0u;
+    auto resident_warps = [&](uint32_t limit, uint16_t frame, uint32_t smem) {
+        if (!has_fixed_group)
+            return frame ? std::min(limit, shared_bytes / (NVAIR_WARP_SIZE * frame)) : limit;
+        if (!group_warps)
+            return 0u;
+        // The static reservation already includes any promoted private frame.
+        const uint32_t bytes = ALIGN_POT(std::max(smem, group_warps * NVAIR_WARP_SIZE * frame), kSharedMemoryAlignment);
+        const uint32_t blocks = std::min<uint32_t>(compiler->dev.max_blocks_per_mp, limit / group_warps);
+        return group_warps * (bytes ? std::min(blocks, shared_bytes / bytes) : blocks);
+    };
+    auto occupancy = [&](const nak_shader_info &info, uint16_t frame) {
+        return resident_warps(info.max_warps_per_sm, frame, has_fixed_group ? info.cs.smem_size : 0u);
+    };
+
+    enum class Placement { Shared, Split, Local };
+    struct Scratch {
+        uint16_t frame = 0;
+        uint32_t stack_accesses = 0;
+        bool dynamic = false;
+    };
+    constexpr uint32_t kMaxLocalStack = 256u;
+
     // Conservatively include every candidate that reaches NAK, including a register-pressure retry.
     bool requires_matrix = false;
+    bool try_specialization = backup_nir && has_loops;
+    bool specialized = false;
     auto compile_candidate = [&](nir_shader *cand,
                                  const CompilePolicy &pol,
                                  nvair::FixedCbufReads &reads,
-                                 bool capture_nir,
                                  std::string *out_nir_dump,
-                                 uint16_t *out_smem_scratch,
-                                 uint32_t *stack_accesses = nullptr,
-                                 bool split_stack = false) -> struct nak_shader_bin * {
-        if (stack_accesses) {
-            *stack_accesses = 0u;
-        }
-        if (out_smem_scratch) {
-            *out_smem_scratch = 0u;
-        }
+                                 Scratch &scratch,
+                                 RetryLimits limits,
+                                 Placement placement = Placement::Shared) -> struct nak_shader_bin * {
+        scratch = Scratch {};
+        const bool split_stack = placement == Placement::Split;
         const nir_shader_compiler_options *orig_opts = cand->options;
         nir_shader_compiler_options custom_opts {};
         if (pol.max_unroll_override > 0u && orig_opts) {
@@ -1359,7 +1428,6 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
         nir_function_impl *cimpl = nir_shader_get_entrypoint(cand);
         if (cimpl && !exec_list_is_empty(&cimpl->locals)) {
-            nir_split_struct_vars(cand, nir_var_function_temp);
             nir_split_array_vars(cand, nir_var_function_temp);
             nir_shrink_vec_array_vars(cand, nir_var_function_temp);
             if (pol.max_if_else_tree_size > 0u) {
@@ -1367,10 +1435,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
         }
 
-        if (!opts || !opts->disable_hw_cbufs) {
+        if (!opts->disable_hw_cbufs) {
             reads.lower(cand, refl);
         }
-        if (capture_nir && out_nir_dump) {
+        if (out_nir_dump) {
             char *s = nir_shader_as_str(cand, nullptr);
             if (s) {
                 *out_nir_dump = s;
@@ -1386,15 +1454,16 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             if (BITSET_TEST(cand->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
                 BITSET_TEST(cand->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
                 cand->info.fs.uses_sample_qualifier ||
-                (cand->info.fs.pixel_interlock_ordered && opts && opts->force_sample_shading)) {
+                (cand->info.fs.pixel_interlock_ordered && opts->force_sample_shading)) {
                 cand->info.fs.uses_sample_shading = true;
             }
         }
 
         nvair_mark_dont_unroll_barrier_loops(cand);
+        bool uses_matrix = false;
         {
             std::string verr;
-            NVAirStatus vst = nvair_validate_nir_for_nak(cand, &compiler->dev, false, verr, matrix_k);
+            NVAirStatus vst = nvair_validate_nir_for_nak(cand, &compiler->dev, false, verr, matrix_k, &uses_matrix);
             if (vst != NVAIR_OK) {
                 preflight_err_st = vst;
                 preflight_err_msg = verr;
@@ -1405,10 +1474,13 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         preprocess_air_nir(cand, compiler->nak);
 
         if (cand->info.stage == MESA_SHADER_COMPUTE) {
-            nvair_opt_conditional_accumulations(cand);
+            nir_opt_load_store_update_alignments(cand);
+            nvair_opt_compute_branches(cand);
+            if (try_specialization && !cand->scratch_size && cimpl && exec_list_is_empty(&cimpl->locals))
+                specialized = nvair_specialize_reads(cand, kRetryCodeBytes / kInstructionBytes);
             nvair_opt_predicate_zero_loads(cand, refl, reads);
 #ifdef DEBUG
-            if (capture_nir && out_nir_dump)
+            if (out_nir_dump)
                 append_bounds_stats(*out_nir_dump, cimpl);
 #endif
         }
@@ -1424,7 +1496,6 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             post_promote = true;
         }
         if (cimpl && !exec_list_is_empty(&cimpl->locals)) {
-            nir_split_struct_vars(cand, nir_var_function_temp);
             nir_split_array_vars(cand, nir_var_function_temp);
             nir_shrink_vec_array_vars(cand, nir_var_function_temp);
             post_promote = true;
@@ -1448,14 +1519,15 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                                       nir_move_comparisons);
         }
         nir_opt_sink(cand, sink_opts);
-        if (opts && opts->opencl_mode && cimpl && !pol.sink_loads_and_copies) {
+        if (opts->opencl_mode && cimpl && !pol.sink_loads_and_copies) {
             group_shared_copies(cimpl);
         }
 
-        if (pol.allow_smem_scratch &&
-            cand->info.stage == MESA_SHADER_COMPUTE &&
+        if (cand->info.stage == MESA_SHADER_COMPUTE &&
             cand->info.shared_size == 0u &&
-            !(opts && (opts->disable_smem_scratch || opts->disable_hw_cbufs))) {
+            placement != Placement::Local &&
+            !opts->disable_smem_scratch &&
+            !opts->disable_hw_cbufs) {
             if (cimpl && !exec_list_is_empty(&cimpl->locals)) {
                 nir_lower_vars_to_explicit_types(cand, nir_var_function_temp, glsl_get_natural_size_align_bytes);
                 nir_lower_explicit_io(cand, nir_var_function_temp, nir_address_format_32bit_offset);
@@ -1464,24 +1536,33 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 nir_opt_constant_folding(cand);
                 nir_opt_dce(cand);
             }
-            if (cand->scratch_size > 0u) {
+            if (cimpl && cand->scratch_size > 0u) {
+                scratch.dynamic =
+                    !split_stack && cand->scratch_size <= kMaxLocalStack && has_dynamic_private_scratch(cimpl);
                 nvair_opt_lower_scratch_to_smem(
-                    cand, compiler->dev, refl, opts, out_smem_scratch, split_stack, stack_accesses);
+                    cand, compiler->dev, refl, opts, &scratch.frame, split_stack, &scratch.stack_accesses);
             }
         }
 
-        if (split_stack && (!stack_accesses || *stack_accesses == 0u)) {
+        // NAK starts SLM at scratch_size. Register allocation can only add spills or lower residency.
+        if ((split_stack && !scratch.stack_accesses) ||
+            cand->scratch_size > limits.max_slm ||
+            (scratch.frame &&
+             limits.min_warps &&
+             resident_warps(compiler->dev.max_warps_per_mp, scratch.frame, cand->info.shared_size) <
+                 limits.min_warps)) {
             cand->options = orig_opts;
             return nullptr;
         }
 
         nvair_opt_canonicalize_disjoint_ior_addr(cand);
         nvair_opt_fuse_dp4a(cand);
-        if (matrix_k) {
+        if (uses_matrix) {
             nvair_opt_fold_ldsm_movm(cand);
             nvair_opt_fuse_hmma_m16(cand);
             if (matrix_k >= 16u)
                 nvair_opt_fuse_hmma_k16(cand);
+            nvair_opt_fuse_ldsm(cand);
         }
 
         // Fold uniform tile addresses before subgroup ID becomes arithmetic on the local thread index.
@@ -1502,7 +1583,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                                 compiler->dev.max_warps_per_mp <= 48u &&
                                                 nvair_opt_pipeline_tiles(cand);
 #ifdef DEBUG
-        if (pipelined && capture_nir && out_nir_dump)
+        if (pipelined && out_nir_dump)
             *out_nir_dump += "pipelined_tiles=1\n";
 #endif
 
@@ -1511,16 +1592,13 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         split_64bit_phis_to_u32(cand);
 
         nir_lower_compute_system_values_options csv_options {};
-        csv_options.has_base_workgroup_id = false;
-        csv_options.has_base_global_invocation_id = false;
         csv_options.lower_local_invocation_index = mesa_shader_stage_is_compute(cand->info.stage);
         csv_options.lower_workgroup_id_to_index = mesa_shader_stage_is_mesh(cand->info.stage);
         csv_options.lower_cs_local_id_to_index = mesa_shader_stage_is_mesh(cand->info.stage);
         nir_lower_compute_system_values(cand, &csv_options);
 
-        const bool has_task = opts ? opts->has_object_shader : false;
-        bool has_task_cb = has_task;
-        if (nir_shader_intrinsics_pass(cand, lower_nvair_sysval_intrin, nir_metadata_control_flow, &has_task_cb)) {
+        bool has_task = opts->has_object_shader;
+        if (nir_shader_intrinsics_pass(cand, lower_nvair_sysval_intrin, nir_metadata_control_flow, &has_task)) {
             nir_opt_constant_folding(cand);
             nir_opt_algebraic(cand);
             nir_opt_dce(cand);
@@ -1584,7 +1662,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
         }
 #ifdef DEBUG
-        if (capture_nir && out_nir_dump)
+        if (out_nir_dump)
             *out_nir_dump += "split_triples=" + std::to_string(triples) + "\n";
 #endif
 
@@ -1600,125 +1678,201 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     };
 
     std::string nir_dump;
-    uint16_t smem_scratch_per_thread = 0u;
-    uint32_t stack_accesses = 0u;
+    Scratch scratch;
     nvair::FixedCbufReads reads {};
-    const CompilePolicy primary_pol {true, 8u, true, 0u, false};
-    struct nak_shader_bin *bin = compile_candidate(
-        nir, primary_pol, reads, (opts && opts->dump_nir), &nir_dump, &smem_scratch_per_thread, &stack_accesses);
-    ralloc_free(nir);
+    const CompilePolicy primary_pol {true, 8u, 0u, false};
+    CompilePolicy policy = primary_pol;
+    auto spill_traffic = [](const nak_shader_info &info) {
+        return uint64_t {info.num_spills_to_mem} + info.num_fills_from_mem;
+    };
+    auto spill_free = [&](const nak_shader_info &info) {
+        return !spill_traffic(info) && !info.num_spills_to_reg && !info.num_fills_from_reg;
+    };
+    struct nak_shader_bin *bin = nullptr;
+    for (;;) {
+        bin = compile_candidate(nir, primary_pol, reads, opts->dump_nir ? &nir_dump : nullptr, scratch, {});
+        ralloc_free(nir);
+        try_specialization = false;
+        // Byte splitting and register allocation can exceed the IR estimate. Retry the original primary first.
+        if (!specialized || (bin &&
+                             bin->code_size <= kRetryCodeBytes &&
+                             !scratch.frame &&
+                             !bin->info.slm_size &&
+                             !spill_traffic(bin->info)))
+            break;
+        if (bin)
+            nak_shader_bin_destroy(bin);
+        nir = nir_shader_clone(nullptr, backup_nir);
+        if (!nir) {
+            ralloc_free(backup_nir);
+            *out_result = &alloc_error_result(NVAIR_ERR_OUT_OF_MEMORY, compiler->dev.sm, "Could not clone shader")->pub;
+            return NVAIR_ERR_OUT_OF_MEMORY;
+        }
+        reads = nvair::FixedCbufReads {};
+        specialized = false;
+    }
 
-    // Multi-generation occupancy and L1I cost model: when register usage exceeds 64 GPRs
-    // or code exceeds the 32 KiB L1I cache, try progressively tighter unroll+sink tiers.
-    if (bin && backup_nir && (bin->info.num_gprs > kRetryRegisterThreshold || bin->code_size > kRetryCodeBytes)) {
-        const CompilePolicy tiers[3] {
-            {true, 4u, true, has_loops ? 4u : 0u, true},
-            {false, 4u, true, has_loops ? 2u : 0u, true},
-            {false, 0u, true, has_loops ? 1u : 0u, true},
+    if (bin && backup_nir && !specialized) {
+        const CompilePolicy tiers[] {
+            {true, 4u, has_loops ? 4u : 0u, true},
+            {false, 4u, has_loops ? 2u : 0u, true},
+            {false, 0u, has_loops ? 1u : 0u, true},
         };
-        const uint32_t max_tiers = (has_loops || has_scratch || has_locals) ? 3u : 1u;
-        for (uint32_t ti = 0u; ti < max_tiers; ++ti) {
-            if (bin->info.num_gprs <= kRetryRegisterThreshold &&
-                bin->info.slm_size == 0u &&
-                bin->code_size <= kRetryCodeBytes) {
+        for (unsigned ti = 0; ti < std::size(tiers); ++ti) {
+            if (!has_loops && ((ti == 1 && !has_scratch) || (ti == 2 && !has_locals)))
+                continue;
+            // Oversized shaders can trade residency for a loop that fits in L1I.
+            const bool oversized = bin->code_size > kRetryCodeBytes;
+            const bool retry_spills = !oversized &&
+                                      has_retry_work &&
+                                      backup_nir->info.stage == MESA_SHADER_COMPUTE &&
+                                      spill_traffic(bin->info) != 0;
+            if (!retry_spills && !oversized && bin->info.num_gprs <= kRetryRegisterThreshold)
                 break;
-            }
-            if (ti == 2u && bin->info.num_gprs <= kRetryRegisterThreshold && bin->code_size <= kRetryCodeBytes) {
-                break;
-            }
+            RetryLimits limits;
+            limits.max_slm = bin->info.slm_size + 32u;
+            // Unknown launch shapes retain the register ranking and separate shared-memory floor.
+            const uint32_t old_resident = occupancy(bin->info, scratch.frame);
+            const uint64_t old_warps = has_fixed_group ? old_resident : bin->info.max_warps_per_sm;
+            if (retry_spills || (!oversized && scratch.frame))
+                limits.min_warps = old_resident;
             nir_shader *cand = nir_shader_clone(nullptr, backup_nir);
             if (!cand) {
                 break;
             }
-            uint16_t alt_smem_scratch = 0u;
+            Scratch alt_scratch;
             nvair::FixedCbufReads alt_reads {};
             struct nak_shader_bin *alt_bin =
-                compile_candidate(cand, tiers[ti], alt_reads, false, nullptr, &alt_smem_scratch);
+                compile_candidate(cand, tiers[ti], alt_reads, nullptr, alt_scratch, limits);
             ralloc_free(cand);
             if (!alt_bin) {
                 continue;
             }
 
-            const uint64_t old_warps = std::max<uint32_t>(1u, bin->info.max_warps_per_sm);
-            const uint64_t alt_warps = std::max<uint32_t>(1u, alt_bin->info.max_warps_per_sm);
+            const uint32_t alt_resident = occupancy(alt_bin->info, alt_scratch.frame);
+            const uint64_t alt_warps = has_fixed_group ? alt_resident : alt_bin->info.max_warps_per_sm;
             const uint64_t old_cycles = std::max<uint64_t>(1u, bin->info.num_static_cycles);
             const uint64_t alt_cycles = std::max<uint64_t>(1u, alt_bin->info.num_static_cycles);
 
-            const bool better_occ = (alt_bin->info.max_warps_per_sm > bin->info.max_warps_per_sm) &&
-                                    (alt_bin->info.slm_size <= bin->info.slm_size + 32u) &&
+            const bool better_occ = (alt_warps > old_warps) &&
+                                    (alt_bin->info.slm_size <= limits.max_slm) &&
                                     (alt_cycles * old_warps <= old_cycles * alt_warps * 110ULL / 100ULL ||
                                      alt_bin->info.num_instrs <= bin->info.num_instrs * 115u / 100u);
-            const bool fits_l1i = (alt_bin->info.max_warps_per_sm == bin->info.max_warps_per_sm) &&
-                                  (bin->code_size > kRetryCodeBytes && alt_bin->code_size <= kRetryCodeBytes) &&
+            const bool fits_l1i = (alt_warps == old_warps) &&
+                                  oversized &&
+                                  alt_bin->code_size <= kRetryCodeBytes &&
                                   (alt_bin->info.slm_size <= bin->info.slm_size);
-            const bool same_occ_tighter = (alt_bin->info.max_warps_per_sm == bin->info.max_warps_per_sm) &&
-                                          (alt_bin->info.num_gprs < bin->info.num_gprs) &&
-                                          (alt_bin->info.slm_size <= bin->info.slm_size) &&
-                                          (alt_bin->info.num_instrs <= bin->info.num_instrs);
-            if (better_occ || fits_l1i || same_occ_tighter) {
+            const bool tighter = alt_bin->info.num_gprs < bin->info.num_gprs &&
+                                 alt_bin->info.slm_size <= bin->info.slm_size &&
+                                 alt_bin->info.num_instrs <= bin->info.num_instrs;
+            const bool same_occ_tighter = alt_warps == old_warps && tighter;
+            // A compact shared loop may lose blocks only if code shrinks proportionally more and cycles fall.
+            const bool compact_shared = has_fixed_group &&
+                                        tighter &&
+                                        !scratch.frame &&
+                                        alt_scratch.frame &&
+                                        !alt_scratch.dynamic &&
+                                        !alt_scratch.stack_accesses &&
+                                        !alt_bin->info.slm_size &&
+                                        spill_free(alt_bin->info) &&
+                                        alt_warps < old_warps &&
+                                        alt_cycles < old_cycles &&
+                                        alt_bin->code_size * old_warps < bin->code_size * alt_warps;
+            // Require at least 25% fewer memory operations within the occupancy retry's 10% cycle margin.
+            const bool fewer_spills = retry_spills &&
+                                      alt_warps >= old_warps &&
+                                      alt_resident >= limits.min_warps &&
+                                      alt_bin->info.slm_size <= limits.max_slm &&
+                                      alt_bin->code_size <= bin->code_size &&
+                                      spill_traffic(alt_bin->info) * 4u <= spill_traffic(bin->info) * 3u &&
+                                      alt_cycles <= old_cycles + old_cycles / 10u;
+            if (fewer_spills || (!retry_spills && (better_occ || fits_l1i || same_occ_tighter || compact_shared))) {
+                // Within the cycle margin, a shared frame can pay for itself by reaching full residency.
+                const bool full_occupancy = better_occ && alt_resident == compiler->dev.max_warps_per_mp;
+                const bool slower_loop = has_loops &&
+                                         backup_nir->info.stage == MESA_SHADER_COMPUTE &&
+                                         alt_cycles > old_cycles + old_cycles / 10u;
+                if (!scratch.frame &&
+                    !bin->info.slm_size &&
+                    !oversized &&
+                    (slower_loop ||
+                     (alt_scratch.frame && alt_cycles > old_cycles && !full_occupancy) ||
+                     (alt_cycles == old_cycles &&
+                      (old_warps + 1u) * NVAIR_WARP_SIZE * alt_scratch.frame > shared_bytes))) {
+                    nak_shader_bin_destroy(alt_bin);
+                    if (alt_scratch.frame)
+                        break;
+                    continue;
+                }
                 nak_shader_bin_destroy(bin);
                 bin = alt_bin;
                 reads = alt_reads;
-                smem_scratch_per_thread = alt_smem_scratch;
+                scratch = alt_scratch;
+                policy = tiers[ti];
             } else {
                 nak_shader_bin_destroy(alt_bin);
             }
         }
     }
-    if (bin &&
-        backup_nir &&
-        stack_accesses &&
-        smem_scratch_per_thread &&
-        bin->info.slm_size == 0u &&
-        compiler->dev.sm_smem_size_count > 0u) {
-        const uint32_t shared_bytes = 1024u * compiler->dev.sm_smem_sizes_kB[compiler->dev.sm_smem_size_count - 1u];
-        const bool variable = backup_nir->info.workgroup_size_variable;
-        auto resident_warps = [&](const nak_shader_bin *code, uint16_t frame) {
-            if (!variable) {
-                const auto &size = code->info.cs.local_size;
-                const uint32_t warps =
-                    (static_cast<uint32_t>(size[0]) * size[1] * size[2] + NVAIR_WARP_SIZE - 1u) / NVAIR_WARP_SIZE;
-                if (!warps) {
-                    return 0u;
-                }
-                static constexpr uint32_t kSharedFrameAlignment = 256;
-                const uint32_t bytes = ALIGN_POT(warps * NVAIR_WARP_SIZE * frame, kSharedFrameAlignment);
-                return warps * std::min<uint32_t>({compiler->dev.max_blocks_per_mp,
-                                                   code->info.max_warps_per_sm / warps,
-                                                   shared_bytes / bytes});
-            }
-            return std::min<uint32_t>(code->info.max_warps_per_sm, shared_bytes / (NVAIR_WARP_SIZE * frame));
-        };
-        const uint32_t original_warps = resident_warps(bin, smem_scratch_per_thread);
-        // A one-warp group cannot benefit from a smaller frame once resident blocks are saturated.
-        const bool block_limited =
-            variable && compiler->dev.max_blocks_per_mp && original_warps >= compiler->dev.max_blocks_per_mp;
-        const bool single_warp = opts &&
-                                 opts->max_total_threads_per_threadgroup &&
-                                 opts->max_total_threads_per_threadgroup <= NVAIR_WARP_SIZE;
-        if (original_warps < bin->info.max_warps_per_sm && !(block_limited && single_warp)) {
-            uint32_t split_accesses = 0u;
-            uint16_t split_frame = 0u;
-            nvair::FixedCbufReads split_reads {};
-            nak_shader_bin *alt = compile_candidate(
-                backup_nir, primary_pol, split_reads, false, nullptr, &split_frame, &split_accesses, true);
-            if (alt &&
-                split_frame &&
-                alt->info.slm_size == 0u &&
-                alt->info.crs_size <= bin->info.crs_size &&
-                alt->code_size <= kRetryCodeBytes &&
-                resident_warps(alt, split_frame) > original_warps) {
-                std::swap(bin, alt);
-                reads = split_reads;
-                smem_scratch_per_thread = split_frame;
-                prefer_unsplit_single_warp = block_limited;
+    if (bin && backup_nir && scratch.frame && !bin->info.slm_size && (scratch.dynamic || scratch.stack_accesses)) {
+        const uint32_t original_warps = occupancy(bin->info, scratch.frame);
+        const uint32_t ceiling = resident_warps(bin->info.max_warps_per_sm, 0u, 0u);
+        const bool block_limited = !has_fixed_group && original_warps >= compiler->dev.max_blocks_per_mp;
+        const bool single_warp =
+            opts->max_total_threads_per_threadgroup && opts->max_total_threads_per_threadgroup <= NVAIR_WARP_SIZE;
+        const auto &base = bin->info;
+        const bool try_local = scratch.dynamic && original_warps * 3u <= ceiling * 2u && spill_free(base);
+        if (original_warps < ceiling && !(block_limited && single_warp)) {
+            for (auto placement : {Placement::Local, Placement::Split}) {
+                const bool local = placement == Placement::Local;
+                if (local ? !try_local : !scratch.stack_accesses)
+                    continue;
+                auto *cand = local && scratch.stack_accesses ? nir_shader_clone(nullptr, backup_nir) : backup_nir;
+                if (!cand)
+                    continue;
+                Scratch alt_scratch;
+                nvair::FixedCbufReads alt_reads {};
+                auto *alt = compile_candidate(cand,
+                                              policy,
+                                              alt_reads,
+                                              nullptr,
+                                              alt_scratch,
+                                              {original_warps + 1u, local ? kMaxLocalStack : 0u},
+                                              placement);
+                if (cand != backup_nir)
+                    ralloc_free(cand);
+                if (!alt)
+                    continue;
+                const auto &info = alt->info;
+                const auto warps = occupancy(info, alt_scratch.frame);
+                const bool profitable =
+                    local ? info.slm_size &&
+                                info.slm_size <= kMaxLocalStack &&
+                                info.num_gprs <= base.num_gprs &&
+                                warps * 2u >= original_warps * 3u
+                          : alt_scratch.frame &&
+                                !info.slm_size &&
+                                uint64_t {info.num_instrs} * 100u <= uint64_t {base.num_instrs} * 115u;
+                if (profitable &&
+                    warps > original_warps &&
+                    alt->code_size <= kRetryCodeBytes &&
+                    info.num_static_cycles <= base.num_static_cycles + base.num_static_cycles / 10u &&
+                    info.crs_size <= base.crs_size &&
+                    info.num_spills_to_mem <= base.num_spills_to_mem &&
+                    info.num_fills_from_mem <= base.num_fills_from_mem &&
+                    info.num_spills_to_reg <= base.num_spills_to_reg &&
+                    info.num_fills_from_reg <= base.num_fills_from_reg) {
+                    nak_shader_bin_destroy(bin);
+                    bin = alt;
+                    reads = alt_reads;
+                    scratch = alt_scratch;
+                    prefer_unsplit_single_warp = !local && block_limited;
 #ifdef DEBUG
-                if (opts && opts->dump_nir) {
-                    nir_dump += "\nprivate_stack_split_accesses=" + std::to_string(split_accesses) + "\n";
-                }
+                    if (!local && opts->dump_nir)
+                        nir_dump += "\nprivate_stack_split_accesses=" + std::to_string(scratch.stack_accesses) + "\n";
 #endif
-            }
-            if (alt) {
+                    break;
+                }
                 nak_shader_bin_destroy(alt);
             }
         }
@@ -1748,7 +1902,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
     if (chosen.stage == NVAIR_STAGE_COMPUTE) {
         h->pub.smem_size = bin->info.cs.smem_size;
-        h->pub.smem_scratch_per_thread = smem_scratch_per_thread;
+        h->pub.smem_scratch_per_thread = scratch.frame;
         h->pub.local_size[0] = bin->info.cs.local_size[0];
         h->pub.local_size[1] = bin->info.cs.local_size[1];
         h->pub.local_size[2] = bin->info.cs.local_size[2];
@@ -1783,7 +1937,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     h->pub.clip_enable = bin->info.vtg.clip_enable;
     h->pub.cull_enable = bin->info.vtg.cull_enable;
     std::memcpy(h->pub.sph, bin->info.hdr, sizeof(h->pub.sph));
-    if (chosen.stage == NVAIR_STAGE_FRAGMENT && opts) {
+    if (chosen.stage == NVAIR_STAGE_FRAGMENT) {
         // Preserve packed per-primitive slots even when the fragment shader ignores an earlier component.
         constexpr uint32_t kGenericInputBaseBit = 192;
         constexpr uint32_t kBitsPerComponent = 2;
@@ -1865,20 +2019,21 @@ NVAirCompiler *nvair_compiler_create_for_device(const NVAirDeviceDesc *desc) {
     }
     struct nv_device_info dev;
     uint8_t matrix_k = 0;
-    if (!nv_build_device_info(desc, &dev, &matrix_k)) {
+    if (!nv_build_device_info(desc, &dev, &matrix_k) || dev.cls_compute < TURING_COMPUTE_A || !dev.sm_smem_size_count) {
         return nullptr;
     }
-    nvair::acquire_glsl_types();
+    // NAK encodes the shared-memory configurations in units of 4 KiB.
+    for (uint8_t i = 0; i < dev.sm_smem_size_count; ++i) {
+        if (dev.sm_smem_sizes_kB[i] % 4u)
+            return nullptr;
+    }
+    glsl_type_singleton_init_or_ref();
     struct nak_compiler *nak = nak_compiler_create(&dev);
     if (!nak) {
-        nvair::release_glsl_types();
+        glsl_type_singleton_decref();
         return nullptr;
     }
-    auto *c = new NVAirCompiler();
-    c->dev = dev;
-    c->nak = nak;
-    c->matrix_k = matrix_k;
-    return c;
+    return new NVAirCompiler {dev, nak, matrix_k, nak_qmd_size_B(&dev), {}};
 }
 
 NVAirCompiler *nvair_compiler_create(uint8_t sm) {
@@ -1895,7 +2050,7 @@ void nvair_compiler_destroy(NVAirCompiler *compiler) {
         nak_compiler_destroy(compiler->nak);
     }
     delete compiler;
-    nvair::release_glsl_types();
+    glsl_type_singleton_decref();
 }
 
 uint64_t nvair_linked_function_key(const char *name,
@@ -2066,7 +2221,6 @@ NVAirStatus nvair_archive_key(NVAirCompiler *compiler,
 static NVAirStatus selected_cache_key(NVAirCompiler *compiler,
                                       const void *payload,
                                       size_t payload_size,
-                                      bool,
                                       const NVAirCompileOptions *options,
                                       uint8_t out_key[32],
                                       NVAirStage *out_stage,
@@ -2113,32 +2267,31 @@ static NVAirStatus selected_cache_key(NVAirCompiler *compiler,
 NVAirStatus nvair_compute_cache_key_and_constraints(NVAirCompiler *compiler,
                                                     const void *payload,
                                                     size_t payload_size,
-                                                    bool is_metallib,
+                                                    bool,
                                                     const NVAirCompileOptions *options,
                                                     uint8_t out_key[32],
                                                     NVAirStage *out_stage,
                                                     NVAirMeshWorkgroup *out_group) {
     return selected_cache_key(
-        compiler, payload, payload_size, is_metallib, options, out_key, out_stage, out_group, nullptr, nullptr);
+        compiler, payload, payload_size, options, out_key, out_stage, out_group, nullptr, nullptr);
 }
 
 NVAirStatus nvair_mesh_entry_cache_key(NVAirCompiler *compiler,
                                        const void *payload,
                                        size_t payload_size,
-                                       bool is_metallib,
+                                       bool,
                                        const NVAirCompileOptions *options,
                                        uint8_t out_key[32],
                                        NVAirMeshEntry *out_entry) {
     if (!out_entry)
         return NVAIR_ERR_INVALID_ARG;
-    return selected_cache_key(
-        compiler, payload, payload_size, is_metallib, options, out_key, nullptr, nullptr, out_entry, nullptr);
+    return selected_cache_key(compiler, payload, payload_size, options, out_key, nullptr, nullptr, out_entry, nullptr);
 }
 
 NVAirStatus nvair_mesh_entry_cache_key_and_storage(NVAirCompiler *compiler,
                                                    const void *payload,
                                                    size_t payload_size,
-                                                   bool is_metallib,
+                                                   bool,
                                                    const NVAirCompileOptions *options,
                                                    uint8_t out_key[32],
                                                    NVAirMeshEntry *out_entry,
@@ -2146,7 +2299,7 @@ NVAirStatus nvair_mesh_entry_cache_key_and_storage(NVAirCompiler *compiler,
     if (!out_entry || !out_storage)
         return NVAIR_ERR_INVALID_ARG;
     return selected_cache_key(
-        compiler, payload, payload_size, is_metallib, options, out_key, nullptr, nullptr, out_entry, out_storage);
+        compiler, payload, payload_size, options, out_key, nullptr, nullptr, out_entry, out_storage);
 }
 
 NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
@@ -2206,12 +2359,7 @@ void nvair_result_destroy(NVAirShaderResult *result) {
     delete h;
 }
 
-uint32_t nvair_qmd_size(const NVAirCompiler *compiler) {
-    if (!compiler) {
-        return 0;
-    }
-    return nak_qmd_size_B(&compiler->dev);
-}
+uint32_t nvair_qmd_size(const NVAirCompiler *compiler) { return compiler ? compiler->qmd_size : 0; }
 
 bool nvair_qmd_dispatch_size_layout(const NVAirCompiler *compiler,
                                     uint32_t out_byte_offset[3],
@@ -2251,33 +2399,31 @@ NVAirStatus nvair_fill_qmd(const NVAirCompiler *compiler,
     if (result->sm != compiler->dev.sm || (result->matrix_usage == NVAIR_MATRIX_REQUIRED && !compiler->matrix_k)) {
         return NVAIR_ERR_UNSUPPORTED_SM;
     }
-    const uint32_t req = nak_qmd_size_B(&compiler->dev);
-    if (qmd_size != req) {
+    if (qmd_size != compiler->qmd_size) {
         return NVAIR_ERR_INVALID_ARG;
     }
 
     struct nak_shader_info info {};
-    info.stage = nvair::to_mesa_stage(result->stage);
-    info.sm = result->sm;
+    info.stage = MESA_SHADER_COMPUTE;
     info.num_gprs = result->num_gprs;
     info.num_control_barriers = result->num_control_barriers;
     info.max_warps_per_sm = result->max_warps_per_sm;
-    info.num_instrs = result->num_instrs;
-    info.num_static_cycles = result->num_static_cycles;
     info.slm_size = result->slm_size;
     info.crs_size = result->crs_size;
     info.cs.local_size[0] = desc->local_size[0] ? desc->local_size[0] : result->local_size[0];
     info.cs.local_size[1] = desc->local_size[1] ? desc->local_size[1] : result->local_size[1];
     info.cs.local_size[2] = desc->local_size[2] ? desc->local_size[2] : result->local_size[2];
-    if (!nvair_workgroup_fits(
-            &result->reflection, info.cs.local_size[0], info.cs.local_size[1], info.cs.local_size[2])) {
+    const auto &local = info.cs.local_size;
+    if (!nvair_workgroup_fits(&result->reflection, local[0], local[1], local[2]))
         return NVAIR_ERR_UNSUPPORTED_IR;
-    }
-    info.cs.smem_size = static_cast<uint16_t>(result->smem_size > UINT16_MAX ? UINT16_MAX : result->smem_size);
+    const uint32_t threads = static_cast<uint32_t>(local[0]) * local[1] * local[2];
+    const uint32_t minimum = nvair_workgroup_smem_size(result, threads);
+    if (desc->smem_size && desc->smem_size < minimum)
+        return NVAIR_ERR_UNSUPPORTED_IR;
 
     struct nak_qmd_info qi {};
     qi.addr = desc->program_addr;
-    qi.smem_size = desc->smem_size ? desc->smem_size : result->smem_size;
+    qi.smem_size = desc->smem_size ? desc->smem_size : minimum;
     qi.global_size[0] = desc->grid_size[0] ? desc->grid_size[0] : 1;
     qi.global_size[1] = desc->grid_size[1] ? desc->grid_size[1] : 1;
     qi.global_size[2] = desc->grid_size[2] ? desc->grid_size[2] : 1;
@@ -2289,8 +2435,7 @@ NVAirStatus nvair_fill_qmd(const NVAirCompiler *compiler,
         qi.cbufs[i].addr = desc->cbufs[i].addr;
     }
 
-    std::string qerr;
-    NVAirStatus qst = nvair::nvair_validate_qmd_for_nak(&compiler->dev, &info, &qi, qmd_size, qerr);
+    const NVAirStatus qst = nvair::nvair_validate_qmd_for_nak(compiler->dev, info, qi);
     if (qst != NVAIR_OK) {
         return qst;
     }
