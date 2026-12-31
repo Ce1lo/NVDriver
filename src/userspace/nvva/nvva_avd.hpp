@@ -12,7 +12,6 @@
 #include "nvva_device.hpp"
 #include "nvva_encode.hpp"
 #include "nvva_hevc.hpp"
-#include "nvva_vp9.hpp"
 
 #include <cstdlib>
 #include <memory>
@@ -36,6 +35,8 @@ static constexpr uint32_t hevcQpPool = 27;
 inline uint32_t streamStride(uint32_t bytes) { return (bytes + 4095U) & ~4095U; }
 
 inline bool matches(Format a, Format b) { return a.code == b.code && a.layout == b.layout; }
+
+inline bool isTransfer(const Function &f) { return f.kind == 2 && f.selector == 0x10 && f.engine == engineID; }
 
 inline uint32_t decodeCodec(const Function &function) {
     if (function.kind != 1 || function.engine != engineID)
@@ -158,20 +159,18 @@ class LastHevc {
     IOSurfaceID input = 0, recon = 0;
     int32_t poc = 0;
     uint32_t read = 0, write = 0, cost = 0;
-    uint64_t ticket = 0;
 
 public:
     void reset() { *this = LastHevc {}; }
-    void remember(const HevcEncodePayload &p, uint32_t start, uint32_t frameCost, uint64_t id) {
+    void remember(const HevcEncodePayload &p, uint32_t start, uint32_t frameCost) {
         input = IOSurfaceGetID(p.surface);
         recon = p.recon ? IOSurfaceGetID(p.recon) : 0;
         poc = p.poc;
         read = start;
         write = static_cast<uint32_t>(p.write);
         cost = frameCost;
-        ticket = id;
     }
-    bool retry(HevcEncodePayload &p, uint64_t &id) const {
+    bool retry(HevcEncodePayload &p) const {
         if (!input ||
             !recon ||
             !p.recon ||
@@ -183,7 +182,6 @@ public:
         p.read = read;
         p.stats[0] = 0;
         p.stats[15] = cost;
-        id = ticket;
         return true;
     }
 };
@@ -218,15 +216,17 @@ class Driver {
     Scratch<NVVAHevcSlice> hevcSlices;
     uint32_t codec = 0;
     uint32_t decodeWidth = 0, decodeHeight = 0, decodeDepth = 0;
-    vp9::State vp9;
-    std::unique_ptr<NVVP9Picture> vp9Picture;
     uint32_t contextCount = 0;
     uint8_t *stream = nullptr;
     uint32_t bytes = 0;
     uint32_t width = 0, height = 0, count = 0;
-    void *mbData[32] {};
-    Completion pending[32];
-    uint64_t serial = 0;
+    static constexpr unsigned poolLimit = 32;
+    static constexpr unsigned listLimit = 2 * poolLimit;
+    void *mbData[poolLimit] {};
+    Completion pending[poolLimit];
+    uint64_t serial = 0, expired = 0;
+    uint64_t failures[listLimit] {};
+    unsigned failureCursor = 0;
 
     uint32_t encodeMask, encodeClass, encodeDepth = 0, streamPool = 0, streamCount = 0;
     bool encoding = false;
@@ -259,6 +259,9 @@ public:
     static int getDriver(Driver *d, List<Parameter> *params);
 
 private:
+    int queryOne(Query &q, std::unique_lock<std::mutex> &guard);
+    int submitCommand(const Command &c, uint64_t &token);
+    int transfer(Transfer t, uint64_t &token);
     int submitEncode(const Command &c, uint64_t &token);
     static int allocateHevcPixels(Driver *d, PixelPool *pool);
     Completion *availableCompletion();

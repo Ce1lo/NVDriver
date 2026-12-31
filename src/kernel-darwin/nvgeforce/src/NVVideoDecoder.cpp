@@ -12,6 +12,7 @@
 #include "NVGeForce/NVVideoSession.hpp"
 #include "NVGeForce/NVVideoCapabilities.hpp"
 #include "NVGeForce/NVVideoDecodeState.hpp"
+#include "NVGeForce/NVVideoVP9.hpp"
 
 struct NVVideoFlight {
     NVVideoBuffer upload;
@@ -56,7 +57,7 @@ class NVVideoDecoder final : public NVVideoSession {
     bool load(const NVVideoRequest &request, size_t header, const NVVideoResource &input, NVVideoBuffer &upload);
     IOReturn launch(NVVideoBuffer &upload);
     IOReturn transfer(NVVideoPlanes &planes, NVVideoFlight &job);
-    IOReturn retire(uint32_t index, IOAccelEvent *slots);
+    IOReturn retire(uint32_t index, IOAccelEvent *slots, uint8_t *counts = nullptr);
 };
 
 void NVVideoDecoder::retireJobs() {
@@ -179,25 +180,23 @@ IOReturn NVVideoDecoder::transfer(NVVideoPlanes &planes, NVVideoFlight &job) {
     job.stamp = stamp.value;
     job.slot = state->slot();
     job.output->submit(frame + 1);
-    // Later submissions use speculative DPB state. Check every predecessor before publishing a result.
-    state->commit();
     ++frame;
     return kIOReturnSuccess;
 }
 
-IOReturn NVVideoDecoder::retire(uint32_t index, IOAccelEvent *slots) {
+IOReturn NVVideoDecoder::retire(uint32_t index, IOAccelEvent *slots, uint8_t *counts) {
     if (failed || index >= kNVVideoDepth)
         return kIOReturnBadArgument;
     const uint64_t end = retired + (index + kNVVideoDepth - retired % kNVVideoDepth) % kNVVideoDepth;
     if (end >= frame)
         return kIOReturnBadArgument;
-    if (generation != resetGeneration()) {
+    const uint32_t completed = copy->getCompletedStamp();
+    if (static_cast<int32_t>(completed - queue[index].stamp) < 0) {
+        if (!stateLost())
+            return kIOReturnNotReady;
         abortDecode();
         return kIOReturnAborted;
     }
-    const uint32_t completed = copy->getCompletedStamp();
-    if (static_cast<int32_t>(completed - queue[index].stamp) < 0)
-        return kIOReturnNotReady;
     for (; retired <= end; ++retired) {
         const unsigned current = retired % kNVVideoDepth;
         auto &job = queue[current];
@@ -207,15 +206,15 @@ IOReturn NVVideoDecoder::retire(uint32_t index, IOAccelEvent *slots) {
             abortDecode();
             return kIOReturnAborted;
         }
-        if (generation != resetGeneration()) {
+        if (stateLost()) {
             abortDecode();
             return kIOReturnAborted;
         }
-        if (!state->validReport(job.upload)) {
+        if (!state->validReport(job.upload, codec)) {
             abortDecode();
             return kIOReturnIOError;
         }
-        state->finish(dpb, accel->getGpuInfo().classes.clsCopy >= kClsCopyBlackwellB);
+        state->finish(dpb, accel->getGpuInfo().classes.clsCopy >= kClsCopyBlackwellB, counts);
         job.finishOutput(true);
         job.retire();
         accel->getEventMachine()->initEvent(&slots[current]);
@@ -223,9 +222,32 @@ IOReturn NVVideoDecoder::retire(uint32_t index, IOAccelEvent *slots) {
     return kIOReturnSuccess;
 }
 
-IOReturn NVVideoContext::retireDecode(uint32_t index) {
-    auto *slots = eventSlots(index);
-    return _decoder && slots ? _decoder->retire(index, slots) : kIOReturnBadArgument;
+IOReturn NVVideoContext::retireDecode(const NVVideoRequest &request) {
+    auto *slots = eventSlots(request.fenceIndex);
+    if (!_decoder ||
+        _decoder->failed ||
+        !slots ||
+        request.lumaResource ||
+        request.chromaResource ||
+        request.decodeHeaderBytes)
+        return kIOReturnBadArgument;
+    if (!_decoder->state->needsCounts()) {
+        if (request.inputResource || request.inputOffset || request.inputBytes || request.codec)
+            return kIOReturnBadArgument;
+        return _decoder->retire(request.fenceIndex, slots);
+    }
+    auto *task = OSDynamicCast(NVTask, getGPUTask());
+    NVVideoResource output;
+    if (!task ||
+        request.codec != kNVVideoCodecVP9 ||
+        request.inputBytes != sizeof(nvdec_vp9EntropyCounts_t) ||
+        (request.inputOffset & 4095U) ||
+        !output.prepareBuffer(*this, task, request.inputResource))
+        return kIOReturnBadArgument;
+    NVVideoMapping mapping(output, request.inputOffset, sizeof(nvdec_vp9EntropyCounts_t), true);
+    if (!mapping.bytes())
+        return kIOReturnBadArgument;
+    return _decoder->retire(request.fenceIndex, slots, mapping.bytes());
 }
 
 IOReturn NVVideoContext::decode(const NVVideoRequest &request) {
@@ -240,11 +262,13 @@ IOReturn NVVideoContext::decode(const NVVideoRequest &request) {
         !gpu.classes.clsCopy ||
         !nvVideoDecodeSupported(gpu.arch, gpu.classes.clsNvdec, request.codec) ||
         (_decoder && _decoder->codec != request.codec) ||
-        request.reserved ||
         (request.inputOffset & 4095U))
         return kIOReturnBadArgument;
     const auto header = NVVideoDecodeState::headerSize(request.codec);
-    if (!header || request.inputBytes <= header || request.inputBytes > header + kNVVideoMaxStream)
+    if (!header ||
+        request.decodeHeaderBytes != header ||
+        request.inputBytes <= header ||
+        request.inputBytes > header + kNVVideoMaxStream)
         return kIOReturnBadArgument;
     NVVideoResource input;
     NVVideoPlanes planes;
@@ -263,7 +287,7 @@ IOReturn NVVideoContext::decode(const NVVideoRequest &request) {
         }
     }
     auto &s = *_decoder;
-    if (s.generation != s.resetGeneration()) {
+    if (s.stateLost()) {
         s.abortDecode();
         return kIOReturnAborted;
     }
