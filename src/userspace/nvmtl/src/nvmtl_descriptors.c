@@ -7,7 +7,6 @@
 
 #include "nvmtl/nvmtl_hw.h"
 
-#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -52,6 +51,8 @@ _Static_assert(offsetof(NVMTLRootCbuf, grid_threads) == NV_ROOT_CBUF_GRID_THREAD
                "root cbuf grid_threads offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, grid_groups) == NV_ROOT_CBUF_GRID_GROUPS_OFFSET,
                "root cbuf grid_groups offset mismatch");
+_Static_assert(offsetof(NVMTLRootCbuf, mesh_grid_limit) == NV_ROOT_CBUF_MESH_GRID_LIMIT_OFFSET,
+               "root cbuf mesh grid limit offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, tg_threads) == NV_ROOT_CBUF_TG_THREADS_OFFSET,
                "root cbuf tg_threads offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, base_draw) == NV_ROOT_CBUF_BASE_DRAW_OFFSET,
@@ -1129,19 +1130,11 @@ void nvmtl_sampler_pack_tsc(const NVMTLDeviceInfo *dev, const NVMTLSamplerDesc *
     } else {
         TSC_E(out, NVA097, 1, CUBEMAP_INTERFACE_FILTERING, AUTO_SPAN_SEAM);
     }
-    switch (desc->reduction) {
-    case NVMTL_REDUCTION_MINIMUM:
-        TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_MINIMUM);
-        break;
-    case NVMTL_REDUCTION_MAXIMUM:
-        TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_MAXIMUM);
-        break;
-    default:
-        TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_NONE);
-        break;
-    }
-    // The hardware range is signed with five integer bits.
-    TSC_SF(out, NV9097, 1, MIP_LOD_BIAS, fmaxf(-16.0f, fminf(desc->lod_bias, 15.996f)));
+    if (desc->min_filter == NVMTL_FILTER_LINEAR &&
+        desc->mag_filter == NVMTL_FILTER_LINEAR &&
+        desc->mip_filter == NVMTL_MIP_FILTER_LINEAR)
+        TSC_U(out, NVB197, 1, REDUCTION_FILTER, desc->reduction_filter);
+    TSC_SF(out, NV9097, 1, MIP_LOD_BIAS, desc->lod_bias);
 
     if (desc->normalized_coords) {
         TSC_E(out, NVA097, 1, FLOAT_COORD_NORMALIZATION, USE_HEADER_SETTING);

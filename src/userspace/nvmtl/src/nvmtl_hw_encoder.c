@@ -202,17 +202,7 @@ enum {
 #define NVMTL_MME_DRAW_INDEXED_INDIRECT 1u
 #define NVMTL_MME_DRAW_MESH_INDIRECT 2u
 #define NVMTL_MME_SET_PRIV_REG 3u
-#define NVMTL_MME_ACCUMULATE_64 4u
-
-#define NVMTL_REPORT_FIELD(FIELD, VALUE) \
-    ((uint32_t)NV9097_SET_REPORT_SEMAPHORE_D_##FIELD##_##VALUE << DRF_LO(NV9097_SET_REPORT_SEMAPHORE_D_##FIELD))
-/* SET_REPORT_SEMAPHORE_D that writes a single 32-bit payload. */
-#define NVMTL_RELEASE_ONE_WORD                                          \
-    (NVMTL_REPORT_FIELD(OPERATION, RELEASE) |                           \
-     NVMTL_REPORT_FIELD(RELEASE, AFTER_ALL_PRECEEDING_WRITES_COMPLETE) | \
-     NVMTL_REPORT_FIELD(PIPELINE_LOCATION, ALL) |                       \
-     NVMTL_REPORT_FIELD(STRUCTURE_SIZE, ONE_WORD))
-_Static_assert(NVMTL_RELEASE_ONE_WORD == 0x1000f010u, "unexpected report layout");
+#define NVMTL_MME_VISIBILITY 4u
 
 static const uint32_t kMmeDrawIndirect[45] = {
     0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
@@ -230,14 +220,17 @@ static const uint32_t kMmeDrawIndexedIndirect[45] = {
     0x20200003u, 0x04c00000u, 0x306c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
-/* A MUL result has to go through a register: the MME cannot emit it from the same instruction. */
-static const uint32_t kMmeDrawMeshIndirect[57] = {
-    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00000003u, 0x1d180000u, 0x31c10300u, 0x00000003u, 0x1d280000u, 0x31c20300u,
-    0x00540003u, 0x00c00455u, 0x31c30300u, 0x6a20000fu, 0x18c00456u, 0x301c0300u, 0x00000007u, 0x18c00400u, 0x359c1f00u,
-    0x00000003u, 0x1d080000u, 0x31c00300u, 0x20d41403u, 0x02c00638u, 0x31c38300u, 0x6a201143u, 0x18c00638u, 0xf03c0300u,
-    0x20200003u, 0x01c00000u, 0x300c0300u, 0x00200000u, 0x80210000u, 0x307c0300u, 0x00d41100u, 0xc7310638u, 0xca129300u,
-    0x20200003u, 0x05c00000u, 0x304c0300u, 0x6a204000u, 0x200104dau, 0x706c0300u, 0x00d40003u, 0x18c00511u, 0x8e001300u,
-    0x00d43003u, 0x18c00426u, 0x318c0300u, 0x10d40003u, 0x18c00427u, 0x300c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u,
+/* Validate Y/Z before forming their 32-bit product, then check both halves of (Y * Z) * X before any root write. */
+static const uint32_t kMmeDrawMeshIndirect[] = {
+    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
+    0x00000003u, 0x1d280000u, 0x31c20300u, 0x00d4000fu, 0x18c00456u, 0x31c30300u, 0x00000007u, 0x18c00400u, 0x359c1f00u,
+    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00000003u, 0x18c00000u, 0x31c38300u, 0x0003ffffu, 0x1b480000u, 0x0e143b00u,
+    0x00000003u, 0x18c00400u, 0x128c7300u, 0x00000003u, 0x18c00000u, 0x0e151300u, 0x00000003u, 0x18614000u, 0x00a59b00u,
+    0x00000003u, 0x18c00400u, 0x30cc7700u, 0x00000003u, 0x18c02400u, 0x30bc7700u, 0x00000003u, 0x18c00010u, 0x31b68300u,
+    0x00000003u, 0x18c00400u, 0x1abc7300u, 0x20d41603u, 0x02c00638u, 0x08071300u, 0x6a201143u, 0x18c00638u, 0xf03c0300u,
+    0x20200003u, 0x01c00000u, 0x300c0300u, 0x6a401103u, 0x07c00638u, 0xca179300u, 0x00400003u, 0x0ec00000u, 0x0c781300u,
+    0x20200003u, 0x10c00000u, 0x30fc0300u, 0x00d44003u, 0x18c004dau, 0x718c0300u, 0x00d40003u, 0x18c00511u, 0xb18c0300u,
+    0x00d43003u, 0x18c00426u, 0x318c0300u, 0x10d40003u, 0x18c00427u, 0x30bc0300u, 0x00000003u, 0x18c00000u, 0x318c0301u,
     0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
@@ -249,13 +242,16 @@ static const uint32_t kMmeSetPrivReg[] = {
     0x00000003u, 0x18c00000u, 0x318c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
-/* Adds the 64-bit value at the first address to the one at the second. The last parameter is SET_REPORT_SEMAPHORE_D. */
-static const uint32_t kMmeAccumulate64[51] = {
-    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00000003u, 0x1d180000u, 0x31c10300u, 0x00540003u, 0x00c00455u, 0x31c20300u,
-    0x6a20000bu, 0x18c00456u, 0x301c0300u, 0x00000007u, 0x18c00400u, 0x359c1f00u, 0x00140003u, 0x1d080455u, 0x31c00300u,
-    0x20200003u, 0x03c00000u, 0x302c0300u, 0x00d4000bu, 0x18c00456u, 0x318c0300u, 0x00000007u, 0x18c00400u, 0x359c1f00u,
-    0x00000003u, 0x1d300000u, 0x31c28300u, 0x00140000u, 0xc14045b0u, 0x0a038300u, 0x20200003u, 0x03c00000u, 0x302c0300u,
-    0x20200003u, 0x04c00000u, 0x307c0300u, 0x10585b03u, 0x02504001u, 0x32348300u, 0x20200003u, 0x04c00000u, 0x308c0300u,
+/* MME2 reads the report and optional previous result, then releases two words without touching adjacent slots. */
+static const uint32_t kMmeVisibility[] = {
+    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00000003u, 0x1d180000u, 0x31c10300u, 0x00140003u, 0x1d280455u, 0x31c20300u,
+    0x20200003u, 0x01c00000u, 0x300c0300u, 0x00d4000bu, 0x18c00456u, 0x318c0300u, 0x00000007u, 0x18c00400u, 0x359c1f00u,
+    0x00000003u, 0x1d380000u, 0x31c30300u, 0x00000003u, 0x18c02002u, 0x705c7700u, 0x20340003u, 0x03c00455u, 0x302c0300u,
+    0x00d4000bu, 0x18c00456u, 0x318c0300u, 0x00000007u, 0x18c00400u, 0x359c1f00u, 0x00000003u, 0x1d480000u, 0x31c40300u,
+    0x00000003u, 0x18c02000u, 0xb04c7700u, 0x00000001u, 0x273b8000u, 0x10633b00u, 0x00000003u, 0x18c00000u, 0xb04c7700u,
+    0x00000001u, 0x27384000u, 0x10630300u, 0x00000003u, 0x18c02001u, 0x304c7700u, 0x00000003u, 0x18c00000u, 0x0e633b00u,
+    0x00000003u, 0x18c00000u, 0x0d834b00u, 0x00000003u, 0x18380000u, 0x72633300u, 0x20340003u, 0x03c005b0u, 0x302c0300u,
+    0xa0200003u, 0x18c00400u, 0x306c0300u, 0x10585b03u, 0x02584001u, 0x32350300u, 0xa0200003u, 0x18c00400u, 0x307c0300u,
     0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
@@ -303,7 +299,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
 
     const struct nv_device_info *nvdev = get_nv_dev(dev);
     struct nv_push p;
-    if (!push_begin(pb, 792u, &p)) {
+    if (!push_begin(pb, 732u + 5u + ARRAY_SIZE(kMmeVisibility), &p)) {
         return false;
     }
 
@@ -391,7 +387,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
             [NVMTL_MME_DRAW_INDEXED_INDIRECT] = {kMmeDrawIndexedIndirect, ARRAY_SIZE(kMmeDrawIndexedIndirect)},
             [NVMTL_MME_DRAW_MESH_INDIRECT] = {kMmeDrawMeshIndirect, ARRAY_SIZE(kMmeDrawMeshIndirect)},
             [NVMTL_MME_SET_PRIV_REG] = {kMmeSetPrivReg, ARRAY_SIZE(kMmeSetPrivReg)},
-            [NVMTL_MME_ACCUMULATE_64] = {kMmeAccumulate64, ARRAY_SIZE(kMmeAccumulate64)},
+            [NVMTL_MME_VISIBILITY] = {kMmeVisibility, ARRAY_SIZE(kMmeVisibility)},
         };
         uint32_t mme_pos = 0u;
         for (uint32_t i = 0u; i < ARRAY_SIZE(macros); ++i) {
@@ -1032,24 +1028,28 @@ bool nvmtl_emit_zcull_end(NVMTLPushBuf *pb, bool store) {
     return true;
 }
 
-bool nvmtl_emit_color_target_select(NVMTLPushBuf *pb, const uint8_t targets[NVMTL_MAX_COLOR_TARGETS], uint32_t count) {
-    struct nv_push p;
-    if (!pb || !count || count > NVMTL_MAX_COLOR_TARGETS || !push_begin(pb, 2u, &p))
-        return false;
-    P_IMMD(&p,
+static void emit_ct_select(struct nv_push *p, uint32_t count, const uint8_t *map) {
+    P_IMMD(p,
            NV9097,
            SET_CT_SELECT,
            {
-               .target_count = count,
-               .target0 = targets[0],
-               .target1 = targets[1],
-               .target2 = targets[2],
-               .target3 = targets[3],
-               .target4 = targets[4],
-               .target5 = targets[5],
-               .target6 = targets[6],
-               .target7 = targets[7],
+               .target_count = count ? count : 1u,
+               .target0 = map[0],
+               .target1 = map[1],
+               .target2 = map[2],
+               .target3 = map[3],
+               .target4 = map[4],
+               .target5 = map[5],
+               .target6 = map[6],
+               .target7 = map[7],
            });
+}
+
+bool nvmtl_emit_color_map(NVMTLPushBuf *pb, uint32_t count, const uint8_t *map) {
+    struct nv_push p;
+    if (!map || count > NVMTL_MAX_COLOR_TARGETS || !push_begin(pb, 2u, &p))
+        return false;
+    emit_ct_select(&p, count, map);
     push_end(pb, &p);
     return true;
 }
@@ -1097,20 +1097,8 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
     for (uint32_t i = 0; i < 4u; ++i) {
         P_INLINE_DATA(&p, positions[i]);
     }
-    P_IMMD(&p,
-           NV9097,
-           SET_CT_SELECT,
-           {
-               .target_count = color_count ? color_count : 1u,
-               .target0 = 0,
-               .target1 = 1,
-               .target2 = 2,
-               .target3 = 3,
-               .target4 = 4,
-               .target5 = 5,
-               .target6 = 6,
-               .target7 = 7,
-           });
+    static const uint8_t identity[NVMTL_MAX_COLOR_TARGETS] = {0, 1, 2, 3, 4, 5, 6, 7};
+    emit_ct_select(&p, color_count, identity);
 
     for (uint32_t i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
         const NVMTLColorAttachmentHW *att = &rp->color[i];
@@ -2993,14 +2981,13 @@ static bool emit_fill_buffer_bytes(NVMTLPushBuf *pb, uint64_t dst_va, uint64_t s
 }
 
 bool nvmtl_emit_fill_buffer(
-    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t dst_va, uint64_t size_bytes, uint32_t pattern) {
+    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t dst_va, uint64_t size_bytes, uint8_t value) {
     (void)dev;
     if (!pb || dst_va == 0u) {
         return false;
     }
 
-    // Unaligned ranges only occur for byte fills, whose pattern repeats in every byte.
-    const uint32_t fill32 = pattern;
+    uint32_t fill32 = (uint32_t)value * (UINT32_MAX / UINT8_MAX);
     if ((dst_va & 3u) != 0u && size_bytes > 0u) {
         uint64_t head = 4u - (dst_va & 3u);
         if (head > size_bytes) {
@@ -3870,6 +3857,30 @@ bool nvmtl_emit_render_transition(NVMTLPushBuf *pb, bool pass_invalidates_textur
     return true;
 }
 
+static void emit_mme_invalidate(const NVMTLDeviceInfo *dev, struct nv_push *p) {
+    // MME DMA reads bypass the graphics pipeline and need host-side ordering.
+    if (dev->cls_eng3d >= HOPPER_A) {
+        P_IMMD_WORD(p, NVC86F, WFI, SCOPE_ALL);
+        P_MTHD(p, NVC86F, MEM_OP_A);
+        P_NVC86F_MEM_OP_A(p, {});
+        P_NVC86F_MEM_OP_B(p, 0u);
+        P_NVC86F_MEM_OP_C(p, {.membar_type = 0u});
+        P_NVC86F_MEM_OP_D(p, {.operation = OPERATION_MEMBAR});
+    } else {
+        __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0u);
+        P_IMMD(p, NVC597, MME_DMA_SYSMEMBAR, 0u);
+    }
+}
+
+bool nvmtl_emit_render_queue_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
+    struct nv_push p;
+    if (!dev || !nvmtl_emit_render_transition(pb, false) || !push_begin(pb, 6u, &p))
+        return false;
+    emit_mme_invalidate(dev, &p);
+    push_end(pb, &p);
+    return true;
+}
+
 bool nvmtl_emit_render_stage_barrier(const NVMTLDeviceInfo *dev,
                                      NVMTLPushBuf *pb,
                                      uint32_t after_stages,
@@ -4007,10 +4018,7 @@ bool nvmtl_emit_fence_acquire(const NVMTLDeviceInfo *dev,
     const int subc = (engine == NVMTL_FENCE_ENGINE_GRAPHICS)  ? SUBC_NV9097
                      : (engine == NVMTL_FENCE_ENGINE_COMPUTE) ? SUBC_NV90C0
                                                               : SUBC_NV90B5;
-    const bool has_hopper_gpfifo =
-        (dev->cls_gpfifo >= HOPPER_CHANNEL_GPFIFO_A) || (dev->cls_gpfifo == 0u && dev->cls_eng3d >= HOPPER_A);
-
-    if (has_hopper_gpfifo) {
+    if (dev->cls_gpfifo >= HOPPER_CHANNEL_GPFIFO_A) {
         __push_mthd(&p, subc, NVC86F_SEM_ADDR_LO);
         P_NVC86F_SEM_ADDR_LO(&p, (uint32_t)((sem_va & UINT32_MAX) >> 2));
         P_NVC86F_SEM_ADDR_HI(&p, (uint32_t)(sem_va >> 32));
@@ -4064,13 +4072,13 @@ bool nvmtl_emit_occlusion_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
 }
 
 bool nvmtl_emit_occlusion_end(
-    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t scratch_va, uint64_t dst_va, bool accumulate) {
-    if (!dev || !pb || scratch_va == 0u || dst_va == 0u || (accumulate && dev->cls_eng3d < TURING_A)) {
+    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t scratch_va, uint64_t dst_va, bool boolean, bool accumulate) {
+    if (!dev || !pb || !scratch_va || !dst_va || (dst_va & (sizeof(uint64_t) - 1u))) {
         return false;
     }
 
     struct nv_push p;
-    if (!push_begin(pb, 20u, &p)) {
+    if (!push_begin(pb, 24u, &p)) {
         return false;
     }
 
@@ -4089,23 +4097,17 @@ bool nvmtl_emit_occlusion_end(
                                         .flush_disable = FLUSH_DISABLE_FALSE,
                                     });
     P_IMMD(&p, NV9097, WAIT_FOR_IDLE, 0u);
-    if (accumulate) {
-        /* The macro reads through the front end, which does not wait for the report without a host reference. */
-        __push_immd(&p, SUBC_NV9097, NV906F_SET_REFERENCE, 0u);
-        P_IMMD(&p, NVC597, MME_DMA_SYSMEMBAR, 0u);
-        P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_ACCUMULATE_64));
-        P_INLINE_DATA(&p, (uint32_t)(scratch_va >> 32));
-        P_INLINE_DATA(&p, (uint32_t)scratch_va);
-        P_INLINE_DATA(&p, (uint32_t)(dst_va >> 32));
-        P_INLINE_DATA(&p, (uint32_t)dst_va);
-        P_INLINE_DATA(&p, NVMTL_RELEASE_ONE_WORD);
-        push_end(pb, &p);
-        return true;
-    }
-    push_end(pb, &p);
 
-    // Copy only the 8-byte 64-bit pixel count so adjacent 8-byte query slots stay intact.
-    return nvmtl_emit_copy_buffer(dev, pb, scratch_va, dst_va, 8u);
+    emit_mme_invalidate(dev, &p);
+    P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_VISIBILITY));
+    P_INLINE_DATA(&p, (uint32_t)(scratch_va >> 32));
+    P_INLINE_DATA(&p, (uint32_t)scratch_va);
+    P_INLINE_DATA(&p, (uint32_t)(dst_va >> 32));
+    P_INLINE_DATA(&p, (uint32_t)dst_va);
+    P_INLINE_DATA(&p, boolean);
+    P_INLINE_DATA(&p, accumulate);
+    push_end(pb, &p);
+    return true;
 }
 
 bool nvmtl_emit_timestamp_3d(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t report_va, bool barrier) {
@@ -4250,8 +4252,11 @@ bool nvmtl_emit_indirect_push_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *
         return false;
     }
 
+    const bool has_hopper_gpfifo = dev->cls_gpfifo >= HOPPER_CHANNEL_GPFIFO_A;
+    // Two invalidates, the engine wait and two MEM_OP packets. P_IMMD can take two dwords.
+    const size_t max_dw = 4u + (has_hopper_gpfifo ? 1u : 3u) + 2u * 5u;
     struct nv_push p;
-    if (!push_begin(pb, 36u, &p)) {
+    if (!push_begin(pb, max_dw, &p)) {
         return false;
     }
 
@@ -4264,11 +4269,6 @@ bool nvmtl_emit_indirect_push_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *
                .flush_data = FLUSH_DATA_TRUE,
            });
     P_IMMD(&p, NVB1C0, INVALIDATE_SKED_CACHES, 0u);
-
-    const bool has_hopper_gpfifo =
-        (dev->cls_gpfifo >= HOPPER_CHANNEL_GPFIFO_A) || (dev->cls_gpfifo == 0u && dev->cls_eng3d >= HOPPER_A);
-    const bool has_blackwell_gpfifo =
-        (dev->cls_gpfifo >= BLACKWELL_CHANNEL_GPFIFO_A) || (dev->cls_gpfifo == 0u && dev->cls_eng3d >= BLACKWELL_A);
 
     if (has_hopper_gpfifo) {
         P_IMMD_WORD(&p, NVC86F, WFI, SCOPE_ALL);
@@ -4283,13 +4283,13 @@ bool nvmtl_emit_indirect_push_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *
     P_NVC86F_MEM_OP_B(&p, 0u);
     P_NVC86F_MEM_OP_C(&p, {.membar_type = 0u});
     P_NVC86F_MEM_OP_D(&p, {.operation = NVC86F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY});
-    if (!has_blackwell_gpfifo) {
-        P_MTHD(&p, NVC86F, MEM_OP_A);
-        P_NVC86F_MEM_OP_A(&p, {});
-        P_NVC86F_MEM_OP_B(&p, 0u);
-        P_NVC86F_MEM_OP_C(&p, {.membar_type = 0u});
-        P_NVC86F_MEM_OP_D(&p, {.operation = OPERATION_MEMBAR});
-    }
+
+    // The host fetch must observe writes to generated pushbuffers in system memory.
+    P_MTHD(&p, NVC86F, MEM_OP_A);
+    P_NVC86F_MEM_OP_A(&p, {});
+    P_NVC86F_MEM_OP_B(&p, 0u);
+    P_NVC86F_MEM_OP_C(&p, {.membar_type = 0u});
+    P_NVC86F_MEM_OP_D(&p, {.operation = OPERATION_MEMBAR});
 
     push_end(pb, &p);
     return true;

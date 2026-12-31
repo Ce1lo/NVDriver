@@ -7,12 +7,24 @@
 
 #import "NVMTLRenderPass.hpp"
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <algorithm>
 #include <cmath>
 
-static bool readFlag(id object, SEL selector) {
-    return [object respondsToSelector:selector] && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(object, selector);
+@protocol NVMTLAttachmentArray
+- (id)_descriptorAtIndex:(NSUInteger)index;
+@end
+
+static Class attachmentArrayClass(const char *name) {
+    Class cls = objc_lookUpClass(name);
+    SEL selector = @selector(_descriptorAtIndex:);
+    Method method = class_getInstanceMethod(cls, selector);
+    const char *type = method ? method_getTypeEncoding(method) : nullptr;
+    // The public array superclass may supply an abstract implementation.
+    return type && !strcmp(type, "@24@0:8Q16") && method != class_getInstanceMethod(class_getSuperclass(cls), selector)
+               ? cls
+               : Nil;
 }
 
 struct NVMTLSubresource {
@@ -100,7 +112,15 @@ static NVMTLLoadAction toHwLoadAction(MTLLoadAction action) {
         return NVMTL_LOAD_LOAD;
     case MTLLoadActionClear:
         return NVMTL_LOAD_CLEAR;
+    case MTLLoadActionDontCare:
+        return NVMTL_LOAD_DONT_CARE;
     default:
+#ifdef DEBUG
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSLog(@"NVMTLDriver unknown load action %#lx", (unsigned long)action);
+        });
+#endif
         return NVMTL_LOAD_DONT_CARE;
     }
 }
@@ -121,14 +141,10 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
         [cmdBuf markPushBufferError];
         return nullptr;
     }
-    static const SEL yInvert = sel_registerName("yInvert");
     auto &rp = pass->hw;
     rp.layer_count = static_cast<uint32_t>(std::max<NSUInteger>(1u, descriptor.renderTargetArrayLength));
-    auto attach = [&](MTLRenderPassAttachmentDescriptor *att,
-                      id<MTLTexture> view,
-                      Attachment &slot,
-                      NVMTLSubresource &src) {
-        if (!src.select(view, att.level, att.slice, att.depthPlane, rp.layer_count) ||
+    auto attach = [&](MTLRenderPassAttachmentDescriptor *att, Attachment &slot, NVMTLSubresource &src) {
+        if (!src.select(att.texture, att.level, att.slice, att.depthPlane, rp.layer_count) ||
             (rp.sample_count && rp.sample_count != src.texture.sampleCount) ||
             descriptor.renderTargetWidth > src.width ||
             descriptor.renderTargetHeight > src.height) {
@@ -139,24 +155,26 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
         rp.render_height = rp.render_height ? std::min(rp.render_height, src.height) : src.height;
         slot.texture = src.texture;
         slot.store = att.storeAction;
-        // The other resolve fields mean nothing without a texture, and most passes have none.
-        if (id<MTLTexture> resolve = att.resolveTexture)
-            slot.resolve = ResolveTarget {resolve,
-                                          att.resolveLevel,
-                                          att.resolveSlice,
-                                          att.resolveDepthPlane,
-                                          readFlag(att, yInvert),
-                                          false};
+        slot.resolve = ResolveTarget {att.resolveTexture,
+                                      att.resolveLevel,
+                                      att.resolveSlice,
+                                      att.resolveDepthPlane,
+                                      nvmtl_optional_flag(att, sel_registerName("yInvert")),
+                                      false};
         return true;
     };
-    MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
+    auto *colors = descriptor.colorAttachments;
+    static Class const passClass = objc_lookUpClass("MTLRenderPassDescriptorInternal");
+    static Class const colorClass = attachmentArrayClass("MTLRenderPassColorAttachmentDescriptorArrayInternal");
+    const bool internal =
+        colorClass && object_getClass(descriptor) == passClass && object_getClass(colors) == colorClass;
     for (uint32_t i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
-        MTLRenderPassColorAttachmentDescriptor *att = nvmtl_existing_attachment(colors, i);
-        id<MTLTexture> view = att.texture;
-        if (!view)
+        MTLRenderPassColorAttachmentDescriptor *att =
+            internal ? [(id<NVMTLAttachmentArray>)colors _descriptorAtIndex:i] : colors[i];
+        if (!att.texture)
             continue;
         NVMTLSubresource src {};
-        if (!attach(att, view, pass->color[i], src))
+        if (!attach(att, pass->color[i], src))
             return nullptr;
         src.bindColor(rp, i);
         auto &dst = rp.color[i];
@@ -168,11 +186,11 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
         dst.clear_color[3] = clear.alpha;
     }
     auto &ds = rp.depth_stencil;
-    MTLRenderPassDepthAttachmentDescriptor *datt = descriptor.depthAttachment;
-    if (id<MTLTexture> view = datt.texture) {
+    auto *datt = descriptor.depthAttachment;
+    if (datt.texture) {
         NVMTLSubresource src {};
         NVMTLFormatInfo fmt {};
-        if (!attach(datt, view, pass->depth, src) ||
+        if (!attach(datt, pass->depth, src) ||
             !nvmtl_format_lookup_for_device(dev.hwInfo, src.texture.pixelFormat, &fmt) ||
             !fmt.is_depth)
             return nullptr;
@@ -181,11 +199,11 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
         ds.clear_depth = static_cast<float>(datt.clearDepth);
         pass->depthFilter = datt.depthResolveFilter;
     }
-    MTLRenderPassStencilAttachmentDescriptor *satt = descriptor.stencilAttachment;
-    if (id<MTLTexture> view = satt.texture) {
+    auto *satt = descriptor.stencilAttachment;
+    if (satt.texture) {
         NVMTLSubresource src {};
         NVMTLFormatInfo fmt {};
-        if (!attach(satt, view, pass->stencil, src) ||
+        if (!attach(satt, pass->stencil, src) ||
             !nvmtl_format_lookup_for_device(dev.hwInfo, src.texture.pixelFormat, &fmt) ||
             !fmt.is_stencil)
             return nullptr;
@@ -232,15 +250,27 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
     }
     pass->visibilityBuffer = descriptor.visibilityResultBuffer;
     if (@available(macOS 26.0, *)) {
-        pass->visibilityAccumulate = descriptor.visibilityResultType == MTLVisibilityResultTypeAccumulate;
+        const auto type = descriptor.visibilityResultType;
+        if (type != MTLVisibilityResultTypeReset && type != MTLVisibilityResultTypeAccumulate) {
+#ifdef DEBUG
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                NSLog(@"NVMTLDriver unknown visibility result type %#lx", (unsigned long)type);
+            });
+#endif
+            return nullptr;
+        }
+        pass->accumulateVisibility = type == MTLVisibilityResultTypeAccumulate;
+        pass->supportsColorMapping = descriptor.supportColorAttachmentMapping;
     }
-    static const SEL openGLModeEnabled = sel_registerName("openGLModeEnabled");
-    pass->openGLMode = readFlag(descriptor, openGLModeEnabled);
-    static const SEL pointCoordYFlipEnabled = sel_registerName("pointCoordYFlipEnabled");
-    pass->pointCoordYFlip = readFlag(descriptor, pointCoordYFlipEnabled);
+    pass->openGLMode = nvmtl_optional_flag(descriptor, sel_registerName("openGLModeEnabled"));
+    pass->pointCoordYFlip = nvmtl_optional_flag(descriptor, sel_registerName("pointCoordYFlipEnabled"));
     MTLRenderPassSampleBufferAttachmentDescriptorArray *buffers = descriptor.sampleBufferAttachments;
+    static Class const sampleClass = attachmentArrayClass("MTLRenderPassSampleBufferAttachmentDescriptorArrayInternal");
+    const bool peekSamples = sampleClass && object_getClass(buffers) == sampleClass;
     for (NSUInteger i = 0; i < kNVMTLMaxSampleAttachments; ++i) {
-        auto *att = nvmtl_existing_attachment(buffers, i);
+        MTLRenderPassSampleBufferAttachmentDescriptor *att =
+            peekSamples ? [(id<NVMTLAttachmentArray>)buffers _descriptorAtIndex:i] : buffers[i];
         if (![att.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]])
             continue;
         SampleAttachment sample {static_cast<NVMTLCounterSampleBuffer *>(att.sampleBuffer),
@@ -384,7 +414,8 @@ bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, bool parallel) {
     else if (ds.has_stencil && ds.gpu_va == ds.stencil_gpu_va)
         ds.is_compressed &= ds.stencil_is_compressed;
     if (visibilityBuffer)
-        [cmdBuf trackResource:visibilityBuffer access:kNVMTLResAccessWrite];
+        [cmdBuf trackResource:visibilityBuffer
+                       access:accumulateVisibility ? kNVMTLResAccessReadWrite : kNVMTLResAccessWrite];
 
     for (const auto &sample : samples)
         [cmdBuf trackResource:sample.buffer access:kNVMTLResAccessWrite];

@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 134u
+#define NVAIR_CODEGEN_REVISION 140u
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -42,6 +42,7 @@ extern "C" {
 #define NV_ROOT_CBUF_MAX_TG_BUFFERS 31u
 #define NV_ROOT_CBUF_GRID_THREADS_OFFSET 0x440u
 #define NV_ROOT_CBUF_GRID_GROUPS_OFFSET 0x450u
+#define NV_ROOT_CBUF_MESH_GRID_LIMIT_OFFSET 0x45Cu
 #define NV_ROOT_CBUF_TG_THREADS_OFFSET 0x460u
 #define NV_ROOT_CBUF_BASE_DRAW_OFFSET 0x470u
 #define NV_ROOT_CBUF_SAMPLE_LOCS_OFFSET 0x480u
@@ -61,17 +62,6 @@ extern "C" {
 #define NVAIR_ATTRIBUTE_STRIDE_DYNAMIC UINT32_MAX
 #define NV_MAX_HW_CBUFS 7u
 #define NV_HW_CBUF_MAX_BYTES 65536u
-
-// Tensor descriptor: the address of the first element, the element size in bits, and a pair of 64-bit values with the
-// extent and the stride in elements of each dimension. The innermost dimension comes first.
-#define NV_TENSOR_DATA_OFFSET 0u
-#define NV_TENSOR_BITS_OFFSET 8u
-#define NV_TENSOR_DIMS_OFFSET 16u
-#define NV_TENSOR_DIM_BYTES 16u
-#define NV_TENSOR_DIM_EXTENT 0u
-#define NV_TENSOR_DIM_STRIDE 8u
-#define NV_TENSOR_MAX_RANK 16u
-#define NV_TENSOR_MAX_BYTES (NV_TENSOR_DIMS_OFFSET + NV_TENSOR_MAX_RANK * NV_TENSOR_DIM_BYTES)
 
 // One binding per root slot plus the object payload.
 #define NVAIR_MAX_BINDINGS                                                                                             \
@@ -104,12 +94,22 @@ typedef struct NVAirIcbHeader {
     uint32_t command_types;
     uint32_t max_count;
     uint32_t slot_bytes;
+    uint32_t max_tg_bindings;
+    uint32_t inherit_pipeline;
+    uint32_t inherit_buffers;
+    uint32_t max_kernel_bindings;
+    uint32_t max_vertex_bindings;
+    uint32_t max_fragment_bindings;
 } NVAirIcbHeader;
 
 #define NV_ICB_HEADER_MAGIC 0x4E564943u
 #define NV_ICB_HEADER_BYTES 0x100u
+#define NV_ICB_ALLOW_DRAW (1u << 0)
+#define NV_ICB_ALLOW_DRAW_INDEXED (1u << 1)
 #define NV_ICB_ALLOW_PATCH (1u << 2)
 #define NV_ICB_ALLOW_PATCH_INDEXED (1u << 3)
+#define NV_ICB_ALLOW_DISPATCH_GROUPS (1u << 5)
+#define NV_ICB_ALLOW_DISPATCH_THREADS (1u << 6)
 #define NV_ICB_SLOT_BYTES 0x400u
 #define NV_ICB_SLOT_SHIFT 10u
 
@@ -120,6 +120,8 @@ typedef struct NVAirIcbHeader {
 #define NV_ICB_CMD_DISPATCH_THREADS 4u
 #define NV_ICB_CMD_PATCH 5u
 #define NV_ICB_CMD_PATCH_INDEXED 6u
+// Shared by CPU and shader recorders. Only a reset permits another command in this slot.
+#define NV_ICB_CMD_REJECTED UINT32_MAX
 
 #define NV_ICB_FLAG_BARRIER (1u << 0)
 #define NV_ICB_FLAG_HAS_PIPELINE (1u << 1)

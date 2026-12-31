@@ -233,6 +233,7 @@ def make_obj_path(obj_root: Path, rel_src: str) -> Path:
 def build_jobs(
     label: str,
     jobs: list[tuple[Path, Path, list[str], tuple[Path, ...]]],
+    nv_version: str,
     max_workers: int,
     verbose: bool,
 ) -> list[Path]:
@@ -245,7 +246,8 @@ def build_jobs(
         src, obj, cmd, extra_deps = job
         obj.parent.mkdir(parents=True, exist_ok=True)
         sig_path = obj.with_suffix(".o.sig")
-        hasher = hashlib.sha256("\0".join(cmd).encode("utf-8"))
+        # An OGKM update can change shared headers without touching their consumers.
+        hasher = hashlib.sha256("\0".join([nv_version, *cmd]).encode("utf-8"))
         for dep in extra_deps:
             hasher.update(b"\0")
             hasher.update(hashlib.sha256(dep.read_bytes()).digest())
@@ -611,7 +613,7 @@ def build_nvrm_core(
     if tgp_bridge.is_file():
         tgp_obj = obj_dir / "nvrm_tgp_bridge.o"
         jobs.append((tgp_bridge, tgp_obj, [cc, *base_flags, "-c", str(tgp_bridge), "-o", str(tgp_obj)], ()))
-    objs = build_jobs("OGKM-NVRM", jobs, jobs_n, verbose)
+    objs = build_jobs("OGKM-NVRM", jobs, nv_version, jobs_n, verbose)
     archive_objects(ar, ranlib, out_lib, objs)
     return out_lib
 
@@ -758,7 +760,7 @@ def build_nvkms_core(
         obj = obj_dir / f"{asm.stem}.o"
         jobs.append((asm, obj, [cc, *asm_flags, str(asm), "-o", str(obj)], (xz_path,)))
 
-    objs = build_jobs("OGKM-NVKMS", jobs, jobs_n, verbose)
+    objs = build_jobs("OGKM-NVKMS", jobs, nv_version, jobs_n, verbose)
     archive_objects(ar, ranlib, out_lib, objs)
     return out_lib
 

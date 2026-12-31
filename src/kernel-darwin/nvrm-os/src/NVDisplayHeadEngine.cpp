@@ -975,8 +975,10 @@ IOReturn NVDisplayHeadController::reconcile(
         return kIOReturnNotReady;
     }
 
-    if (sink.internal && !NVRMOpenRegistry::nvkmsOwnsPanel(_adapter, sink.display)) {
-        return kIOReturnNotReady;
+    if (sink.internal) {
+        const auto route = NVRMOpenRegistry::nvkmsPanelRoute(_adapter, sink.display);
+        if (route != MUX_STATE_DISCRETE)
+            return change == HeadChange::Power && route == MUX_STATE_INTEGRATED ? kIOReturnNoDevice : kIOReturnNotReady;
     }
     NVScopedLock flipGuard(_adapter->displayFlipLock);
     auto &head = _adapter->heads[_headIndex];
@@ -1361,17 +1363,28 @@ IOReturn NVDisplayHeadController::replay(NVDisplaySink sink, NVHeadTeardownHandl
     return sink.display && mode ? reconcile(sink, *mode, _depth, td) : kIOReturnSuccess;
 }
 
+bool NVDisplayHeadController::deferReplay(bool connected) {
+    // Admit the next hotplug even when wake could not allocate or resolve a snapshot.
+    _dpmsOff = false;
+    if (!connected || !current())
+        return false;
+    NVScopedLock guard(_adapter->displayFlipLock);
+    _adapter->heads[_headIndex].replayFailed = true;
+    return true;
+}
+
 IOReturn NVDisplayHeadController::applyDpms(NVDisplaySink sink, bool dpmsOff, NVHeadTeardownHandles &td) {
+    const bool previous = _dpmsOff;
     _dpmsOff = dpmsOff;
     const auto *mode = current();
-    if (!sink.display || !mode) {
-        return kIOReturnSuccess;
+    const auto rc = sink.display && mode ? reconcile(sink, *mode, _depth, td, HeadChange::Power) : kIOReturnSuccess;
+    if (dpmsOff && rc != kIOReturnSuccess) {
+        _dpmsOff = previous;
+        return rc;
     }
-    const auto rc = reconcile(sink, *mode, _depth, td, HeadChange::Power);
-    if (!dpmsOff && rc != kIOReturnSuccess) {
-        NVScopedLock guard(_adapter->displayFlipLock);
-        _adapter->heads[_headIndex].replayFailed = true;
-    }
+    // A blank request supersedes the previous wake, even if the head is already blank.
+    NVScopedLock guard(_adapter->displayFlipLock);
+    _adapter->heads[_headIndex].replayFailed = !dpmsOff && rc != kIOReturnSuccess;
     return rc;
 }
 
@@ -1500,7 +1513,7 @@ IOReturn NVDisplayHeadController::setWsaaState(NvKmsKapiDisplay display, uint32_
     }
     case kIOWSAA_Accelerated:
     case kIOWSAA_To_Accelerated:
-        if (_adapter->displayOnly)
+        if (__atomic_load_n(&_adapter->displayOnly, __ATOMIC_ACQUIRE))
             return kIOReturnUnsupported;
         break;
     case kIOWSAA_Sleep:
@@ -1552,6 +1565,22 @@ void NVDisplayHeadController::applyScanoutPitch(NvKmsKapiDisplay display,
 bool NVDisplayHeadController::isVrrSupported() const {
     NVScopedLock guard(_adapter->displayFlipLock);
     return _adapter->heads[_headIndex].vrrSupported();
+}
+
+bool NVDisplayHeadController::disableAcceleration() {
+    auto caps = _output.caps();
+    caps.vrr = NVRMVrrRange {};
+    caps.hdrDepths = 0;
+    _output.update(caps);
+    _hdr = HdrState {};
+    NVScopedLock guard(_adapter->displayFlipLock);
+    auto &head = _adapter->heads[_headIndex];
+    head.setVrrSupported(false, false);
+    const bool reconcile = head.cpuApertureOptional || head.vrrPending();
+    // Require a CPU aperture on the replacement scanout, not on the outgoing accelerated mode.
+    head.cpuApertureOptional = false;
+    _wsaaState = kIOWSAA_Unaccelerated;
+    return reconcile;
 }
 
 void NVDisplayHeadController::setVrrSupported(bool supported, bool newSink) {

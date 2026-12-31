@@ -68,7 +68,8 @@ struct NVMTLRenderPass {
     MTLMultisampleDepthResolveFilter depthFilter {};
     MTLMultisampleStencilResolveFilter stencilFilter {};
     id<MTLBuffer> visibilityBuffer {};
-    bool visibilityAccumulate = false;
+    bool accumulateVisibility {};
+    bool supportsColorMapping {};
     bool zcullCandidate {};
     bool openGLMode {};
     bool pointCoordYFlip {};

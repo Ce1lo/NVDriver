@@ -57,8 +57,8 @@ jobs:
         with:
           p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
           p12-password: ${{ secrets.CERTIFICATES_P12_PASSWORD }}
-      - run: xcodebuild -jobs 1 -alltargets -configuration Debug SIGNING_IDENTITY="$SIGNING_IDENTITY"
-      - run: xcodebuild -jobs 1 -alltargets -configuration Release SIGNING_IDENTITY="$SIGNING_IDENTITY"
+      - run: xcodebuild -alltargets -configuration Debug -parallelizeTargets -hideShellScriptEnvironment SIGNING_IDENTITY="$SIGNING_IDENTITY"
+      - run: xcodebuild -alltargets -configuration Release -parallelizeTargets -hideShellScriptEnvironment SIGNING_IDENTITY="$SIGNING_IDENTITY"
       - name: Package NVDriver
         run: |
           set -euo pipefail

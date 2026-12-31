@@ -347,8 +347,6 @@ static void attachRuntimeMetalProtocols(void) {
     attachProtocolByName("NVMTLRenderPipelineState", "MTLRenderPipelineStateSPI");
     attachProtocolByName("NVMTLComputePipelineState", "MTLComputePipelineState");
     attachProtocolByName("NVMTLComputePipelineState", "MTLComputePipelineStateSPI");
-    attachProtocolByName("NVMTLLibrary", "MTLLibrary");
-    attachProtocolByName("NVMTLLibrary", "MTLLibrarySPI");
     attachProtocolByName("NVMTLFunction", "MTLFunction");
     attachProtocolByName("NVMTLFunction", "MTLFunctionSPI");
     attachProtocolByName("NVMTLBinaryArchive", "MTLBinaryArchive");
@@ -2552,11 +2550,22 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (BOOL)supportsShaderBarycentricCoordinates {
     return YES;
 }
+- (BOOL)areBarycentricCoordsSupported {
+    return [self supportsShaderBarycentricCoordinates];
+}
 - (BOOL)supportsCustomBorderColor {
     return YES;
 }
 - (BOOL)supportsSamplerAddressModeClampToHalfBorder {
     return YES;
+}
+- (BOOL)supportsSamplerReductionMode {
+    if (@available(macOS 26.0, *))
+        return YES;
+    return NO;
+}
+- (NSUInteger)samplerReductionModeSupport {
+    return [self supportsSamplerReductionMode];
 }
 - (BOOL)supportsQueryTextureLOD {
     return YES;
@@ -2997,6 +3006,34 @@ static bool copySurfaceRows(IOSurfaceRef surface,
                                              (MTLIndirectCommandBufferDescriptor *)descriptor
                                                                 maxCommandCount:(NSUInteger)maxCount
                                                                         options:(MTLResourceOptions)options {
+    if (descriptor.maxKernelBufferBindCount > NV_ROOT_CBUF_MAX_BUFFERS ||
+        descriptor.maxVertexBufferBindCount > NV_ROOT_CBUF_MAX_BUFFERS ||
+        descriptor.maxFragmentBufferBindCount > NV_ROOT_CBUF_MAX_BUFFERS)
+        return nil;
+    if (@available(macOS 14.0, *)) {
+        if (descriptor.maxKernelThreadgroupMemoryBindCount > NV_ROOT_CBUF_MAX_TG_BUFFERS ||
+            (descriptor.commandTypes &
+             (MTLIndirectCommandTypeDrawMeshThreadgroups | MTLIndirectCommandTypeDrawMeshThreads)))
+            return nil;
+    }
+    if (@available(macOS 26.0, *)) {
+        // Replay emits the parent encoder's raster and depth state once for the entire range.
+        if (!descriptor.inheritDepthStencilState ||
+            !descriptor.inheritDepthBias ||
+            !descriptor.inheritDepthClipMode ||
+            !descriptor.inheritCullMode ||
+            !descriptor.inheritFrontFacingWinding ||
+            !descriptor.inheritTriangleFillMode ||
+            descriptor.supportColorAttachmentMapping) {
+#ifdef DEBUG
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                NSLog(@"NVMTLDriver rejected an ICB requesting per-command render state or color attachment mapping");
+            });
+#endif
+            return nil;
+        }
+    }
     return static_cast<id<MTLIndirectCommandBuffer>>([[NVMTLIndirectCommandBuffer alloc] initWithDevice:self
                                                                                              descriptor:descriptor
                                                                                         maxCommandCount:maxCount
@@ -3037,9 +3074,6 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 NSData *extractLibraryContainerData(id<MTLLibrary> library) {
     if (!library) {
         return nil;
-    }
-    if ([library isKindOfClass:[NVMTLLibrary class]]) {
-        return static_cast<NVMTLLibrary *>(library).metallibData;
     }
     SEL ldcSel = sel_registerName("libraryDataContents");
     if ([library respondsToSelector:ldcSel]) {
@@ -3501,10 +3535,8 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
                                                                          name:name
                                                                         stage:stage
                                                                   bitcodeData:airData
-                                                                   isMetallib:NO
                                                                        isGLIR:YES
-                                                            inputsDescription:inputsData
-                                                            functionConstants:nullptr]);
+                                                            inputsDescription:inputsData]);
 }
 
 - (nullable id<MTLFunction>)newFunctionWithGLCoreIR:(void *)ir functionType:(MTLFunctionType)functionType {

@@ -1194,7 +1194,6 @@ static IOReturn resumeDisplays(NVScopedLock &pmGuard, NVRMOpenAdapter *requester
             if (auto *fb = head.framebuffer) {
                 fb->retain();
                 heads[count++] = fb;
-                fb->clearTopologyAssignment();
             }
         }
         markNvkmsDeviceReady(adapter);
@@ -1867,66 +1866,118 @@ static IOPMPowerState kNVRMOpenPowerStates[2] {
 };
 
 IOService *NVRMOpen::probe(IOService *provider, SInt32 *score) {
-    int disableFlag = 0;
-    if (PE_parse_boot_argn("-nvrmoff", &disableFlag, sizeof(disableFlag))) {
+    if (PE_parse_boot_argn("-nvrmoff", nullptr, 0) || !OSDynamicCast(IOPCIDevice, provider)) {
         return nullptr;
-    }
-
-    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
-    if (pci == nullptr) {
-        return nullptr;
-    }
-
-    const uint16_t vendorId = pci->configRead16(kIOPCIConfigVendorID);
-    const uint8_t baseCls = pci->configRead8(kIOPCIConfigClassCode + 2);
-    if (vendorId != kNVIDIAPciVendorId || baseCls != 0x03) {
-        return nullptr;
-    }
-
-    if (score != nullptr) {
-        *score = 60000;
     }
     return super::probe(provider, score);
+}
+
+IOPCIDevice *NVRMOpenRegistry::copyDisplayAudioFunction(IOPCIDevice *gpu) {
+    if (!gpu || gpu->getFunctionNumber() != 0 || !gpu->getProvider())
+        return nullptr;
+    OSIterator *siblings = gpu->getProvider()->getChildIterator(gIOServicePlane);
+    if (!siblings)
+        return nullptr;
+    IOPCIDevice *result = nullptr;
+    while (auto *entry = siblings->getNextObject()) {
+        auto *audio = OSDynamicCast(IOPCIDevice, entry);
+        if (!audio ||
+            audio->getFunctionNumber() != 1 ||
+            audio->getBusNumber() != gpu->getBusNumber() ||
+            audio->getDeviceNumber() != gpu->getDeviceNumber() ||
+            audio->isInactive())
+            continue;
+        audio->retain();
+        result = audio;
+        break;
+    }
+    siblings->release();
+    return result;
+}
+
+NVRMDisplayAudioPower NVRMOpenRegistry::queryDisplayAudioPower(IOPCIDevice *audio, NvKmsKapiDisplay display) {
+    if (!audio || !display || !gRegistryLock)
+        return NVRMDisplayAudioPower::On;
+    NVScopedLock guard(gRegistryLock);
+    for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
+        NVRMOpenAdapter *adapter = gAdapters[i];
+        if (!adapter ||
+            !adapter->pciDevice ||
+            adapter->pciDevice->getProvider() != audio->getProvider() ||
+            adapter->pciDevice->getBusNumber() != audio->getBusNumber() ||
+            adapter->pciDevice->getDeviceNumber() != audio->getDeviceNumber())
+            continue;
+        if (!adapter->displayTopologyLock)
+            break;
+        NVScopedLock topo(adapter->displayTopologyLock);
+        for (const auto &hold : adapter->audioHolds) {
+            if (hold.display == display && hold.state != NVRMDisplayAudioPower::On)
+                return hold.state;
+        }
+        break;
+    }
+    return NVRMDisplayAudioPower::On;
+}
+
+static void setDisplayAudioMatching(IOPCIDevice *gpu, bool enabled) {
+    auto *audio = NVRMOpenRegistry::copyDisplayAudioFunction(gpu);
+    if (!audio)
+        return;
+    if (!enabled) {
+        audio->removeProperty("NVDisplayAudio");
+        if (auto *client = audio->copyClientWithCategory(gIODefaultMatchCategoryKey)) {
+            if (client->metaCast("NVHDADevice"))
+                client->terminate(kIOServiceRequired);
+            client->release();
+        }
+    } else if (!audio->isOpen() && audio->setProperty("NVDisplayAudio", kOSBooleanTrue)) {
+        audio->registerService();
+    }
+    audio->release();
 }
 
 bool NVRMOpen::start(IOService *provider) {
     if (!super::start(provider)) {
         return false;
     }
-    if (!NVRMOpenRegistry::initialize()) {
-        return false;
+    if (startAdapter(provider)) {
+        return true;
     }
+    if (_pciDevice) {
+        teardown();
+    }
+    super::stop(provider);
+    return false;
+}
 
-    _pciDevice = OSDynamicCast(IOPCIDevice, provider);
-    if (_pciDevice == nullptr) {
+bool NVRMOpen::startAdapter(IOService *provider) {
+    auto *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci || !NVRMOpenRegistry::initialize()) {
         return false;
     }
     {
         NVScopedLock guard(NVRMOpenRegistry::pmTransitionLock);
         for (auto *failed : NVRMOpenRegistry::gQuarantined) {
             if (failed &&
-                failed->info.pciBus == _pciDevice->getBusNumber() &&
-                failed->info.pciDevice == _pciDevice->getDeviceNumber() &&
-                failed->info.pciFunction == _pciDevice->getFunctionNumber()) {
+                failed->info.pciBus == pci->getBusNumber() &&
+                failed->info.pciDevice == pci->getDeviceNumber() &&
+                failed->info.pciFunction == pci->getFunctionNumber()) {
                 return false;
             }
         }
     }
-    _pciDevice->retain();
-
-    if (!_pciDevice->open(this)) {
+    if (!pci->open(this)) {
         NVRM_LOG("Failed to open IOPCIDevice provider");
-        OSSafeReleaseNULL(_pciDevice);
         return false;
     }
-
+    _pciDevice = pci;
+    _pciDevice->retain();
     _pciDevice->setMemoryEnable(true);
     _pciDevice->setBusMasterEnable(true);
     _pciDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
 
     _adapter = static_cast<NVRMOpenAdapter *>(IOMallocZero(sizeof(NVRMOpenAdapter)));
     if (_adapter == nullptr) {
-        teardown();
         return false;
     }
 
@@ -1966,7 +2017,6 @@ bool NVRMOpen::start(IOService *provider) {
         _adapter->nvkmsDeviceLock == nullptr ||
         _adapter->workLoop == nullptr ||
         _adapter->workQueue == nullptr) {
-        teardown();
         return false;
     }
 
@@ -2018,14 +2068,12 @@ bool NVRMOpen::start(IOService *provider) {
     // RM resolves its PCI handle through the registry before the first BAR0 read.
     if (!NVRMOpenRegistry::registerAdapter(_adapter)) {
         NVRM_LOG("Failed to register adapter in NVRMOpenRegistry");
-        teardown();
         return false;
     }
 
     // The firewall check can enter the GPU manager even for the first adapter.
     if (!NVRMOpenRegistry::retainGlobalRm()) {
         NVRM_LOG("rm_init_rm() failed");
-        teardown();
         return false;
     }
     _rmGlobalRef = true;
@@ -2033,7 +2081,6 @@ bool NVRMOpen::start(IOService *provider) {
         deviceId == UINT16_MAX ||
         !rm_wait_for_bar_firewall(nullptr, nv->pci_info.domain, bus, dev, fn, deviceId, subDeviceId)) {
         NVRM_LOG("PCI device unavailable or BAR firewall timeout");
-        teardown();
         return false;
     }
 
@@ -2041,7 +2088,6 @@ bool NVRMOpen::start(IOService *provider) {
     uint32_t pmcBoot42 = 0;
     if (!probePciBars(&pmcBoot0, &pmcBoot42)) {
         NVRM_LOG("Failed to probe PCI BARs");
-        teardown();
         return false;
     }
 
@@ -2050,13 +2096,11 @@ bool NVRMOpen::start(IOService *provider) {
                  deviceId,
                  pmcBoot0,
                  pmcBoot42);
-        teardown();
         return false;
     }
 
     bool consoleMoved = false;
     if (!prepareBar1(consoleMoved)) {
-        teardown();
         return false;
     }
     const auto console = NVRMOpenRegistry::classifyBootConsole(_adapter);
@@ -2067,7 +2111,6 @@ bool NVRMOpen::start(IOService *provider) {
 
     if (!setupInterrupts()) {
         NVRM_LOG("Failed to configure PCIe MSI/MSI-X interrupts");
-        teardown();
         return false;
     }
 
@@ -2077,8 +2120,14 @@ bool NVRMOpen::start(IOService *provider) {
     }
     if (!bringupGspRm()) {
         NVRM_LOG("GSP-RM initialization failed for %s", _adapter->info.chipName);
-        teardown();
         return false;
+    }
+
+    if (!_adapter->rmUsermodeMap) {
+        _adapter->displayOnly = true;
+    }
+    if (_adapter->displayOnly) {
+        NVRM_DBG("Disabling GPU acceleration for %s at PCI %02x:%02x.%x", _adapter->info.chipName, bus, dev, fn);
     }
 
     setupPowerSourceMonitoring();
@@ -2091,7 +2140,6 @@ bool NVRMOpen::start(IOService *provider) {
     const bool displayReady = bringupNvkmsAndDisplay();
     if (consoleMoved && (!displayReady || !_fbCount || _adapter->info.displayCapability != NVRM_DISPLAY_CAPABLE)) {
         NVRM_LOG("Display startup failed after moving the firmware console");
-        teardown();
         return false;
     }
     if (!displayReady) {
@@ -2099,26 +2147,11 @@ bool NVRMOpen::start(IOService *provider) {
     }
 
     publishGpuRegistryProperties();
+    if (displayReady && _fbCount && _adapter->info.displayCapability == NVRM_DISPLAY_CAPABLE)
+        setDisplayAudioMatching(_pciDevice, true);
 
     if (!_adapter->displayOnly) {
-        NVRMOpenRegistry::rmSetUploadBudget(_adapter);
-
-        // With registered framebuffers IOAccelerator needs a VRAM descriptor to reenable clients after a mode change.
-        NVScopedLock startGuard(_displayStartLock);
-        bool canMatch = _fbCount == 0;
-        for (uint32_t i = 0; i < _fbCount && !canMatch; ++i) {
-            canMatch = _framebuffers[i]->hasAcceleratorBacking();
-        }
-        startGuard.unlock();
-        if (!canMatch) {
-            NVRM_LOG("No framebuffer VRAM descriptor available, withholding accelerator matching");
-        } else if (_pciDevice->setProperty("LoadAccelerator", kOSBooleanTrue)) {
-            _pciDevice->registerService();
-        } else {
-            NVRM_LOG("Failed to publish LoadAccelerator");
-        }
-    } else {
-        NVRM_LOG("Disabling GPU acceleration for %s at PCI %02x:%02x.%x", _adapter->info.chipName, bus, dev, fn);
+        matchAccelerator();
     }
 
     registerService();
@@ -2133,6 +2166,64 @@ bool NVRMOpen::start(IOService *provider) {
     return true;
 }
 
+void NVRMOpen::matchAccelerator() {
+    // With registered framebuffers IOAccelerator needs a VRAM descriptor to reenable clients after a mode change.
+    NVScopedLock guard(_displayStartLock);
+    bool canMatch = _fbCount == 0;
+    for (uint32_t i = 0; i < _fbCount && !canMatch; ++i) {
+        canMatch = _framebuffers[i]->hasAcceleratorBacking();
+    }
+    guard.unlock();
+    if (canMatch) {
+        NVRMOpenRegistry::rmSetUploadBudget(_adapter);
+        if (_pciDevice->setProperty("LoadAccelerator", kOSBooleanTrue)) {
+            _pciDevice->registerService();
+            return;
+        }
+        NVRM_LOG("Failed to publish LoadAccelerator");
+    } else {
+        NVRM_LOG("No framebuffer VRAM descriptor available, withholding accelerator matching");
+    }
+    disableAcceleration(_pciDevice);
+}
+
+IOReturn NVRMOpen::disableAcceleration(IOService *provider) {
+    NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
+    {
+        NVScopedLock pmGuard(NVRMOpenRegistry::pmTransitionLock);
+        if (provider != _pciDevice ||
+            !_adapter ||
+            _adapter->stopping ||
+            _adapter->nv.is_shutdown ||
+            !_adapter->displayTopologyLock)
+            return kIOReturnNotReady;
+        _pciDevice->removeProperty("LoadAccelerator");
+        NVScopedLock topologyGuard(_adapter->displayTopologyLock);
+        if (__atomic_load_n(&_adapter->displayOnly, __ATOMIC_ACQUIRE))
+            return kIOReturnSuccess;
+        __atomic_store_n(&_adapter->displayOnly, true, __ATOMIC_RELEASE);
+        // Pipe matching sees a head before start succeeds. Only retain completed starts for recovery.
+        for (uint32_t i = 0; i < _fbCount; ++i) {
+            heads[i] = _framebuffers[i];
+            heads[i]->retain();
+        }
+    }
+    // The graphics controller gate can reenter PM during a modeset.
+    for (auto *fb : heads) {
+        if (fb) {
+            fb->disableAcceleration();
+            fb->release();
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn NVRMOpen::message(UInt32 type, IOService *provider, void *argument) {
+    if (type == NVRM_MSG_ACCELERATOR_START_FAILED)
+        return disableAcceleration(provider);
+    return super::message(type, provider, argument);
+}
+
 void NVRMOpen::teardown() {
     if (_pmInitialized) {
         NVRMOpenRegistry::unregisterRuntimeSysctls();
@@ -2141,6 +2232,7 @@ void NVRMOpen::teardown() {
     }
     if (_pciDevice != nullptr) {
         _pciDevice->removeProperty("LoadAccelerator");
+        setDisplayAudioMatching(_pciDevice, false);
     }
 
     teardownPowerSourceMonitoring();
@@ -3737,9 +3829,10 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
         changed = event->u.displayChanged.display;
     } else if (event->type == NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED) {
         changed = event->u.dynamicDisplayConnected.display;
-    } else if (event->type != NVKMS_EVENT_TYPE_DYNAMIC_DPY_DISCONNECTED) {
+    } else {
         return;
     }
+    NVRM_DBG("NVKMS event %u for display 0x%x", static_cast<unsigned>(event->type), changed);
     if (!__atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE)) {
         self->startDisplayClients(false);
     }
@@ -3771,7 +3864,9 @@ void NVRMOpen::populateConnectorTopology() {
         (res->numConnectors <= NVKMS_KAPI_MAX_CONNECTORS) ? res->numConnectors : NVKMS_KAPI_MAX_CONNECTORS;
     for (uint32_t i = 0; i < totalConn; ++i) {
         struct NvKmsKapiConnectorInfo ci {};
-        if (!kapi.getConnectorInfo(dev, res->connectorHandles[i], &ci)) {
+        if (!kapi.getConnectorInfo(dev, res->connectorHandles[i], &ci) &&
+            !kapi.getConnectorInfo(dev, res->connectorHandles[i], &ci)) {
+            NVRM_LOG("Unable to identify display connector 0x%x after retry", res->connectorHandles[i]);
             continue;
         }
         NVRMConnectorEntry &ce = _adapter->connectors[_adapter->connectorCount++];
@@ -3908,25 +4003,36 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
 void NVRMOpen::startDisplayClients(bool initial) {
     NVScopedLock guard(_displayStartLock);
     const uint32_t hwHeadCount = __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE);
+    const bool displayOnly = __atomic_load_n(&_adapter->displayOnly, __ATOMIC_ACQUIRE);
     if (_adapter->numHeads ||
-        (!hwHeadCount && (!initial || _adapter->displayOnly)) ||
+        (!hwHeadCount && (!initial || displayOnly)) ||
         __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         return;
     }
 
     // CGL and OpenCL need an offline framebuffer for renderer discovery even without a hardware head.
     const uint32_t headCount = hwHeadCount ? hwHeadCount : 1U;
+    NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
+    for (uint32_t h = 0; h < headCount; ++h)
+        heads[h] = NVDADisplayFramebuffer::withAdapter(_adapter, h);
+    NVDADisplayFramebuffer::prepareDisplays(_adapter, heads);
     for (uint32_t h = 0; h < headCount; ++h) {
-        auto *fb = NVDADisplayFramebuffer::withAdapter(_adapter, h);
-        if (!fb) {
+        auto *fb = heads[h];
+        if (!fb)
             continue;
-        }
-        fb->prepareDisplay();
         if (fb->attach(this)) {
             // IOFramebuffer can match a display pipe during start.
-            __atomic_store_n(&_adapter->heads[h].framebuffer, fb, __ATOMIC_RELEASE);
+            {
+                NVScopedLock topologyGuard(_adapter->displayTopologyLock);
+                __atomic_store_n(&_adapter->heads[h].framebuffer, fb, __ATOMIC_RELEASE);
+            }
             if (fb->start(this)) {
+                NVScopedLock topologyGuard(_adapter->displayTopologyLock);
                 _framebuffers[_fbCount++] = fb;
+                const bool demote = !displayOnly && _adapter->displayOnly;
+                topologyGuard.unlock();
+                if (demote)
+                    fb->disableAcceleration();
 #ifdef DEBUG
                 NVRMOpenRegistry::publishDisplayMask(_adapter, h, fb->isDisplayConnected());
 #endif
@@ -3940,13 +4046,18 @@ void NVRMOpen::startDisplayClients(bool initial) {
             fb->detach(this);
         }
         NVRMOpenRegistry::nvkmsResetBacklight(_adapter, h);
-        fb->clearTopologyAssignment();
+        {
+            NVScopedLock topologyGuard(_adapter->displayTopologyLock);
+            _adapter->bindings[h] = NVRMDisplayBinding {};
+        }
         fb->release();
     }
     if (!_fbCount) {
         return;
     }
     __atomic_store_n(&_adapter->numHeads, headCount, __ATOMIC_RELEASE);
+    if (_fbCount < headCount)
+        NVDADisplayFramebuffer::refreshDisplays(_adapter, 0);
     if (hwHeadCount > 0 && _adapter->physicalPortCount && _fbCount == headCount && _pciDevice != nullptr) {
         NVDC *agdc = NVDC::withAdapter(_adapter);
         if (agdc != nullptr) {

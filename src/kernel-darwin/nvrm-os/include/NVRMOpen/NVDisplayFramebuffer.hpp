@@ -89,6 +89,7 @@ public:
                                     NvKmsKapiDisplay display,
                                     StandardModes &modes);
     bool init(const NVRMOpenAdapter &adapter);
+    bool disableAcceleration();
     void destroy();
     void replaceStandard(const NVDisplayModeEntry *modes, uint32_t count);
     IOReturn replaceDetailed(OSArray *array, const NvKmsKapiDeviceResourcesInfo *resources, const NVRMOutputCaps &caps);
@@ -96,7 +97,7 @@ public:
     uint32_t count() const { return _count; }
     IOReturn copyModeIds(IODisplayModeID *ids) const;
     const NVDisplayModeEntry *preferredMode() const;
-    const NVDisplayModeEntry *smallestMode() const;
+    const NVDisplayModeEntry *smallestMode(IODisplayModeID failedMode) const;
     const NVDisplayModeEntry *startupMode(const IOTimingInformation &timing, const NVDisplayModeEntry *initial) const;
     static bool sameSignalTimings(const NvKmsKapiDisplayModeTimings &a, const NvKmsKapiDisplayModeTimings &b);
     NVDisplayModeRef find(IODisplayModeID id) const;
@@ -125,6 +126,7 @@ private:
     static constexpr uint32_t kMaxDetailedModes = 1024;
     static constexpr IOIndex kFloat16Depth = 2;
     void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInformation *info) const;
+    void filterCpuModes();
     bool _accelerated = false;
     uint64_t _cpuFrameLimit = 0;
     NVDisplayModeEntry *_standard = nullptr;
@@ -197,8 +199,9 @@ private:
 };
 
 struct NVDisplayTopologySnapshot {
+    enum class State { Skipped, QueryFailed, Disconnected, Connected };
+    State state;
     bool internal;
-    bool connected;
     bool vrrSupported;
     NVRMOutputCaps output;
     NvKmsKapiDisplay displayHandle;
@@ -211,6 +214,13 @@ struct NVDisplayTopologySnapshot {
     uint8_t edidData[NVKMS_KAPI_EDID_BUFFER_SIZE];
     uint32_t modeCount;
     NVDisplayModeCatalog::StandardModes modes;
+
+    bool resolved() const { return state == State::Connected || state == State::Disconnected; }
+    NVRMDisplayBinding binding() const {
+        if (state != State::Connected)
+            return NVRMDisplayBinding {};
+        return NVRMDisplayBinding {displayHandle, connectorHandle, portId, stream, output.yuv420};
+    }
 };
 
 class NVDisplayTopologyController {
@@ -235,15 +245,12 @@ public:
         bool newSink;
         bool changed;
     };
-    enum class Scan { All, Retain, Assign };
-    bool probe(NVRMOpenAdapter *adapter,
-               uint32_t headIndex,
-               bool ownsBootConsole,
-               NvKmsKapiDisplay filterDisplay,
-               NVDisplayTopologySnapshot *outSnap,
-               Scan scan = Scan::All);
+    static void probe(NVRMOpenAdapter *adapter,
+                      NvKmsKapiDisplay filterDisplay,
+                      bool ownsBootConsole,
+                      NVDisplayTopologySnapshot *(&snapshots)[NVKMS_KAPI_MAX_HEADS]);
+    bool sameSink(const NVDisplayTopologySnapshot &snap) const;
     Delta applySnapshot(const NVDisplayTopologySnapshot &snapshot, bool hotplug = false);
-    static void clearAssignment(NVRMOpenAdapter *adapter, uint32_t headIndex);
     const OSSymbol *copyPreferenceKey(IOPCIDevice *pci) const;
     bool copyEdid(uint32_t offset, uint32_t length, uint8_t *data) const;
     IOReturn registerConnectInterrupt(IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef);
@@ -254,9 +261,7 @@ public:
     static void publishBus(IOService *provider, NvKmsConnectorSignalFormat signal);
 
 private:
-    static void setAssignmentLocked(NVRMOpenAdapter *adapter,
-                                    uint32_t headIndex,
-                                    const NVDisplayTopologySnapshot *sink);
+    friend class NVDADisplayFramebuffer;
     IOLock *_refreshLock = nullptr;
     bool _connected = false;
     NvKmsKapiDisplay _displayHandle = 0;
@@ -343,6 +348,7 @@ public:
     IOIndex depth() const { return _depth; }
     bool dpmsOff() const { return _dpmsOff; }
     bool hdrEnabled(const NVDisplayModeEntry &mode) const { return _hdr.enabled || mode.hdr10; }
+    bool disableAcceleration();
     const NvKmsHDRStaticMetadata &hdrMetadata() const {
         return _hdr.enabled ? _hdr.metadata : _output.caps().hdrMetadata;
     }
@@ -363,6 +369,7 @@ public:
                         IOIndex depth,
                         NVHeadTeardownHandles &td);
     IOReturn applyDpms(NVDisplaySink sink, bool off, NVHeadTeardownHandles &td);
+    bool deferReplay(bool connected);
     IOReturn applyHdr(NVDisplaySink sink, const IOFBHDRMetaData *hdr, NVHeadTeardownHandles &td);
     IOReturn setGamma(UInt32 channels, UInt32 count, UInt32 width, const void *data);
     uint32_t cursorDimension() const;
@@ -470,33 +477,60 @@ private:
     NVDisplayVblankController _vblank;
 
     NVDisplaySink sink() const { return {_topology.displayHandle(), _topology.signalFormat(), _panel.internal()}; }
-    using Scan = NVDisplayTopologyController::Scan;
-    bool refreshDisplayState(NvKmsKapiDisplay filterDisplay,
-                             bool notifyListeners,
-                             bool forceNotify = false,
-                             Scan scan = Scan::All);
+    struct Refresh;
+    enum class Request { Detect, Wake };
+    static IOReturn reconcileDisplays(NVRMOpenAdapter *adapter,
+                                      Request request,
+                                      NVDADisplayFramebuffer *target,
+                                      NvKmsKapiDisplay changedDisplay,
+                                      NVDADisplayFramebuffer *const *initial = nullptr);
+    IOReturn prepareDisplay(Refresh &update, Request request);
+    void applyDisplay(Refresh &update);
+    IOReturn replayDisplay(Refresh &update, Request request);
+    IOReturn publishDisplay(Refresh &update, Request request);
     bool connectionEnabled();
     static bool hasExternalDisplay(NVRMOpenAdapter *adapter);
     void stopControllers();
+    IOReturn disableAccelerationGated();
+    IOReturn retryAperture(IODisplayModeID failedMode, IOReturn rc);
     IOReturn replayHead();
+    bool syncAudioHoldLocked(NvKmsKapiDisplay *heldDisplay = nullptr);
     bool finishTransition(const NVHeadTeardownHandles &td);
-    template <typename Apply> IOReturn transition(NVScopedLock &refresh, Apply apply) {
+    template <typename Apply> IOReturn transition(NVScopedLock &refresh, Apply apply, bool blanking = false) {
         NVHeadTeardownHandles td {};
         NVScopedLock guard(_fbLock);
         if (_stopping) {
+            bool audioChanged = false;
+            if (blanking) {
+                --_blankingAudio;
+                audioChanged = syncAudioHoldLocked();
+            }
+            guard.unlock();
+            refresh.unlock();
+            if (audioChanged) {
+                NVRMOpenRegistry::notifyDisplayAudio(_adapter);
+            }
             return kIOReturnNotReady;
         }
         const auto rc = apply(td);
+        if (blanking) {
+            --_blankingAudio;
+        }
+        const bool audioChanged = syncAudioHoldLocked();
         const bool restore = rc == kIOReturnSuccess && finishTransition(td);
         guard.unlock();
         refresh.unlock();
         _head.releaseTeardown(td);
+        if (audioChanged) {
+            NVRMOpenRegistry::notifyDisplayAudio(_adapter);
+        }
         if (restore) {
             _panel.restore();
         }
         return rc;
     }
 
+    uint32_t _blankingAudio = 0;
     uint32_t _pendingHandback = kIOWSAA_DriverOpen;
     IODeviceMemory *_bindingHandback = nullptr;
     void retireFirmwareConsole();
@@ -511,13 +545,13 @@ public:
     static NVDADisplayFramebuffer *withAdapter(NVRMOpenAdapter *adapter, uint32_t headIndex);
 
     bool hasAcceleratorBacking();
-    void prepareDisplay();
+    void disableAcceleration();
+    static void prepareDisplays(NVRMOpenAdapter *adapter, NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]);
     static void retainFramebuffers(NVRMOpenAdapter *adapter, NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]);
     static void refreshDisplays(NVRMOpenAdapter *adapter,
                                 NvKmsKapiDisplay changedDisplay,
                                 NVDADisplayFramebuffer *probe = nullptr);
     static void syncPeerVblanks(NVRMOpenAdapter *adapter, uint32_t changedHead);
-    void clearTopologyAssignment();
     void suspendDisplay();
     IOReturn handleSystemWake();
 

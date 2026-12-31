@@ -27,45 +27,11 @@ static constexpr uint32_t kMaxGpfifoChunkDwords = 1u << 20;
 static constexpr size_t kTransientSlabMid = 512u * 1024u;
 static constexpr size_t kTransientSlabLarge = 1024u * 1024u;
 
-// The framework class fixes these answers for the life of the process. Encoding needs them for every resource.
 static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuffer *cb) {
-    static const bool supported =
-        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(commandBufferStorage)];
-    return supported ? [cb commandBufferStorage] : nullptr;
-}
-
-static bool hasSegmentList(MTLIOAccelCommandBuffer *cb) {
-    static const bool supported =
-        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(getSegmentListHeader)];
-    return !supported || [cb getSegmentListHeader];
-}
-
-static bool extractResourceInfo(id resource, NVIOAccelResourceInfo *outInfo) {
-    if (!resource || !outInfo) {
-        return false;
+    if ([cb respondsToSelector:@selector(commandBufferStorage)]) {
+        return [cb commandBufferStorage];
     }
-    static Class sResCls = objc_lookUpClass("MTLIOAccelResource");
-    if (!sResCls || ![resource isKindOfClass:sResCls]) {
-        return false;
-    }
-    MTLIOAccelResource *res = static_cast<MTLIOAccelResource *>(resource);
-    static const bool hasId = [sResCls instancesRespondToSelector:@selector(resourceID)];
-    static const bool hasSize = [sResCls instancesRespondToSelector:@selector(resourceSize)];
-    if (!hasId) {
-        return false;
-    }
-    const uint32_t resId = [res resourceID];
-    if (resId == 0u) {
-        return false;
-    }
-    const uint64_t size = hasSize ? [res resourceSize] : [res allocatedSize];
-    IOSurfaceRef surface = [res respondsToSelector:@selector(iosurface)] ? [res iosurface] : nullptr;
-    NVIOAccelResourceInfo info {};
-    info.iosurface = surface;
-    info.resourceSize = size & 0x00FFFFFFFFFFFFFFull;
-    info.resourceID = resId;
-    *outInfo = info;
-    return true;
+    return nullptr;
 }
 
 static uint32_t extractResourceId(id resource) {
@@ -77,6 +43,19 @@ static uint32_t extractResourceId(id resource) {
         return 0u;
     }
     return [static_cast<MTLIOAccelResource *>(resource) resourceID];
+}
+
+static bool extractResourceInfo(id resource, NVIOAccelResourceInfo &info) {
+    const uint32_t resId = extractResourceId(resource);
+    if (!resId)
+        return false;
+    auto *res = static_cast<MTLIOAccelResource *>(resource);
+    const uint64_t size = [res respondsToSelector:@selector(resourceSize)] ? [res resourceSize] : [res allocatedSize];
+    IOSurfaceRef surface = [res respondsToSelector:@selector(iosurface)] ? [res iosurface] : nullptr;
+    info.iosurface = surface;
+    info.resourceSize = size & 0x00FFFFFFFFFFFFFFull;
+    info.resourceID = resId;
+    return true;
 }
 
 static size_t alignUpQueue(size_t val, size_t align) { return (val + align - 1u) & ~(align - 1u); }
@@ -366,8 +345,10 @@ static bool supportsRejectionCallbacks() {
         [self initQueueCommonStateWithDevice:device asyncCopy:NO];
         return self;
     }
-    NSUInteger count = descriptor ? descriptor.maxCommandBufferCount : 64u;
-    return [self initWithDevice:device maxCommandBufferCount:(count ? count : 64u)];
+    // The legacy initializer has no way to preserve a shader log destination.
+    if (descriptor.logState)
+        return nil;
+    return [self initWithDevice:device maxCommandBufferCount:descriptor.maxCommandBufferCount];
 }
 
 - (NVMTLSlmAllocation)ensureSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytesPerWarp:(uint32_t)crsBytesPerWarp {
@@ -907,13 +888,6 @@ struct NVMTLCommandGeneration {
 - (void)markPushBufferError {
     _generation->pbOverflowError = YES;
 }
-- (void)markReplayError:(NSString *)message {
-    _generation->pbOverflowError = YES;
-    if (!_generation->failure)
-        _generation->failure = [NSError errorWithDomain:MTLCommandBufferErrorDomain
-                                                   code:MTLCommandBufferErrorInvalidResource
-                                               userInfo:@{NSLocalizedDescriptionKey : message}];
-}
 
 - (void)cancelFenceOperations {
     if (!_generation->fencesPending)
@@ -1095,7 +1069,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 
 - (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords {
     // Any command after the pass header can introduce shader writes or explicit synchronization.
-    if (_generation->clearOnly && _generation->liveEncoder)
+    if (_generation->liveEncoder)
         _generation->clearOnly = false;
     auto &pb = _generation->pb;
     if (!hasPushSpace(&pb, needDwords)) {
@@ -1303,7 +1277,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         off > _generation->curSlabCap ||
         size > _generation->curSlabCap - off) {
         // Count the command buffer as active before acquiring a slab so concurrent completions
-        // do not drop active CB count to zero and trim the slab pool mid-burst.
+        // do not drop active CB count to zero and evict the BAR1 slab pool mid-burst.
         if (!_generation->countedInFlight.exchange(true, std::memory_order_acq_rel)) {
             [_nvDevice commandBufferDidCommit];
         }
@@ -1385,9 +1359,6 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 }
 
 - (void)recordSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytesPerWarp:(uint32_t)crsBytesPerWarp {
-    const auto &segment = _generation->segment;
-    if (segment.active() && slmBytesPerLane <= segment.slmBytesPerLane && crsBytesPerWarp <= segment.crsBytesPerWarp)
-        return;
     if (![self ensureSegmentBegunWithStorage:resolveCmdBufStorage(self)])
         return;
     if (slmBytesPerLane > _generation->segment.slmBytesPerLane) {
@@ -1413,7 +1384,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         return;
     const uint32_t usage = access ? (access & kNVMTLResAccessReadWrite) : kNVMTLResAccessRead;
     NVIOAccelResourceInfo resInfo {};
-    if (!usage || !extractResourceInfo(resource, &resInfo)) {
+    if (!usage || !extractResourceInfo(resource, resInfo)) {
         _generation->pbOverflowError = YES;
         return;
     }
@@ -1504,25 +1475,19 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (!resource) {
         return;
     }
-    const uint8_t reqAcc = static_cast<uint8_t>(access ? (access & kNVMTLResAccessReadWrite) : kNVMTLResAccessRead);
-    const auto &zcull = _generation->segment.zcull;
-    const void *rawPtr = (__bridge const void *)resource;
-    const uintptr_t bits = reinterpret_cast<uintptr_t>(rawPtr);
-    const uint32_t slot = static_cast<uint32_t>(((bits >> 4) ^ (bits >> 11)) & (kNVMTLTrackedResCacheSize - 1u));
-    // The segment already lists this resource with this access. Zcull still has to see every depth alias.
-    if (_generation->segment.active() &&
-        !zcull.root &&
-        _generation->segment.cache[slot].ptr == rawPtr &&
-        (_generation->segment.cache[slot].access & reqAcc) == reqAcc)
-        return;
     if (![self ensureSegmentBegunWithStorage:resolveCmdBufStorage(self)])
         return;
+    const uint8_t reqAcc = static_cast<uint8_t>(access ? (access & kNVMTLResAccessReadWrite) : kNVMTLResAccessRead);
+    const auto &zcull = _generation->segment.zcull;
     if (zcull.root && [resource isKindOfClass:[NVMTLTexture class]]) {
         auto *texture = static_cast<NVMTLTexture *>(resource);
         const bool externalWrite = (reqAcc & kNVMTLResAccessWrite) && !(access & kNVMTLDepthAttachment);
         if (texture.rootTexture == zcull.root && (externalWrite || texture != zcull.root))
             [self finishZcullWithStore:NO];
     }
+    const void *rawPtr = (__bridge const void *)resource;
+    const uintptr_t bits = reinterpret_cast<uintptr_t>(rawPtr);
+    const uint32_t slot = static_cast<uint32_t>(((bits >> 4) ^ (bits >> 11)) & (kNVMTLTrackedResCacheSize - 1u));
     const bool sameSlotPtr = (_generation->segment.active() && _generation->segment.cache[slot].ptr == rawPtr);
     if (sameSlotPtr && (_generation->segment.cache[slot].access & reqAcc) == reqAcc) {
         return;
@@ -1589,10 +1554,12 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         if (csb.backingBuffer) {
             [self trackResource:csb.backingBuffer access:reqAcc];
         }
-    } else if ([resource respondsToSelector:@selector(descriptorBuffer)]) {
-        id<NVMTLBufferBacked> tensor = resource;
-        [self trackResource:tensor.backingBuffer access:reqAcc];
-        [self trackResource:tensor.descriptorBuffer access:kNVMTLResAccessRead];
+    } else if (nvmtl_is_acceleration_structure(resource)) {
+        auto *buffer = static_cast<MTLIOAccelAccelerationStructure *>(resource).buffer;
+        if (!buffer)
+            [self markPushBufferError];
+        else
+            [self trackResource:buffer access:reqAcc];
     } else {
         [self addResourceToActiveSegment:resource access:reqAcc];
         if (reqAcc & kNVMTLResAccessRead)
@@ -1632,7 +1599,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         !storage ||
         storage != _generation->storage ||
         !_generation->segment.resourceList ||
-        !hasSegmentList(self)) {
+        ([self respondsToSelector:@selector(getSegmentListHeader)] && ![self getSegmentListHeader])) {
         _generation->pbOverflowError = YES;
         return NO;
     }
@@ -1667,7 +1634,8 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         [self beginSegment:current];
     else
         abi.beginSegment(storage, current);
-    if (resolveCmdBufStorage(self) != storage || !hasSegmentList(self)) {
+    if (resolveCmdBufStorage(self) != storage ||
+        ([self respondsToSelector:@selector(getSegmentListHeader)] && ![self getSegmentListHeader])) {
         _generation->pbOverflowError = YES;
         return NO;
     }
