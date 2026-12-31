@@ -1195,6 +1195,207 @@ static bool systemHibernating() {
     return state == kIOHibernateStateHibernating;
 }
 
+// Opt-in S0ix dGPU power policy via boot-arg: nvrmd3=0|hot|cold (default 0).
+static uint32_t nvrmD3Policy() {
+    char buf[16] = {};
+    if (!PE_parse_boot_argn("nvrmd3", buf, static_cast<int>(sizeof(buf)))) {
+        return 0;
+    }
+    if (strcmp(buf, "cold") == 0 || strcmp(buf, "2") == 0) {
+        return 2;
+    }
+    if (strcmp(buf, "hot") == 0 || strcmp(buf, "1") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static IOReturn readParentGpuPowerStatus(IOACPIPlatformDevice *acpiObj, UInt32 *outSta) {
+    if (!acpiObj || !outSta) {
+        return kIOReturnBadArgument;
+    }
+    *outSta = 0xDEAD;
+    auto *parent = OSDynamicCast(IOACPIPlatformDevice, acpiObj->getParentEntry(gIOACPIPlane));
+    if (!parent) {
+        return kIOReturnNotFound;
+    }
+    return parent->evaluateInteger("GSTA", outSta);
+}
+
+static bool evalNvopPowerOffDsm(IOACPIPlatformDevice *acpiObj) {
+    // Standard little-endian wire order of NVOP UUID a486d8f8-0bda-471b-a72b-6042a6b5bee0.
+    static constexpr uint8_t kNvopGuid[16] = {
+        0xf8, 0xd8, 0x86, 0xa4, 0xda, 0x0b, 0x1b, 0x47, 0xa7, 0x2b, 0x60, 0x42, 0xa6, 0xb5, 0xbe, 0xe0
+    };
+    // Function 0x1A: FLCH=1 (bit 0), OMPR=3 (bits 24..25) -> sets PEGP.OPCE=3.
+    static constexpr uint8_t kNvopPowerOff[4] = {0x01, 0x00, 0x00, 0x03};
+
+    OSData *arg0 = OSData::withBytes(kNvopGuid, sizeof(kNvopGuid));
+    OSNumber *arg1 = OSNumber::withNumber(0x100ULL, 32);
+    OSNumber *arg2 = OSNumber::withNumber(0x1AULL, 32);
+    OSData *arg3 = OSData::withBytes(kNvopPowerOff, sizeof(kNvopPowerOff));
+    if (!arg0 || !arg1 || !arg2 || !arg3) {
+        OSSafeReleaseNULL(arg0);
+        OSSafeReleaseNULL(arg1);
+        OSSafeReleaseNULL(arg2);
+        OSSafeReleaseNULL(arg3);
+        NVRM_LOG("nvrmd3: failed to allocate _DSM arguments");
+        return false;
+    }
+
+    OSObject *params[4] {arg0, arg1, arg2, arg3};
+    OSObject *dsmResult = nullptr;
+    const IOReturn dsmRet = acpiObj->evaluateObject("_DSM", &dsmResult, params, 4);
+    arg0->release();
+    arg1->release();
+    arg2->release();
+    arg3->release();
+
+#ifdef DEBUG
+    uint32_t dsmReply = 0;
+    if (auto *data = OSDynamicCast(OSData, dsmResult)) {
+        if (data->getLength() >= sizeof(dsmReply) && data->getBytesNoCopy()) {
+            memcpy(&dsmReply, data->getBytesNoCopy(), sizeof(dsmReply));
+        }
+    }
+    NVRM_DBG("nvrmd3: _DSM(NVOP 0x1A) -> 0x%x reply=0x%08x", dsmRet, dsmReply);
+#endif
+    OSSafeReleaseNULL(dsmResult);
+    if (dsmRet != kIOReturnSuccess) {
+        NVRM_LOG("nvrmd3: _DSM(NVOP 0x1A) failed (0x%x)", dsmRet);
+        return false;
+    }
+    return true;
+}
+
+static bool enterOptimusD3Cold(IOPCIDevice *pci) {
+    if (!pci) {
+        return false;
+    }
+    auto *acpiObj = OSDynamicCast(IOACPIPlatformDevice, pci->getProperty("acpi-device"));
+    if (!acpiObj) {
+        NVRM_LOG("nvrmd3: missing acpi-device property on pci");
+        return false;
+    }
+    if (!evalNvopPowerOffDsm(acpiObj)) {
+        return false;
+    }
+
+    UInt32 staBefore = 0xDEAD;
+    const IOReturn staRetBefore = readParentGpuPowerStatus(acpiObj, &staBefore);
+    IOReturn ps3Ret = acpiObj->evaluateObject("_PS3");
+    UInt32 staAfter = 0xDEAD;
+    IOReturn staRetAfter = readParentGpuPowerStatus(acpiObj, &staAfter);
+    NVRM_DBG("nvrmd3: _PS3 -> 0x%x GSTA: 0x%x (0x%x) -> 0x%x (0x%x)",
+             ps3Ret,
+             staBefore,
+             staRetBefore,
+             staAfter,
+             staRetAfter);
+    (void)staRetBefore;
+    if (ps3Ret != kIOReturnSuccess) {
+        NVRM_LOG("nvrmd3: _PS3 failed (0x%x)", ps3Ret);
+        return false;
+    }
+    if (staRetAfter == kIOReturnSuccess && staAfter != 0) {
+        // Lenovo _WAK(3) sets S4FG=1, causing the first PG00._OFF() call to clear it and return early.
+        NVRM_LOG("nvrmd3: _PS3 left GSTA=0x%x (S4FG=1); retrying _PS0+_DSM+_PS3", staAfter);
+        (void)acpiObj->evaluateObject("_PS0");
+        if (evalNvopPowerOffDsm(acpiObj)) {
+            ps3Ret = acpiObj->evaluateObject("_PS3");
+            staRetAfter = readParentGpuPowerStatus(acpiObj, &staAfter);
+            NVRM_DBG("nvrmd3: retry _PS3 -> 0x%x GSTA=0x%x (0x%x)", ps3Ret, staAfter, staRetAfter);
+            if (ps3Ret != kIOReturnSuccess) {
+                NVRM_LOG("nvrmd3: retry _PS3 failed (0x%x)", ps3Ret);
+            }
+        }
+    }
+    return ps3Ret == kIOReturnSuccess;
+}
+
+static bool exitOptimusD3Cold(IOPCIDevice *pci) {
+    if (!pci) {
+        return false;
+    }
+    auto *acpiObj = OSDynamicCast(IOACPIPlatformDevice, pci->getProperty("acpi-device"));
+    if (!acpiObj) {
+        NVRM_LOG("nvrmd3: missing acpi-device property on pci during resume");
+        return false;
+    }
+#ifdef DEBUG
+    UInt32 staBefore = 0xDEAD;
+    const IOReturn staRetBefore = readParentGpuPowerStatus(acpiObj, &staBefore);
+#endif
+    const IOReturn ps0Ret = acpiObj->evaluateObject("_PS0");
+#ifdef DEBUG
+    UInt32 staAfter = 0xDEAD;
+    const IOReturn staRetAfter = readParentGpuPowerStatus(acpiObj, &staAfter);
+    NVRM_DBG("nvrmd3: _PS0 -> 0x%x GSTA: 0x%x (0x%x) -> 0x%x (0x%x)",
+             ps0Ret,
+             staBefore,
+             staRetBefore,
+             staAfter,
+             staRetAfter);
+#endif
+    if (ps0Ret != kIOReturnSuccess) {
+        NVRM_LOG("nvrmd3: _PS0 failed (0x%x)", ps0Ret);
+        return false;
+    }
+    return true;
+}
+
+static IOPCIDevice *findParentPciBridge(IOPCIDevice *pci) {
+    if (!pci) {
+        return nullptr;
+    }
+    for (IORegistryEntry *cur = pci->getParentEntry(gIOServicePlane); cur;
+         cur = cur->getParentEntry(gIOServicePlane)) {
+        if (auto *bridge = OSDynamicCast(IOPCIDevice, cur)) {
+            return bridge;
+        }
+    }
+    return nullptr;
+}
+
+static void ensureRootPortLinkUp(IOPCIDevice *pci) {
+    IOPCIDevice *rootPort = findParentPciBridge(pci);
+    if (!rootPort) {
+        NVRM_DBG("nvrmd3: rootPort not found");
+        return;
+    }
+    UInt8 pcieCap = 0;
+    if (!rootPort->findPCICapability(kIOPCIPCIExpressCapability, &pcieCap) || !pcieCap) {
+        NVRM_DBG("nvrmd3: rootPort=%s missing PCIe cap", rootPort->getName());
+        return;
+    }
+    const uint16_t cmd = rootPort->configRead16(kIOPCIConfigCommand);
+    const uint16_t lnkCtl = rootPort->configRead16(static_cast<UInt8>(pcieCap + 0x10U));
+#ifdef DEBUG
+    const uint16_t lnkSts = rootPort->configRead16(static_cast<UInt8>(pcieCap + 0x12U));
+    NVRM_DBG("nvrmd3: rootPort=%s pcieCap=0x%x cmd=0x%04x lnkCtl=0x%04x lnkSts=0x%04x",
+             rootPort->getName(),
+             pcieCap,
+             cmd,
+             lnkCtl,
+             lnkSts);
+#endif
+    if ((cmd & 0x0006U) != 0x0006U) {
+        rootPort->configWrite16(kIOPCIConfigCommand, static_cast<uint16_t>(cmd | 0x0006U));
+    }
+    if ((lnkCtl & 0x0010U) != 0) {
+        rootPort->configWrite16(static_cast<UInt8>(pcieCap + 0x10U),
+                                static_cast<uint16_t>((lnkCtl & ~0x0010U) | 0x0020U));
+        IOSleep(100);
+        // Clear Correctable Error Detected (CEDR, RW1C bit 0 of Device Status).
+        rootPort->configWrite16(static_cast<UInt8>(pcieCap + 0x0AU), 0x0001U);
+#ifdef DEBUG
+        const uint16_t lnkCtlAfter = rootPort->configRead16(static_cast<UInt8>(pcieCap + 0x10U));
+        const uint16_t lnkStsAfter = rootPort->configRead16(static_cast<UInt8>(pcieCap + 0x12U));
+        NVRM_DBG("nvrmd3: rootPort link re-enabled lnkCtl=0x%04x lnkSts=0x%04x", lnkCtlAfter, lnkStsAfter);
+#endif
+    }
+}
+
 static void suspendAdapter(NVRMOpenAdapter *adapter) {
     NVScopedLock pmGuard(pmTransitionLock);
     if (!adapter->rmAdapterInit || adapter->suspended || adapter->nv.is_shutdown) {
@@ -1205,23 +1406,128 @@ static void suspendAdapter(NVRMOpenAdapter *adapter) {
     nv_revoke_gpu_mappings(&adapter->nv);
     const NV_STATUS stop = rm_stop_user_channels(nullptr, &adapter->nv);
     if (stop != NV_OK) {
-        NVRM_LOG("RM channel stop failed (0x%x)", stop);
+        NVRM_LOG("nvrmd3: RM channel stop failed (0x%x)", stop);
         adapter->vramPreserved = true;
         resumeRm(adapter, pmGuard);
         return;
     }
-    adapter->hibernating = systemHibernating();
+    const uint32_t d3Mode = nvrmD3Policy();
+    const bool sysHib = systemHibernating();
+    adapter->d3HotActive = false;
+    adapter->d3ColdActive = false;
+    adapter->d3ColdResume = false;
+    adapter->hibernating = sysHib || (d3Mode == 2);
     adapter->vramPreserved = false;
+    NVRM_DBG("nvrmd3: suspend begin mode=%u sysHib=%d", d3Mode, sysHib ? 1 : 0);
     const auto action = adapter->hibernating ? NV_PM_ACTION_HIBERNATE : NV_PM_ACTION_STANDBY;
     const NV_STATUS status = rm_power_management(nullptr, &adapter->nv, action);
     adapter->nv.flags |= NV_FLAG_SUSPENDED;
     if (status != NV_OK) {
         // RM can fail after changing power depth. Roll it back with IRQs still enabled.
-        NVRM_LOG("RM suspend failed (0x%x)", status);
+        NVRM_LOG("nvrmd3: RM suspend failed (0x%x)", status);
         resumeRm(adapter, pmGuard);
         return;
     }
     disableInterrupts(adapter);
+    if (!sysHib && d3Mode >= 1 && adapter->pciDevice) {
+        IOReturn saveRet = kIOReturnUnsupported;
+        if (d3Mode == 2) {
+            saveRet = adapter->pciDevice->saveDeviceState(kIOPCIConfigShadowPermanent);
+            if (saveRet != kIOReturnSuccess) {
+                NVRM_LOG("nvrmd3: saveDeviceState failed (0x%x)", saveRet);
+            }
+        }
+        const IOReturn pmRet = adapter->pciDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD3);
+        adapter->d3HotActive = (pmRet == kIOReturnSuccess);
+        if (pmRet != kIOReturnSuccess) {
+            NVRM_LOG("nvrmd3: PCI D3hot failed (0x%x)", pmRet);
+        }
+        if (d3Mode == 2 && saveRet == kIOReturnSuccess && enterOptimusD3Cold(adapter->pciDevice)) {
+            adapter->d3ColdActive = true;
+            NVRM_LOG("nvrmd3: entered D3cold");
+        } else if (adapter->d3HotActive) {
+            NVRM_LOG("nvrmd3: entered D3hot");
+        }
+    }
+}
+
+static bool repowerViaParentSgpc(IOPCIDevice *pci) {
+    if (!pci) {
+        return false;
+    }
+    auto *acpiObj = OSDynamicCast(IOACPIPlatformDevice, pci->getProperty("acpi-device"));
+    if (!acpiObj) {
+        NVRM_LOG("nvrmd3: SGPC missing acpi-device on pci");
+        return false;
+    }
+    auto *parent = OSDynamicCast(IOACPIPlatformDevice, acpiObj->getParentEntry(gIOACPIPlane));
+    if (!parent) {
+        NVRM_LOG("nvrmd3: SGPC missing parent IOACPIPlatformDevice");
+        return false;
+    }
+    OSNumber *arg0 = OSNumber::withNumber(0ULL, 32);
+    OSNumber *arg1 = OSNumber::withNumber(1ULL, 32);
+    if (!arg0 || !arg1) {
+        OSSafeReleaseNULL(arg0);
+        OSSafeReleaseNULL(arg1);
+        NVRM_LOG("nvrmd3: SGPC failed to allocate args");
+        return false;
+    }
+    OSObject *p0 = arg0;
+    OSObject *p1 = arg1;
+    const IOReturn r0 = parent->evaluateObject("SGPC", nullptr, &p0, 1);
+    const IOReturn r1 = parent->evaluateObject("SGPC", nullptr, &p1, 1);
+    arg0->release();
+    arg1->release();
+
+    UInt32 sta = 0xDEAD;
+    (void)readParentGpuPowerStatus(acpiObj, &sta);
+
+    uint16_t rootCmd = 0xFFFF;
+    uint16_t lnkCtl = 0xFFFF;
+    uint16_t lnkSts = 0xFFFF;
+    if (IOPCIDevice *rootPort = findParentPciBridge(pci)) {
+        rootCmd = rootPort->configRead16(kIOPCIConfigCommand);
+        if ((rootCmd & 0x0006U) != 0x0006U) {
+            rootPort->configWrite16(kIOPCIConfigCommand, static_cast<uint16_t>(rootCmd | 0x0006U));
+            rootCmd = rootPort->configRead16(kIOPCIConfigCommand);
+        }
+        UInt8 pcieCap = 0;
+        if (rootPort->findPCICapability(kIOPCIPCIExpressCapability, &pcieCap) && pcieCap) {
+            lnkCtl = rootPort->configRead16(static_cast<UInt8>(pcieCap + 0x10U));
+            lnkSts = rootPort->configRead16(static_cast<UInt8>(pcieCap + 0x12U));
+        }
+    }
+    NVRM_LOG("nvrmd3: SGPC(0)->0x%x SGPC(1)->0x%x GSTA=0x%x rootCmd=0x%04x lnkCtl=0x%04x lnkSts=0x%04x",
+             r0,
+             r1,
+             sta,
+             rootCmd,
+             lnkCtl,
+             lnkSts);
+    return r1 == kIOReturnSuccess;
+}
+
+static uint32_t pollPciIdentity(IOPCIDevice *pci, uint16_t wantVid, uint16_t wantDid, uint32_t maxMs, uint16_t *outVid,
+                                uint16_t *outDid) {
+    uint16_t vid = 0;
+    uint16_t did = 0;
+    uint32_t elapsedMs = 0;
+    for (; elapsedMs <= maxMs; ++elapsedMs) {
+        vid = pci->configRead16(kIOPCIConfigVendorID);
+        did = pci->configRead16(kIOPCIConfigDeviceID);
+        if (vid == wantVid && did == wantDid) {
+            break;
+        }
+        IOSleep(1);
+    }
+    if (outVid) {
+        *outVid = vid;
+    }
+    if (outDid) {
+        *outDid = did;
+    }
+    return elapsedMs;
 }
 
 IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
@@ -1238,10 +1544,77 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
     }
     if (!adapter->suspended)
         return displayResumeStatus(adapter);
+    const bool wasD3Cold = adapter->d3ColdActive;
+    NVRM_DBG("nvrmd3: resume begin d3Cold=%d d3Hot=%d", wasD3Cold ? 1 : 0, adapter->d3HotActive ? 1 : 0);
+    if (wasD3Cold) {
+        (void)exitOptimusD3Cold(adapter->pciDevice);
+        ensureRootPortLinkUp(adapter->pciDevice);
+        IOSleep(25);
+        if (adapter->pciDevice) {
+            uint16_t vid = 0;
+            uint16_t did = 0;
+            uint32_t elapsedMs = pollPciIdentity(
+                adapter->pciDevice, adapter->info.pciVendorId, adapter->info.pciDeviceId, 150, &vid, &did);
+            if (vid != adapter->info.pciVendorId || did != adapter->info.pciDeviceId) {
+                (void)repowerViaParentSgpc(adapter->pciDevice);
+                elapsedMs = pollPciIdentity(
+                    adapter->pciDevice, adapter->info.pciVendorId, adapter->info.pciDeviceId, 1000, &vid, &did);
+            }
+            NVRM_DBG("nvrmd3: PCI link wait elapsed=%ums vid=0x%04x did=0x%04x", elapsedMs, vid, did);
+            (void)elapsedMs;
+            if (vid == adapter->info.pciVendorId && did == adapter->info.pciDeviceId &&
+                adapter->nv.subsystem_vendor != 0 && adapter->nv.subsystem_id != 0) {
+                const uint32_t expectedSssv =
+                    (static_cast<uint32_t>(adapter->nv.subsystem_id) << 16) | adapter->nv.subsystem_vendor;
+                const uint32_t curSubsys = adapter->pciDevice->configRead32(0x2C);
+                if (curSubsys != expectedSssv) {
+                    adapter->pciDevice->configWrite32(0x40, expectedSssv);
+                }
+#ifdef DEBUG
+                const uint32_t afterSubsys = adapter->pciDevice->configRead32(0x2C);
+                NVRM_DBG("nvrmd3: sssv cur=0x%08x expected=0x%08x after=0x%08x", curSubsys, expectedSssv, afterSubsys);
+#endif
+            }
+        }
+        adapter->d3ColdActive = false;
+        adapter->d3ColdResume = true;
+    }
+    if (adapter->d3HotActive && adapter->pciDevice) {
+        const IOReturn pmRet = adapter->pciDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+        adapter->d3HotActive = false;
+        if (pmRet != kIOReturnSuccess) {
+            NVRM_LOG("nvrmd3: PCI D0 failed (0x%x)", pmRet);
+        } else {
+            NVRM_DBG("nvrmd3: PCI D0 -> 0x%x", pmRet);
+        }
+    }
+    if (wasD3Cold && adapter->pciDevice) {
+        const IOReturn restRet = adapter->pciDevice->restoreDeviceState();
+        if (restRet != kIOReturnSuccess) {
+            NVRM_LOG("nvrmd3: restoreDeviceState failed (0x%x)", restRet);
+        }
+#ifdef DEBUG
+        const uint16_t cmd = adapter->pciDevice->configRead16(kIOPCIConfigCommand);
+        const uint32_t bar0 = adapter->pciDevice->configRead32(0x10);
+        const uint32_t bar1Lo = adapter->pciDevice->configRead32(0x14);
+        const uint32_t bar1Hi = adapter->pciDevice->configRead32(0x18);
+        const uint32_t bar3Lo = adapter->pciDevice->configRead32(0x1C);
+        const uint32_t bar3Hi = adapter->pciDevice->configRead32(0x20);
+        NVRM_DBG("nvrmd3: post-restore cmd=0x%04x bar0=0x%08x bar1=0x%08x:%08x bar3=0x%08x:%08x",
+                 cmd,
+                 bar0,
+                 bar1Hi,
+                 bar1Lo,
+                 bar3Hi,
+                 bar3Lo);
+#endif
+    }
     if (!bar1Reapply(adapter)) {
+        adapter->d3ColdResume = false;
         NVRM_LOG("PCI configuration invalid after sleep, keeping adapter suspended");
         return kIOReturnIOError;
     }
+    adapter->d3ColdResume = false;
     if (adapter->hibernating && (adapter->nv.flags & NV_FLAG_SUSPENDED)) {
         const auto &pci = adapter->nv.pci_info;
         if (!rm_wait_for_bar_firewall(
@@ -1253,7 +1626,13 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
     for (uint32_t i = 0; i < adapter->intrCount; ++i) {
         adapter->intrSources[i]->enable();
     }
-    return resumeRm(adapter, pmGuard);
+    const IOReturn rmRet = resumeRm(adapter, pmGuard);
+    if (wasD3Cold && rmRet != kIOReturnSuccess) {
+        NVRM_LOG("nvrmd3: resumeRm failed (0x%x)", rmRet);
+    } else if (wasD3Cold) {
+        NVRM_DBG("nvrmd3: resumeRm -> 0x%x", rmRet);
+    }
+    return rmRet;
 }
 
 static void stopDisplayEvents(NVRMOpenAdapter *adapter) {
@@ -2862,7 +3241,8 @@ static bool bar1Reapply(const NVRMOpenAdapter *adapter) {
     if (!state && !bar1NativeMatches(adapter))
         return false;
     if (state && !bar1Matches(*state, true)) {
-        if (adapter->hibernating || !(adapter->nv.flags & NV_FLAG_SUSPENDED) || !bar1Program(*state, true, true))
+        if ((!adapter->d3ColdResume && (adapter->hibernating || !(adapter->nv.flags & NV_FLAG_SUSPENDED))) ||
+            !bar1Program(*state, true, true))
             return false;
     }
 
