@@ -987,7 +987,7 @@ struct NVRMOpenAdapter {
     volatile bool perfBoostCallPending;
     volatile bool perfBoostIdlePending;
     volatile bool perfBoostEnabled;
-    bool perfBoostAppsOnly;
+    volatile bool perfBoostAppsOnly;
     volatile bool perfBoostUnsupported;
     volatile bool ratedTdpFloorActive;
     volatile bool ratedTdpUnsupported;
@@ -1082,6 +1082,9 @@ bool isNotebookChassis();
 NV_STATUS rmSyncPowerSource(NVRMOpenAdapter *adapter, bool ac);
 void rmClearPerfBoostFloor(NVRMOpenAdapter *adapter);
 void rmQuiescePerfBoost(NVRMOpenAdapter *adapter, bool freeCalls);
+void rmSetRuntimeBoostMode(NVRMOpenAdapter *adapter, uint32_t mode);
+uint32_t getRuntimeBoostMode();
+uint32_t getRuntimeD3Mode();
 void syncNotebookTgp(NVRMOpenAdapter *adapter, bool acPlugged, bool batteryPresent, bool force);
 #ifdef DEBUG
 void rmProbeNvpcf(NVRMOpenAdapter *adapter);

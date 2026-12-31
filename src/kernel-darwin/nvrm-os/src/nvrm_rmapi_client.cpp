@@ -579,6 +579,45 @@ static void rmPerfBoostCallback(thread_call_param_t param0, thread_call_param_t 
     __atomic_sub_fetch(&adapter->perfBoostInFlight, 1U, __ATOMIC_RELEASE);
 }
 
+void rmSetRuntimeBoostMode(NVRMOpenAdapter *adapter, uint32_t mode) {
+    if (adapter == nullptr || adapter->perfBoostLock == nullptr) {
+        return;
+    }
+    if (mode > 2U) {
+        mode = 2U;
+    }
+    if (mode == 0U) {
+        __atomic_store_n(&adapter->perfBoostEnabled, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&adapter->perfBoostAppsOnly, false, __ATOMIC_RELEASE);
+        rmQuiescePerfBoost(adapter, false);
+        rmSetRatedTdpFloor(adapter, false);
+        return;
+    }
+    __atomic_store_n(&adapter->perfBoostAppsOnly, mode == 2U, __ATOMIC_RELEASE);
+    bool callsReady = false;
+    {
+        NVScopedLock guard(adapter->perfBoostLock);
+        if (adapter->perfBoostCall == nullptr) {
+            adapter->perfBoostCall = thread_call_allocate(&rmPerfBoostCallback, adapter);
+        }
+        if (adapter->perfBoostIdleCall == nullptr) {
+            adapter->perfBoostIdleCall = thread_call_allocate(&rmPerfBoostIdleCallback, adapter);
+        }
+        callsReady = (adapter->perfBoostCall != nullptr && adapter->perfBoostIdleCall != nullptr);
+    }
+    if (callsReady &&
+        __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&adapter->perfBoostBurstWindowNs, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&adapter->perfBoostBurstCount, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&adapter->perfBoostEnterState, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&adapter->perfBoostEnabled, true, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&adapter->perfBoostEnabled, false, __ATOMIC_RELEASE);
+    }
+}
+
 NV_STATUS rmSyncPowerSource(NVRMOpenAdapter *adapter, bool ac) {
     const NvU32 source = ac ? NV2080_CTRL_PERF_POWER_SOURCE_AC : NV2080_CTRL_PERF_POWER_SOURCE_BATTERY;
     NV2080_CTRL_PERF_GET_POWERSTATE_PARAMS current {};
@@ -1960,11 +1999,9 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     adapter->gpumonUtilUnsupported = false;
     adapter->rusdPollUnsupported = false;
     adapter->rusdDisablePending = false;
-    int boostArg = 1;
-    char boostMode[16] {};
-    const bool enableBoost = !(PE_parse_boot_argn("nvrmboost", &boostArg, sizeof(boostArg)) && boostArg == 0);
-    adapter->perfBoostAppsOnly =
-        PE_parse_boot_argn("nvrmboost", boostMode, sizeof(boostMode)) && (strcmp(boostMode, "apps") == 0);
+    const uint32_t boostModeVal = getRuntimeBoostMode();
+    const bool enableBoost = (boostModeVal != 0U);
+    __atomic_store_n(&adapter->perfBoostAppsOnly, boostModeVal == 2U, __ATOMIC_RELEASE);
     uint32_t burstThresh = kDefaultPerfBoostBurstThreshold;
     uint32_t threshArg = 0;
     if (PE_parse_boot_argn("nvrmboost_thresh", &threshArg, sizeof(threshArg))) {
@@ -4122,7 +4159,7 @@ void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint
          !__atomic_load_n(&adapter->ratedTdpUnsupported, __ATOMIC_RELAXED)) &&
         !__atomic_load_n(&adapter->suspended, __ATOMIC_RELAXED) &&
         (__atomic_load_n(&adapter->perfBoostEnterState, __ATOMIC_RELAXED) & kPerfBoostStopped) == 0U) {
-        if (!adapter->perfBoostAppsOnly || os_is_administrator() == NV_FALSE) {
+        if (!__atomic_load_n(&adapter->perfBoostAppsOnly, __ATOMIC_RELAXED) || os_is_administrator() == NV_FALSE) {
             uint64_t abstime = 0;
             uint64_t nowNs = 0;
             clock_get_uptime(&abstime);

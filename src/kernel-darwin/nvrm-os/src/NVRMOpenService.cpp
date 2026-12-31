@@ -20,6 +20,8 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 
 #include "../../../NVGpuCapabilities.h"
 #include "NVRMOpen/NVRMOpenService.hpp"
@@ -114,6 +116,133 @@ static bool gInitialized = false;
 enum : uint32_t { SourceAC = 1U, BatteryPresent = 2U, SourceValid = 4U };
 static uint32_t gPowerStateBits = SourceAC;
 static bool gNotebookChassis;
+static volatile uint32_t gRuntimeBoostMode = 1U;   // 0=Off/Eco, 1=Always, 2=Apps-only
+static volatile uint32_t gRuntimeD3Mode = 0U;      // 0=Off, 1=D3hot, 2=D3cold
+static IOLock *gSysctlLock = nullptr;
+static bool gSysctlRegistered = false;
+static uint32_t gSysctlActiveAdapters = 0U;
+
+uint32_t getRuntimeBoostMode() { return __atomic_load_n(&gRuntimeBoostMode, __ATOMIC_ACQUIRE); }
+uint32_t getRuntimeD3Mode() { return __atomic_load_n(&gRuntimeD3Mode, __ATOMIC_ACQUIRE); }
+
+static uint32_t parseBootBoostMode() {
+    int boostArg = 1;
+    char boostMode[16] {};
+    if (PE_parse_boot_argn("nvrmboost", &boostArg, sizeof(boostArg)) && boostArg == 0) {
+        return 0U;
+    }
+    if (PE_parse_boot_argn("nvrmboost", boostMode, sizeof(boostMode)) && strcmp(boostMode, "apps") == 0) {
+        return 2U;
+    }
+    return 1U;
+}
+
+static uint32_t parseBootD3Mode() {
+    char buf[16] {};
+    if (!PE_parse_boot_argn("nvrmd3", buf, static_cast<int>(sizeof(buf)))) {
+        return 0U;
+    }
+    if (strcmp(buf, "cold") == 0 || strcmp(buf, "2") == 0) {
+        return 2U;
+    }
+    if (strcmp(buf, "hot") == 0 || strcmp(buf, "1") == 0) {
+        return 1U;
+    }
+    return 0U;
+}
+
+static int nvrmBoostModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int value = static_cast<int>(getRuntimeBoostMode());
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (value < 0) {
+        value = 0;
+    } else if (value > 2) {
+        value = 2;
+    }
+    const uint32_t mode = static_cast<uint32_t>(value);
+    __atomic_store_n(&gRuntimeBoostMode, mode, __ATOMIC_RELEASE);
+    if (pmTransitionLock != nullptr) {
+        NVScopedLock pmGuard(pmTransitionLock);
+        for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
+            NVRMOpenAdapter *a = gAdapters[i];
+            if (a != nullptr && !a->stopping && a->rmClientReady) {
+                rmSetRuntimeBoostMode(a, mode);
+            }
+        }
+    }
+    NVRM_LOG("runtime boost_mode set to %u", mode);
+    return 0;
+}
+
+static int nvrmD3ModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int value = static_cast<int>(getRuntimeD3Mode());
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (value < 0) {
+        value = 0;
+    } else if (value > 2) {
+        value = 2;
+    }
+    const uint32_t mode = static_cast<uint32_t>(value);
+    __atomic_store_n(&gRuntimeD3Mode, mode, __ATOMIC_RELEASE);
+    NVRM_LOG("runtime d3_mode set to %u", mode);
+    return 0;
+}
+
+SYSCTL_NODE(_debug, OID_AUTO, nvrm, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "NVRMOpen runtime controls");
+SYSCTL_PROC(_debug_nvrm,
+            OID_AUTO,
+            boost_mode,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+            nullptr,
+            0,
+            nvrmBoostModeSysctl,
+            "I",
+            "0=Off/Eco, 1=Always, 2=Apps-only");
+SYSCTL_PROC(_debug_nvrm,
+            OID_AUTO,
+            d3_mode,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+            nullptr,
+            0,
+            nvrmD3ModeSysctl,
+            "I",
+            "0=Off, 1=D3hot, 2=D3cold");
+
+static void registerRuntimeSysctls() {
+    if (gSysctlLock == nullptr) {
+        return;
+    }
+    NVScopedLock guard(gSysctlLock);
+    ++gSysctlActiveAdapters;
+    if (!gSysctlRegistered) {
+        sysctl_register_oid(&sysctl__debug_nvrm);
+        sysctl_register_oid(&sysctl__debug_nvrm_boost_mode);
+        sysctl_register_oid(&sysctl__debug_nvrm_d3_mode);
+        gSysctlRegistered = true;
+    }
+}
+
+static void unregisterRuntimeSysctls() {
+    if (gSysctlLock == nullptr) {
+        return;
+    }
+    NVScopedLock guard(gSysctlLock);
+    if (gSysctlActiveAdapters > 0U) {
+        --gSysctlActiveAdapters;
+    }
+    if (gSysctlActiveAdapters == 0U && gSysctlRegistered) {
+        sysctl_unregister_oid(&sysctl__debug_nvrm_d3_mode);
+        sysctl_unregister_oid(&sysctl__debug_nvrm_boost_mode);
+        sysctl_unregister_oid(&sysctl__debug_nvrm);
+        gSysctlRegistered = false;
+    }
+}
 
 static bool mobileProfile(const OSData *table) {
     // ACPI FADT, Preferred_PM_Profile is byte 45 starting with revision 2.
@@ -334,14 +463,20 @@ bool initialize() {
     gNvkmsLock = IOLockAlloc();
     gBar1Lock = IOLockAlloc();
     gConsoleAccessLock = IOLockAlloc();
+    gSysctlLock = IOLockAlloc();
     if (!pmTransitionLock ||
         gKernelMapLock == nullptr ||
         gNvkmsLock == nullptr ||
         gBar1Lock == nullptr ||
-        gConsoleAccessLock == nullptr) {
+        gConsoleAccessLock == nullptr ||
+        gSysctlLock == nullptr) {
         if (pmTransitionLock) {
             IOLockFree(pmTransitionLock);
             pmTransitionLock = nullptr;
+        }
+        if (gSysctlLock != nullptr) {
+            IOLockFree(gSysctlLock);
+            gSysctlLock = nullptr;
         }
         if (gConsoleAccessLock != nullptr) {
             IOLockFree(gConsoleAccessLock);
@@ -364,6 +499,8 @@ bool initialize() {
     memset(gAdapters, 0, sizeof(gAdapters));
     memset(&gControlState, 0, sizeof(gControlState));
     gControlState.flags = NV_FLAG_CONTROL;
+    __atomic_store_n(&gRuntimeBoostMode, parseBootBoostMode(), __ATOMIC_RELEASE);
+    __atomic_store_n(&gRuntimeD3Mode, parseBootD3Mode(), __ATOMIC_RELEASE);
 
 #ifdef DEBUG
     int dbgFlag = 0;
@@ -1195,19 +1332,9 @@ static bool systemHibernating() {
     return state == kIOHibernateStateHibernating;
 }
 
-// Opt-in S0ix dGPU power policy via boot-arg: nvrmd3=0|hot|cold (default 0).
+// Runtime S0ix dGPU power policy (debug.nvrm.d3_mode: 0=Off, 1=D3hot, 2=D3cold), initialized from nvrmd3 boot-arg.
 static uint32_t nvrmD3Policy() {
-    char buf[16] = {};
-    if (!PE_parse_boot_argn("nvrmd3", buf, static_cast<int>(sizeof(buf)))) {
-        return 0;
-    }
-    if (strcmp(buf, "cold") == 0 || strcmp(buf, "2") == 0) {
-        return 2;
-    }
-    if (strcmp(buf, "hot") == 0 || strcmp(buf, "1") == 0) {
-        return 1;
-    }
-    return 0;
+    return getRuntimeD3Mode();
 }
 
 static IOReturn readParentGpuPowerStatus(IOACPIPlatformDevice *acpiObj, UInt32 *outSta) {
@@ -1995,6 +2122,7 @@ bool NVRMOpen::start(IOService *provider) {
     }
 
     registerService();
+    NVRMOpenRegistry::registerRuntimeSysctls();
     NVRM_DBG("Started %s at PCI %02x:%02x.%x (BAR1=%llu MiB, GSP-RM=%u)",
              _adapter->info.chipName,
              bus,
@@ -2007,6 +2135,7 @@ bool NVRMOpen::start(IOService *provider) {
 
 void NVRMOpen::teardown() {
     if (_pmInitialized) {
+        NVRMOpenRegistry::unregisterRuntimeSysctls();
         PMstop();
         _pmInitialized = false;
     }
