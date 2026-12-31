@@ -3982,29 +3982,9 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
 
     // Map from relative offset zero. RM returns the absolute VA for submission and teardown.
     NvU64 pbGpuVa = 0;
-    if (adapter->info.extendedBaseSupported != 0) {
-        ch->hPushbufVirt = rmAllocHandle(adapter);
-        NV_MEMORY_ALLOCATION_PARAMS virtAlloc {};
-        virtAlloc.owner = 0x4E564348U;
-        virtAlloc.type = NVOS32_TYPE_IMAGE;
-        virtAlloc.size = totalPbBytes;
-        virtAlloc.alignment = kExtendedBaseAlign;
-        virtAlloc.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB);
-        virtAlloc.hVASpace = hVaspace;
-        virtAlloc.flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
-        if (rmAllocObj(hClient, hDevice, ch->hPushbufVirt, NV50_MEMORY_VIRTUAL, &virtAlloc, sizeof(virtAlloc)) ==
-            NV_OK) {
-            pbGpuVa = virtAlloc.offset;
-        } else {
-            ch->hPushbufVirt = 0;
-        }
-    }
-
-    NvU32 pbMapFlags = DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE) | DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
-    if (pbGpuVa != 0) {
-        pbMapFlags |= DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE);
-    }
-    st = rmMapMemDma(hClient, hDevice, ch->pushbufDmaHandle(), ch->hPushbufMem, 0, totalPbBytes, pbMapFlags, &pbGpuVa);
+    const NvU32 pbMapFlags = DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE) | DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
+    const NvHandle hPbVirt = ch->hPushbufVirt ? ch->hPushbufVirt : hVirtCtx;
+    st = rmMapMemDma(hClient, hDevice, hPbVirt, ch->hPushbufMem, 0, totalPbBytes, pbMapFlags, &pbGpuVa);
     if (st != NV_OK) {
         NVRM_LOG("rmChannelAlloc: pushbuffer DMA map failed (reserved=%u, status=0x%x)", ch->hPushbufVirt != 0, st);
         rmChannelFree(adapter, ch);

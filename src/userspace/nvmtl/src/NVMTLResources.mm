@@ -2455,15 +2455,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                        swizzle:swizzle];
 }
 
-- (nullable id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)descriptor
-    API_AVAILABLE(macos(26.0)) {
-    return [self newTextureViewWithPixelFormat:descriptor.pixelFormat
-                                   textureType:descriptor.textureType
-                                        levels:descriptor.levelRange
-                                        slices:descriptor.sliceRange
-                                       swizzle:descriptor.swizzle];
-}
-
 - (NSUInteger)sparseTextureTier {
     return 0u;
 }
@@ -2561,7 +2552,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     sd.lod_max_clamp = descriptor.lodMaxClamp;
     if (@available(macOS 26.0, *)) {
         sd.lod_bias = std::isfinite(descriptor.lodBias) ? descriptor.lodBias : 0.0f;
-        sd.reduction = static_cast<NVMTLSamplerReduction>(descriptor.reductionMode);
+        sd.reduction_filter = static_cast<uint32_t>(descriptor.reductionMode);
     }
     sd.normalized_coords = descriptor.normalizedCoordinates ? true : false;
     sd.compare_enable = (descriptor.compareFunction != MTLCompareFunctionNever);

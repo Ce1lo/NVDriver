@@ -523,6 +523,10 @@ static uint64_t linkedFunctionId(NVMTLDevice *device, MTLLinkedFunctions *linked
     }
     if (!exported)
         return 0;
+    return visibleFunctionId(fn);
+}
+
+uint64_t visibleFunctionId(id<MTLFunction> fn) {
     std::vector<NVAirFunctionConstant> fconsts;
     NSData *payload = functionPayload(fn, fconsts);
     NSString *entryName = fn.name;
