@@ -636,6 +636,7 @@ def build_nvk(args) -> None:
         "-Wl,-exported_symbol,_vkGetInstanceProcAddr",
         "-Wl,-exported_symbol,_vkGetDeviceProcAddr",
         "-Wl,-exported_symbol,_nvk_wsi_present_zink",
+        "-Wl,-exported_symbol,_nvk_wsi_drain_zink",
         "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "IOSurface", "-framework", "Metal",
         "-Wl,-force_load", str(lib_nvk),
         "-Wl,-force_load", str(lib_vk_rt),

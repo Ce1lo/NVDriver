@@ -43,6 +43,9 @@
 #include <string.h>
 
 typedef __typeof__(&nvk_wsi_present_zink) present_image_fn;
+typedef __typeof__(&nvk_wsi_drain_zink) drain_layer_fn;
+
+#define NVK_ZINK_FENCE_SLOTS 2
 
 struct nvk_zink_screen {
     struct pipe_frontend_screen fscreen;
@@ -50,6 +53,7 @@ struct nvk_zink_screen {
     int refcnt;
 
     present_image_fn present;
+    drain_layer_fn drain;
 };
 
 struct nvk_zink_drawable {
@@ -59,6 +63,8 @@ struct nvk_zink_drawable {
     struct pipe_screen *screen;
     struct pipe_resource *textures[ST_ATTACHMENT_COUNT];
     struct pipe_resource *msaa_textures[ST_ATTACHMENT_COUNT];
+    struct pipe_fence_handle *prev_fences[NVK_ZINK_FENCE_SLOTS];
+    uint32_t fence_idx;
 
     void *metal_layer;
     uint32_t width;
@@ -93,7 +99,22 @@ static inline struct nvk_zink_drawable *as_drawable(struct pipe_frontend_drawabl
     return (struct nvk_zink_drawable *)d;
 }
 
+static void drawable_drain_fences(struct nvk_zink_drawable *dr) {
+    if (!dr || !dr->screen)
+        return;
+    for (int i = 0; i < NVK_ZINK_FENCE_SLOTS; i++) {
+        if (dr->prev_fences[i]) {
+            (void)dr->screen->fence_finish(dr->screen, NULL, dr->prev_fences[i], OS_TIMEOUT_INFINITE);
+            dr->screen->fence_reference(dr->screen, &dr->prev_fences[i], NULL);
+        }
+    }
+    dr->fence_idx = 0;
+}
+
 static void drawable_release_textures(struct nvk_zink_drawable *dr) {
+    drawable_drain_fences(dr);
+    if (dr->metal_layer && dr->zscreen_wrap && dr->zscreen_wrap->drain)
+        dr->zscreen_wrap->drain(dr->metal_layer);
     for (int i = 0; i < ST_ATTACHMENT_COUNT; i++) {
         pipe_resource_reference(&dr->textures[i], NULL);
         pipe_resource_reference(&dr->msaa_textures[i], NULL);
@@ -135,11 +156,18 @@ static bool present_attachment(struct st_context *st, struct nvk_zink_drawable *
         drawable_resolve_msaa(st->pipe, tex, dr->msaa_textures[att]);
     struct pipe_fence_handle *fence = NULL;
     st_context_flush(st, ST_FLUSH_END_OF_FRAME, &fence, NULL, NULL);
-    bool done = fence && dr->screen->fence_finish(dr->screen, st->pipe, fence, OS_TIMEOUT_INFINITE);
-    dr->screen->fence_reference(dr->screen, &fence, NULL);
-    if (!done) {
+    if (!fence) {
         set_last_error("Zink framebuffer flush failed");
         return false;
+    }
+    // Same Vulkan queue guarantees render finishes strictly before present copy;
+    // defer CPU wait until this ring slot wraps NVK_ZINK_FENCE_SLOTS frames later.
+    struct pipe_fence_handle *old_fence = dr->prev_fences[dr->fence_idx];
+    dr->prev_fences[dr->fence_idx] = fence;
+    dr->fence_idx = (dr->fence_idx + 1U) % NVK_ZINK_FENCE_SLOTS;
+    if (old_fence) {
+        (void)dr->screen->fence_finish(dr->screen, st->pipe, old_fence, OS_TIMEOUT_INFINITE);
+        dr->screen->fence_reference(dr->screen, &old_fence, NULL);
     }
     struct zink_resource *res = zink_resource(tex);
     if (!res->obj || !res->obj->image || res->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -312,8 +340,10 @@ NVK_ZINK_EXPORT nvk_zink_screen_t *nvk_zink_screen_acquire(void) {
 
     struct zink_screen *zs = zink_screen(pscreen);
 
-    if (zs->loader_lib)
+    if (zs->loader_lib) {
         s->present = (present_image_fn)util_dl_get_proc_address(zs->loader_lib, "nvk_wsi_present_zink");
+        s->drain = (drain_layer_fn)util_dl_get_proc_address(zs->loader_lib, "nvk_wsi_drain_zink");
+    }
 
     s->refcnt = 1;
     g_shared_screen = s;

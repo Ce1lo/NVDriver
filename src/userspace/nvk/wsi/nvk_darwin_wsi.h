@@ -22,6 +22,7 @@ VkResult nvk_wsi_present_zink(VkQueue queue,
                               uint32_t width,
                               uint32_t height,
                               int interval);
+void nvk_wsi_drain_zink(void *metalLayer);
 VkBool32 nvk_darwin_swapchain_colorspace(VkInstance instance);
 const struct vk_device_dispatch_table *nvk_darwin_dispatch(VkDevice device);
 VkDevice nvk_darwin_queue_device(VkQueue queue, uint32_t *family);

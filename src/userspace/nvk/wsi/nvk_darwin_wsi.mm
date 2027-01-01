@@ -19,11 +19,13 @@
 #include "util/stack_array.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 static constexpr uint32_t kMaxSwapImages = 8U;
@@ -79,6 +81,8 @@ struct SwapchainState {
     VkResult presentError = VK_SUCCESS;
 
     ~SwapchainState() {
+        if (surface && surface->layer)
+            nvk_wsi_drain_zink((__bridge void *)surface->layer);
         const auto *vk = nvk_darwin_dispatch(device);
         for (auto &slot : slots) {
             if (slot.image)
@@ -152,6 +156,8 @@ static VKAPI_ATTR void VKAPI_CALL darwin_DestroySurfaceKHR(VkInstance,
                                                            VkSurfaceKHR handle,
                                                            const VkAllocationCallbacks *) {
     auto *surface = reinterpret_cast<SurfaceState *>(handle);
+    if (surface && surface->layer)
+        nvk_wsi_drain_zink((__bridge void *)surface->layer);
     if (surface && surface->ownsMetalLayer) {
         CAMetalLayer *layer = surface->layer;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -256,6 +262,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL darwin_GetPhysicalDeviceSurfaceFormats2KHR
 
 static const VkPresentModeKHR kSupportedPresentModes[] {
     VK_PRESENT_MODE_FIFO_KHR,
+    VK_PRESENT_MODE_MAILBOX_KHR,
 };
 
 static VKAPI_ATTR VkResult VKAPI_CALL darwin_GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice,
@@ -297,189 +304,488 @@ struct PresentQueue {
     }
 };
 
-struct PresentCopy {
-    PresentQueue &queue;
-    IOSurfaceRef surface;
-    VkDevice device = queue.device;
-    const vk_device_dispatch_table *vk = queue.vk;
+static constexpr uint32_t kPresentRingSlots = 2U;
+static constexpr size_t kMaxCachedImports = 8U;
+
+struct CachedSurfaceBuffer {
+    IOSurfaceRef surface = nullptr;
+    void *base = nullptr;
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkCommandPool pool = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
+    void *mapped = nullptr;
+    size_t pitch = 0;
+    size_t size = 0;
+    uint64_t lastUse = 0;
+    bool staging = false;
+};
 
-    ~PresentCopy() {
-        if (fence)
-            vk->DestroyFence(device, fence, nullptr);
-        if (pool)
-            vk->DestroyCommandPool(device, pool, nullptr);
-        if (buffer)
-            vk->DestroyBuffer(device, buffer, nullptr);
-        if (memory)
-            vk->FreeMemory(device, memory, nullptr);
+struct PresentSlot {
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkBuffer stagingBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+    void *stagingMapped = nullptr;
+    size_t stagingSize = 0;
+
+    id<CAMetalDrawable> drawable = nil;
+    IOSurfaceRef surface = nullptr;
+    void *surfaceBase = nullptr;
+    size_t pitch = 0;
+    size_t rowBytes = 0;
+    uint32_t height = 0;
+    bool usedStaging = false;
+    bool inFlight = false;
+};
+
+struct PresentRing {
+    VkDevice device = VK_NULL_HANDLE;
+    const vk_device_dispatch_table *vk = nullptr;
+    uint32_t family = 0;
+    VkExtent2D extent {};
+    uint32_t bpp = 0;
+    uint32_t next = 0;
+    uint64_t tick = 0;
+    std::array<PresentSlot, kPresentRingSlots> slots {};
+    std::unordered_map<IOSurfaceID, CachedSurfaceBuffer> imports;
+
+    void resetSlotResources(PresentSlot &slot) {
+        if (!vk)
+            return;
+        if (slot.stagingMapped && slot.stagingMemory) {
+            vk->UnmapMemory(device, slot.stagingMemory);
+            slot.stagingMapped = nullptr;
+        }
+        if (slot.stagingBuffer) {
+            vk->DestroyBuffer(device, slot.stagingBuffer, nullptr);
+            slot.stagingBuffer = VK_NULL_HANDLE;
+        }
+        if (slot.stagingMemory) {
+            vk->FreeMemory(device, slot.stagingMemory, nullptr);
+            slot.stagingMemory = VK_NULL_HANDLE;
+        }
+        slot.stagingSize = 0;
+        if (slot.fence) {
+            vk->DestroyFence(device, slot.fence, nullptr);
+            slot.fence = VK_NULL_HANDLE;
+        }
+        if (slot.pool) {
+            vk->DestroyCommandPool(device, slot.pool, nullptr);
+            slot.pool = VK_NULL_HANDLE;
+            slot.cmd = VK_NULL_HANDLE;
+        }
     }
 
-    VkResult run(VkImage image, VkImageLayout layout, VkExtent2D extent, uint32_t bpp) {
+    VkResult completeSlot(PresentSlot &slot, bool doPresent) {
+        if (!slot.inFlight)
+            return VK_SUCCESS;
+        VkResult result = VK_SUCCESS;
+        if (vk && slot.fence) {
+            do {
+                result = vk->WaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+            } while (result == VK_TIMEOUT);
+        }
+        if (result == VK_SUCCESS && slot.usedStaging && slot.stagingMapped && slot.surfaceBase) {
+            for (size_t i = 0; i < slot.height; ++i) {
+                memcpy(static_cast<char *>(slot.surfaceBase) + slot.pitch * i,
+                       static_cast<const char *>(slot.stagingMapped) + slot.pitch * i,
+                       slot.rowBytes);
+            }
+        }
+        IOReturn unlock = kIOReturnSuccess;
+        if (slot.surface) {
+            unlock = IOSurfaceUnlock(slot.surface, 0, nullptr);
+            CFRelease(slot.surface);
+            slot.surface = nullptr;
+        }
+        slot.surfaceBase = nullptr;
+        id<CAMetalDrawable> drawable = slot.drawable;
+        slot.drawable = nil;
+        slot.usedStaging = false;
+        slot.inFlight = false;
+        if (drawable && doPresent && result == VK_SUCCESS && unlock == kIOReturnSuccess)
+            [drawable present];
+        if (result == VK_SUCCESS && unlock != kIOReturnSuccess)
+            result = VK_ERROR_SURFACE_LOST_KHR;
+        return result;
+    }
+
+    void releaseImport(CachedSurfaceBuffer &entry) {
+        if (vk) {
+            if (entry.buffer)
+                vk->DestroyBuffer(device, entry.buffer, nullptr);
+            if (entry.memory)
+                vk->FreeMemory(device, entry.memory, nullptr);
+        }
+        if (entry.surface) {
+            CFRelease(entry.surface);
+            entry.surface = nullptr;
+        }
+        entry.base = nullptr;
+    }
+
+    void clearImports() {
+        for (auto &kv : imports)
+            releaseImport(kv.second);
+        imports.clear();
+    }
+
+    void drainAll(bool doPresent) {
+        for (auto &slot : slots)
+            (void)completeSlot(slot, doPresent);
+    }
+
+    void destroyAll() {
+        drainAll(false);
+        clearImports();
+        for (auto &slot : slots)
+            resetSlotResources(slot);
+        device = VK_NULL_HANDLE;
+        vk = nullptr;
+        extent = VkExtent2D {0, 0};
+        bpp = 0;
+        next = 0;
+    }
+
+    ~PresentRing() { destroyAll(); }
+
+    void configure(VkDevice dev, const vk_device_dispatch_table *disp, uint32_t qfam, VkExtent2D ext, uint32_t bytesPerPx) {
+        if (device != dev || family != qfam || extent.width != ext.width || extent.height != ext.height || bpp != bytesPerPx) {
+            if (device != VK_NULL_HANDLE)
+                destroyAll();
+            device = dev;
+            vk = disp;
+            family = qfam;
+            extent = ext;
+            bpp = bytesPerPx;
+        }
+    }
+
+    VkResult ensureSlot(PresentSlot &slot) {
+        if (!slot.pool) {
+            VkCommandPoolCreateInfo poolInfo {};
+            poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            poolInfo.queueFamilyIndex = family;
+            poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            VkResult r = vk->CreateCommandPool(device, &poolInfo, nullptr, &slot.pool);
+            if (r != VK_SUCCESS)
+                return r;
+            VkCommandBufferAllocateInfo cmdInfo {};
+            cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            cmdInfo.commandPool = slot.pool;
+            cmdInfo.commandBufferCount = 1;
+            cmdInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            r = vk->AllocateCommandBuffers(device, &cmdInfo, &slot.cmd);
+            if (r != VK_SUCCESS)
+                return r;
+        }
+        if (!slot.fence) {
+            VkFenceCreateInfo fenceInfo {};
+            fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            VkResult r = vk->CreateFence(device, &fenceInfo, nullptr, &slot.fence);
+            if (r != VK_SUCCESS)
+                return r;
+        }
+        return VK_SUCCESS;
+    }
+
+    VkResult ensureStaging(PresentSlot &slot, size_t neededSize, VkBuffer *outBuf, void **outMapped) {
+        if (slot.stagingBuffer && slot.stagingSize >= neededSize && slot.stagingMapped) {
+            *outBuf = slot.stagingBuffer;
+            *outMapped = slot.stagingMapped;
+            return VK_SUCCESS;
+        }
+        if (slot.stagingMapped && slot.stagingMemory) {
+            vk->UnmapMemory(device, slot.stagingMemory);
+            slot.stagingMapped = nullptr;
+        }
+        if (slot.stagingBuffer) {
+            vk->DestroyBuffer(device, slot.stagingBuffer, nullptr);
+            slot.stagingBuffer = VK_NULL_HANDLE;
+        }
+        if (slot.stagingMemory) {
+            vk->FreeMemory(device, slot.stagingMemory, nullptr);
+            slot.stagingMemory = VK_NULL_HANDLE;
+        }
+        VkBufferCreateInfo buf {};
+        buf.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        buf.size = neededSize;
+        buf.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VkResult r = vk->CreateBuffer(device, &buf, nullptr, &slot.stagingBuffer);
+        if (r != VK_SUCCESS)
+            return r;
+        VkMemoryRequirements req {};
+        vk->GetBufferMemoryRequirements(device, slot.stagingBuffer, &req);
+        VkMemoryAllocateInfo alloc {};
+        alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        alloc.memoryTypeIndex = nvk_darwin_memory_type(
+            device,
+            req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (alloc.memoryTypeIndex == UINT32_MAX)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        alloc.allocationSize = req.size;
+        r = vk->AllocateMemory(device, &alloc, nullptr, &slot.stagingMemory);
+        if (r != VK_SUCCESS)
+            return r;
+        r = vk->BindBufferMemory(device, slot.stagingBuffer, slot.stagingMemory, 0);
+        if (r != VK_SUCCESS)
+            return r;
+        r = vk->MapMemory(device, slot.stagingMemory, 0, neededSize, 0, &slot.stagingMapped);
+        if (r != VK_SUCCESS)
+            return r;
+        slot.stagingSize = neededSize;
+        *outBuf = slot.stagingBuffer;
+        *outMapped = slot.stagingMapped;
+        return VK_SUCCESS;
+    }
+
+    VkResult getOrImportSurface(IOSurfaceRef surface,
+                                size_t pitch,
+                                size_t allocSize,
+                                size_t copySize,
+                                PresentSlot &slot,
+                                VkBuffer *outBuf,
+                                bool *outStaging) {
+        const IOSurfaceID sid = IOSurfaceGetID(surface);
         void *base = IOSurfaceGetBaseAddress(surface);
-        size_t pitch = IOSurfaceGetBytesPerRow(surface);
-        size_t size = IOSurfaceGetAllocSize(surface);
-        const size_t rowBytes = size_t(extent.width) * bpp;
-        if (!base ||
-            !pitch ||
-            pitch < rowBytes ||
-            pitch % bpp ||
-            pitch / bpp > UINT32_MAX ||
-            extent.height > size / pitch ||
-            IOSurfaceGetBytesPerElement(surface) != bpp)
-            return VK_ERROR_SURFACE_LOST_KHR;
+        auto it = imports.find(sid);
+        if (it != imports.end()) {
+            if (it->second.base == base && it->second.pitch == pitch && it->second.size >= copySize) {
+                it->second.lastUse = ++tick;
+                *outBuf = it->second.buffer;
+                *outStaging = false;
+                return VK_SUCCESS;
+            }
+            // Wait before retiring an import whose backing address or pitch changed.
+            drainAll(true);
+            releaseImport(it->second);
+            imports.erase(it);
+        }
+
+        if (imports.size() >= kMaxCachedImports) {
+            auto oldest = imports.begin();
+            for (auto iter = imports.begin(); iter != imports.end(); ++iter) {
+                if (iter->second.lastUse < oldest->second.lastUse)
+                    oldest = iter;
+            }
+            // Wait for any in-flight work before retiring a cached IOSurface import.
+            drainAll(true);
+            releaseImport(oldest->second);
+            imports.erase(oldest);
+        }
 
         VkBufferCreateInfo buf {};
         buf.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        buf.size = pitch * extent.height;
+        buf.size = copySize;
         buf.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        VkResult result = vk->CreateBuffer(device, &buf, nullptr, &buffer);
-        if (result != VK_SUCCESS)
-            return result;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkResult r = vk->CreateBuffer(device, &buf, nullptr, &buffer);
+        if (r != VK_SUCCESS)
+            return r;
         VkMemoryRequirements req {};
         vk->GetBufferMemoryRequirements(device, buffer, &req);
         VkMemoryAllocateInfo alloc {};
         alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        alloc.memoryTypeIndex =
-            nvk_darwin_memory_type(device,
-                                   req.memoryTypeBits,
-                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        if (alloc.memoryTypeIndex == UINT32_MAX)
+        alloc.memoryTypeIndex = nvk_darwin_memory_type(
+            device,
+            req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (alloc.memoryTypeIndex == UINT32_MAX) {
+            vk->DestroyBuffer(device, buffer, nullptr);
             return VK_ERROR_FEATURE_NOT_PRESENT;
-        alloc.allocationSize = req.size;
-        result = req.size <= size ? nvk_darwin_import_userptr(device, &alloc, base, &memory)
-                                  : VK_ERROR_INVALID_EXTERNAL_HANDLE;
-        // IOSurface can expose a sub-page allocation which cannot be pinned as a GPU page.
-        bool staging = result == VK_ERROR_INVALID_EXTERNAL_HANDLE;
-        if (staging)
-            result = vk->AllocateMemory(device, &alloc, nullptr, &memory);
-        if (result != VK_SUCCESS)
-            return result;
-        result = vk->BindBufferMemory(device, buffer, memory, 0);
-        if (result != VK_SUCCESS)
-            return result;
-
-        VkCommandPoolCreateInfo poolInfo {};
-        poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        poolInfo.queueFamilyIndex = queue.family;
-        poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-        result = vk->CreateCommandPool(device, &poolInfo, nullptr, &pool);
-        if (result != VK_SUCCESS)
-            return result;
-        VkCommandBufferAllocateInfo cmdInfo {};
-        cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cmdInfo.commandPool = pool;
-        cmdInfo.commandBufferCount = 1;
-        cmdInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        VkCommandBuffer cmd;
-        result = vk->AllocateCommandBuffers(device, &cmdInfo, &cmd);
-        if (result != VK_SUCCESS)
-            return result;
-        VkCommandBufferBeginInfo begin {};
-        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        result = vk->BeginCommandBuffer(cmd, &begin);
-        if (result != VK_SUCCESS)
-            return result;
-        VkImageMemoryBarrier barrier {};
-        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        barrier.oldLayout = layout;
-        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.image = image;
-        barrier.subresourceRange = VkImageSubresourceRange {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vk->CmdPipelineBarrier(cmd,
-                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               0,
-                               0,
-                               nullptr,
-                               0,
-                               nullptr,
-                               1,
-                               &barrier);
-        VkBufferImageCopy region {};
-        region.bufferRowLength = pitch / bpp;
-        region.imageSubresource = VkImageSubresourceLayers {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageExtent = VkExtent3D {extent.width, extent.height, 1};
-        vk->CmdCopyImageToBuffer(cmd, image, barrier.newLayout, buffer, 1, &region);
-        std::swap(barrier.oldLayout, barrier.newLayout);
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        VkMemoryBarrier visible {};
-        visible.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        visible.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        visible.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vk->CmdPipelineBarrier(cmd,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                               0,
-                               1,
-                               &visible,
-                               0,
-                               nullptr,
-                               1,
-                               &barrier);
-        result = vk->EndCommandBuffer(cmd);
-        if (result != VK_SUCCESS)
-            return result;
-
-        VkFenceCreateInfo fenceInfo {};
-        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        result = vk->CreateFence(device, &fenceInfo, nullptr, &fence);
-        if (result != VK_SUCCESS)
-            return result;
-        result = queue.submit(cmd, fence);
-        if (result != VK_SUCCESS)
-            return result;
-        do {
-            result = vk->WaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-        } while (result == VK_TIMEOUT);
-        if (result != VK_SUCCESS)
-            return result;
-        if (staging) {
-            void *mapped = nullptr;
-            result = vk->MapMemory(device, memory, 0, buf.size, 0, &mapped);
-            if (result != VK_SUCCESS)
-                return result;
-            for (size_t i = 0; i < extent.height; ++i)
-                memcpy(static_cast<char *>(base) + pitch * i, static_cast<char *>(mapped) + pitch * i, rowBytes);
-            vk->UnmapMemory(device, memory);
         }
+        alloc.allocationSize = req.size;
+        r = req.size <= allocSize ? nvk_darwin_import_userptr(device, &alloc, base, &memory)
+                                  : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (r == VK_ERROR_INVALID_EXTERNAL_HANDLE) {
+            vk->DestroyBuffer(device, buffer, nullptr);
+            void *mapped = nullptr;
+            r = ensureStaging(slot, copySize, outBuf, &mapped);
+            if (r == VK_SUCCESS)
+                *outStaging = true;
+            return r;
+        }
+        if (r != VK_SUCCESS) {
+            vk->DestroyBuffer(device, buffer, nullptr);
+            return r;
+        }
+        r = vk->BindBufferMemory(device, buffer, memory, 0);
+        if (r != VK_SUCCESS) {
+            vk->DestroyBuffer(device, buffer, nullptr);
+            vk->FreeMemory(device, memory, nullptr);
+            return r;
+        }
+        CFRetain(surface);
+        CachedSurfaceBuffer entry {};
+        entry.surface = surface;
+        entry.base = base;
+        entry.buffer = buffer;
+        entry.memory = memory;
+        entry.pitch = pitch;
+        entry.size = req.size;
+        entry.lastUse = ++tick;
+        entry.staging = false;
+        imports.emplace(sid, entry);
+        *outBuf = buffer;
+        *outStaging = false;
         return VK_SUCCESS;
+    }
+
+    VkResult submitPresent(PresentQueue &queue,
+                           CAMetalLayer *layer,
+                           VkImage image,
+                           VkImageLayout layout,
+                           VkExtent2D ext,
+                           uint32_t bytesPerPx) {
+        @autoreleasepool {
+            configure(queue.device, queue.vk, queue.family, ext, bytesPerPx);
+            PresentSlot &slot = slots[next];
+            next = (next + 1U) % kPresentRingSlots;
+
+            // Complete and present the older frame on this slot BEFORE calling nextDrawable
+            // so at most 1 un-presented drawable is ever held out of CA's pool.
+            VkResult prevResult = completeSlot(slot, true);
+            if (prevResult != VK_SUCCESS && prevResult != VK_ERROR_OUT_OF_DATE_KHR)
+                return prevResult;
+
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            IOSurfaceRef surface = drawable.texture.iosurface;
+            if (!surface)
+                return VK_ERROR_SURFACE_LOST_KHR;
+            if (IOSurfaceGetWidth(surface) != ext.width || IOSurfaceGetHeight(surface) != ext.height)
+                return VK_ERROR_OUT_OF_DATE_KHR;
+            if (IOSurfaceLock(surface, 0, nullptr) != kIOReturnSuccess)
+                return VK_ERROR_SURFACE_LOST_KHR;
+
+            void *base = IOSurfaceGetBaseAddress(surface);
+            size_t pitch = IOSurfaceGetBytesPerRow(surface);
+            size_t allocSize = IOSurfaceGetAllocSize(surface);
+            const size_t rowBytes = size_t(ext.width) * bytesPerPx;
+            const size_t copySize = pitch * ext.height;
+            if (!base ||
+                !pitch ||
+                pitch < rowBytes ||
+                pitch % bytesPerPx ||
+                pitch / bytesPerPx > UINT32_MAX ||
+                ext.height > allocSize / pitch ||
+                IOSurfaceGetBytesPerElement(surface) != bytesPerPx) {
+                IOSurfaceUnlock(surface, 0, nullptr);
+                return VK_ERROR_SURFACE_LOST_KHR;
+            }
+
+            VkResult result = ensureSlot(slot);
+            VkBuffer dstBuffer = VK_NULL_HANDLE;
+            bool useStaging = false;
+            if (result == VK_SUCCESS)
+                result = getOrImportSurface(surface, pitch, allocSize, copySize, slot, &dstBuffer, &useStaging);
+            if (result == VK_SUCCESS)
+                result = vk->ResetFences(device, 1, &slot.fence);
+            if (result == VK_SUCCESS)
+                result = vk->ResetCommandBuffer(slot.cmd, 0);
+            if (result == VK_SUCCESS) {
+                VkCommandBufferBeginInfo begin {};
+                begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                result = vk->BeginCommandBuffer(slot.cmd, &begin);
+            }
+            if (result != VK_SUCCESS) {
+                IOSurfaceUnlock(surface, 0, nullptr);
+                return result;
+            }
+
+            VkImageMemoryBarrier barrier {};
+            barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barrier.oldLayout = layout;
+            barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = image;
+            barrier.subresourceRange = VkImageSubresourceRange {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vk->CmdPipelineBarrier(slot.cmd,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0,
+                                   0,
+                                   nullptr,
+                                   0,
+                                   nullptr,
+                                   1,
+                                   &barrier);
+            VkBufferImageCopy region {};
+            region.bufferRowLength = static_cast<uint32_t>(pitch / bytesPerPx);
+            region.imageSubresource = VkImageSubresourceLayers {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = VkExtent3D {ext.width, ext.height, 1};
+            vk->CmdCopyImageToBuffer(slot.cmd, image, barrier.newLayout, dstBuffer, 1, &region);
+            std::swap(barrier.oldLayout, barrier.newLayout);
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            VkMemoryBarrier visible {};
+            visible.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            visible.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            visible.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vk->CmdPipelineBarrier(slot.cmd,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                   0,
+                                   1,
+                                   &visible,
+                                   0,
+                                   nullptr,
+                                   1,
+                                   &barrier);
+            result = vk->EndCommandBuffer(slot.cmd);
+            if (result == VK_SUCCESS)
+                result = queue.submit(slot.cmd, slot.fence);
+            if (result != VK_SUCCESS) {
+                IOSurfaceUnlock(surface, 0, nullptr);
+                return result;
+            }
+
+            CFRetain(surface);
+            slot.drawable = drawable;
+            slot.surface = surface;
+            slot.surfaceBase = base;
+            slot.pitch = pitch;
+            slot.rowBytes = rowBytes;
+            slot.height = ext.height;
+            slot.usedStaging = useStaging;
+            slot.inFlight = true;
+            return VK_SUCCESS;
+        }
     }
 };
 
-static VkResult presentImage(
-    PresentQueue &queue, CAMetalLayer *layer, VkImage image, VkImageLayout layout, VkExtent2D extent, uint32_t bpp) {
-    @autoreleasepool {
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        IOSurfaceRef surface = drawable.texture.iosurface;
-        if (!surface)
-            return VK_ERROR_SURFACE_LOST_KHR;
-        if (IOSurfaceGetWidth(surface) != extent.width || IOSurfaceGetHeight(surface) != extent.height)
-            return VK_ERROR_OUT_OF_DATE_KHR;
-        if (IOSurfaceLock(surface, 0, nullptr) != kIOReturnSuccess)
-            return VK_ERROR_SURFACE_LOST_KHR;
-        VkResult result;
-        {
-            PresentCopy copy {queue, surface};
-            result = copy.run(image, layout, extent, bpp);
-        }
-        IOReturn unlock = IOSurfaceUnlock(surface, 0, nullptr);
-        if (result != VK_SUCCESS)
-            return result;
-        if (unlock != kIOReturnSuccess)
-            return VK_ERROR_SURFACE_LOST_KHR;
-        [drawable present];
-        return VK_SUCCESS;
+static std::mutex g_zinkRingsMtx;
+static std::unordered_map<void *, PresentRing *> g_zinkRings;
+
+static PresentRing *getZinkRing(void *metalLayer) {
+    std::lock_guard<std::mutex> guard(g_zinkRingsMtx);
+    auto it = g_zinkRings.find(metalLayer);
+    if (it != g_zinkRings.end())
+        return it->second;
+    auto *ring = new PresentRing();
+    g_zinkRings.emplace(metalLayer, ring);
+    return ring;
+}
+
+extern "C" __attribute__((visibility("default"))) void nvk_wsi_drain_zink(void *metalLayer) {
+    if (!metalLayer)
+        return;
+    PresentRing *ring = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_zinkRingsMtx);
+        auto it = g_zinkRings.find(metalLayer);
+        if (it == g_zinkRings.end())
+            return;
+        ring = it->second;
+        g_zinkRings.erase(it);
     }
+    delete ring;
 }
 
 extern "C" __attribute__((visibility("default"))) VkResult nvk_wsi_present_zink(VkQueue handle,
@@ -504,7 +810,8 @@ extern "C" __attribute__((visibility("default"))) VkResult nvk_wsi_present_zink(
         layer.displaySyncEnabled = interval > 0;
     if (!CGSizeEqualToSize(layer.drawableSize, CGSizeMake(width, height)))
         layer.drawableSize = CGSizeMake(width, height);
-    return presentImage(queue, layer, image, layout, VkExtent2D {width, height}, 4);
+    PresentRing *ring = getZinkRing(metalLayer);
+    return ring->submitPresent(queue, layer, image, layout, VkExtent2D {width, height}, 4);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL darwin_CreateSwapchainKHR(VkDevice device,
@@ -520,12 +827,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL darwin_CreateSwapchainKHR(VkDevice device,
     }
 
     if (auto *old = reinterpret_cast<SwapchainState *>(pCreateInfo->oldSwapchain)) {
+        if (old->surface && old->surface->layer)
+            nvk_wsi_drain_zink((__bridge void *)old->surface->layer);
         std::lock_guard<std::mutex> guard(old->lock);
         old->retired = true;
         old->available.notify_all();
     }
     const uint32_t imgCount = pCreateInfo->minImageCount;
-    if (pCreateInfo->presentMode != VK_PRESENT_MODE_FIFO_KHR ||
+    const bool validMode = pCreateInfo->presentMode == VK_PRESENT_MODE_FIFO_KHR ||
+                           pCreateInfo->presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
+    if (!validMode ||
         imgCount < 2 ||
         imgCount > kMaxSwapImages ||
         pCreateInfo->imageArrayLayers != 1 ||
@@ -616,6 +927,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL darwin_CreateSwapchainKHR(VkDevice device,
     layer.wantsExtendedDynamicRangeContent = extended;
     layer.pixelFormat = format->metal;
     layer.opaque = pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    layer.maximumDrawableCount = 3;
     layer.displaySyncEnabled = YES;
     layer.drawableSize = CGSizeMake(sc->extent.width, sc->extent.height);
     *pSwapchain = reinterpret_cast<VkSwapchainKHR>(sc);
@@ -715,13 +1027,15 @@ static VkResult enqueuePresent(VkQueue queue, const VkPresentInfoKHR *info, VkRe
                 (!sc->slots[idx].acquired || (sc->retired && sc->surface->layer.pixelFormat != sc->format->metal)))
                 result = VK_ERROR_OUT_OF_DATE_KHR;
         }
-        if (result == VK_SUCCESS)
-            result = presentImage(present,
-                                  sc->surface->layer,
-                                  sc->slots[idx].image,
-                                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                                  sc->extent,
-                                  sc->format->bpp);
+        if (result == VK_SUCCESS) {
+            PresentRing *ring = getZinkRing((__bridge void *)sc->surface->layer);
+            result = ring->submitPresent(present,
+                                         sc->surface->layer,
+                                         sc->slots[idx].image,
+                                         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                         sc->extent,
+                                         sc->format->bpp);
+        }
         if (result != VK_SUCCESS && result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_SURFACE_LOST_KHR) {
             if (!present.pending && result != VK_ERROR_DEVICE_LOST)
                 result = nvk_darwin_present_lost(present.device);
