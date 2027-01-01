@@ -706,6 +706,7 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
         _statusPage = statusBuf.statusPagePtr;
     }
     nvmtl_windowserver_configure_backdrop_scale();
+    NVMTLTensorGemmEnsureInstalled();
     return self;
 }
 
