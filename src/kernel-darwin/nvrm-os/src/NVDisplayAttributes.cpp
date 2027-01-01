@@ -396,7 +396,18 @@ IOReturn NVDADisplayFramebuffer::bindHandback(bool willChangeSent) {
     if (active && !range)
         rc = kIOReturnNoResources;
     IOMemoryMap *retiring = nullptr;
-    if (willChangeSent || (range && !boundToAperture(range))) {
+    // Guard against XNU initialize_screen() overflowing the boot-sized vc_tabs buffer
+    // (e.g. data.kalloc.256 for a <=2048 px boot console) when handing back a wider
+    // scanout (e.g. 2560x1440 -> 320 cols > 256) on WindowServer close / shutdown.
+    const uint32_t bootWidth = _adapter->bootConsole.video.v_width;
+    const auto *curMode = _head.current();
+    const uint32_t handbackWidth = curMode ? curMode->scanoutWidth() : 0U;
+    const bool consoleTabOverflow =
+        bootWidth > 0U && ((handbackWidth + 7U) / 8U) > ((bootWidth + 7U) / 8U) && handbackWidth > 2048U;
+    if (consoleTabOverflow && (willChangeSent || (range && !boundToAperture(range)))) {
+        NVRM_LOG("Skipping setupForCurrentConfig handback (%u px > boot console %u px) to avoid XNU vc_tabs overflow",
+                 handbackWidth, bootWidth);
+    } else if (willChangeSent || (range && !boundToAperture(range))) {
         guard.unlock();
         // Pin a validated WC map before letting doSetup release its previous binding.
         auto *map = range ? range->map(kIOMapWriteCombineCache) : nullptr;
