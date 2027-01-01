@@ -968,6 +968,9 @@ struct NVRMOpenAdapter {
     bool rusdDisablePending;
     bool suspended;
     bool hibernating;
+    bool d3HotActive;
+    bool d3ColdActive;
+    bool d3ColdResume;
     bool vramPreserved;
     bool stopping;
     uint32_t copyEngines[kNVRMMaxCopyEngines];
