@@ -19,6 +19,7 @@
 #include "NVRMOpen/NVRMOpenInternal.hpp"
 
 extern "C" {
+NvBool NV_API_CALL os_is_administrator(void);
 #include <os/nv_memory_type.h>
 #include <nvos.h>
 #include <nv-kernel-rmapi-ops.h>

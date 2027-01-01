@@ -2561,6 +2561,7 @@ void NVCommandQueue::free() {
     _lastQueueStampIdx = -1;
     _lastQueueStampVal = 0;
     teardownChannel(_copyChannel, false);
+    teardownChannel(_computeChannel, false);
     teardownChannel(_channel, _channelIsShared);
     _channelIsShared = false;
     _accel = nullptr;
@@ -2720,8 +2721,10 @@ void NVCommandQueue::commandQueueStop() {
     _lastQueueStampIdx = -1;
     _lastQueueStampVal = 0;
     teardownChannel(_copyChannel, false);
+    teardownChannel(_computeChannel, false);
     teardownChannel(_channel, _channelIsShared);
     _channelIsShared = false;
+    _computeChannelTried = false;
     _copyChannelTried = false;
     super::commandQueueStop();
 }

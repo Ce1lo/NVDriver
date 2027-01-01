@@ -1909,7 +1909,6 @@ def main(argv: list[str] | None = None) -> int:
     nak_inc_flags = ["-I" + str(d) for d in get_include_dirs(mesa, gen, nak_dir)]
     nak_c_flags = (
         clang_target_args
-        + cpu_c_flags
         + ["-std=gnu11"]
         + opt_c
         + common_warn_suppress

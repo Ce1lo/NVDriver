@@ -394,9 +394,11 @@ private:
 
     NVAccelerator *_accel = nullptr;
     NVChannel *_channel = nullptr;
+    NVChannel *_computeChannel = nullptr;
     NVChannel *_copyChannel = nullptr;
     NVChannel *_activeChannel = nullptr;
     bool _channelIsShared = false;
+    bool _computeChannelTried = false;
     bool _copyChannelTried = false;
     uint32_t _priorityLevel = NVRM_CHANNEL_PRIORITY_MEDIUM;
     IOAccelEvent _pendingBarrierEvent {};
