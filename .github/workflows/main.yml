@@ -83,10 +83,11 @@ jobs:
             done
           done
       - name: Upload to Artifacts
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
           name: Artifacts
-          path: build/*/*.zip
+          path: build/*/NVDriver-*.zip
       - name: Prepare Release Notes
         id: release_meta
         if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || (startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')))
@@ -126,7 +127,7 @@ jobs:
           prerelease: true
           make_latest: false
           body_path: build/release-notes.md
-          files: build/*/*.zip
+          files: build/*/NVDriver-*.zip
       - name: Publish Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
         uses: softprops/action-gh-release@v3
@@ -135,4 +136,4 @@ jobs:
           prerelease: false
           make_latest: true
           body_path: build/release-notes.md
-          files: build/*/*.zip
+          files: build/*/NVDriver-*.zip
