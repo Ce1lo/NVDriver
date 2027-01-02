@@ -41,8 +41,8 @@ Supported GSP-RM NVIDIA GPU architectures:
 Add these kexts to OpenCore `EFI/OC/Kexts` (`Kernel -> Add`) in this exact order.
 
 1. `Lilu.kext`
-2. `AMFIAnchor.kext`
-3. [`NVDriverAnchor.kext`](./assets/NVDriverAnchor.zip)
+2. [`AMFIAnchor.kext`](https://github.com/b00t0x/AMFIAnchor)
+3. [`AMFIAnchorInjector.kext`](./assets/AMFIAnchorInjector.zip)
 
 ##### Download
 
