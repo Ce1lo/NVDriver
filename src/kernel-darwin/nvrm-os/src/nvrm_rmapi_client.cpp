@@ -1423,6 +1423,14 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
                     0xC6B5U,
                     0xC5B5U,
                 };
+                static const NvU32 kDisplayCandidates[] {
+                    NVCB70_DISPLAY,
+                    NVCA70_DISPLAY,
+                    NVC970_DISPLAY,
+                    NVC770_DISPLAY,
+                    NVC670_DISPLAY,
+                    NVC570_DISPLAY,
+                };
                 static const NvU32 kNvdecCandidates[] {
                     0xD1B0U,
                     0xCFB0U,
@@ -1480,6 +1488,11 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
                     0xA140U,
                     0xA040U,
                 };
+                const NvU32 displayCls = selectFirstSupported(
+                    clsBuf, clsQuery.numClasses, kDisplayCandidates, sizeof(kDisplayCandidates) / sizeof(NvU32));
+                if (displayCls != 0) {
+                    adapter->info.classes.clsDisplay = displayCls;
+                }
                 adapter->info.classes.clsNvdec = selectFirstSupported(
                     clsBuf, clsQuery.numClasses, kNvdecCandidates, sizeof(kNvdecCandidates) / sizeof(NvU32));
                 adapter->info.classes.clsNvenc = selectFirstSupported(
